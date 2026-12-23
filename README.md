@@ -2,8 +2,8 @@
 
 极简和纸 / 纯墨 / 朱红三色美学的 **本地优先手机小说写作工具**，提供原生签名的 Android APK 与零依赖局域网电脑实时同步服务。
 
-- **最新版本**：`v1.5.0`（Android `versionCode 26` + Windows 桌面软件 `墨笺.exe`，支持应用内自动检测与更新）
-- **下载安装**：前往 [Releases 最新版本](https://github.com/Moiradimension/mojian/releases/latest) 下载 `mojian-v1.5.0.apk`（Android 直接安装）或 `mojian-windows-v1.5.0.zip`（解压后双击 `墨笺.exe` 运行）
+- **最新版本**：`v1.5.1`（Android `versionCode 27` + Windows 桌面软件 `墨笺.exe`，支持应用内自动检测与更新）
+- **下载安装**：前往 [Releases 最新版本](https://github.com/Moiradimension/mojian/releases/latest) 下载 `mojian-v1.5.1.apk`（Android 直接安装）或 `mojian-windows-v1.5.1.zip`（解压后双击 `墨笺.exe` 运行）
 
 ---
 

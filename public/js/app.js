@@ -467,6 +467,15 @@ const performRedo = () => undoCtrl.performRedo();
 // ---------------------------------------------------------------------------
 // Navigation
 // ---------------------------------------------------------------------------
+function syncSidebarExpandBtn() {
+  const expandBtn = $('#desktopExpandBtn');
+  if (expandBtn) expandBtn.hidden = !(ui.sidebarCollapsed && !ui.focusMode && ui.view !== 'editor');
+  const expanded = String(!ui.sidebarCollapsed);
+  $('#desktopCollapseBtn')?.setAttribute('aria-expanded', expanded);
+  $('#editorSidebarToggle')?.setAttribute('aria-expanded', expanded);
+  expandBtn?.setAttribute('aria-expanded', expanded);
+}
+
 function navigate(view, opts = {}) {
   if (ui.view === 'editor' && view !== 'editor') leaveEditor();
   if (view !== 'editor') {
@@ -499,6 +508,7 @@ function navigate(view, opts = {}) {
   }
 
   updateDesktopRefVisibility();
+  syncSidebarExpandBtn();
   renderCurrentView();
   renderSidebarTree();
   updateSyncBadges();
@@ -1731,6 +1741,7 @@ function applyEditorAction(action) {
       $('#focusExitFab').hidden = !ui.focusMode;
       $('#punctBar').hidden = ui.focusMode || !store.settings.showPunctBar;
       updateDesktopRefVisibility();
+      syncSidebarExpandBtn();
       if (ui.focusMode) toast('已进入专注模式（ESC 或右下退出）');
       break;
     case 'para-focus': {
@@ -2963,8 +2974,10 @@ function bindGlobalEvents() {
   const toggleDesktopSidebar = () => {
     ui.sidebarCollapsed = !ui.sidebarCollapsed;
     $('#app')?.classList.toggle('sidebar-collapsed', ui.sidebarCollapsed);
+    syncSidebarExpandBtn();
   };
   $('#desktopCollapseBtn')?.addEventListener('click', toggleDesktopSidebar);
+  $('#desktopExpandBtn')?.addEventListener('click', toggleDesktopSidebar);
   $('#editorSidebarToggle')?.addEventListener('click', toggleDesktopSidebar);
   $('#editorBackBtn')?.addEventListener('click', () => globalThis.__mojianBack());
   $('#editorSyncBtn')?.addEventListener('click', async () => { const r = await sync.syncNow({ manual: true }); toast(r.ok ? '已同步' : (r.needsPair ? '需要配对码' : '本地已存')); });
@@ -3213,6 +3226,7 @@ function bindGlobalEvents() {
       e.preventDefault();
       ui.sidebarCollapsed = !ui.sidebarCollapsed;
       $('#app')?.classList.toggle('sidebar-collapsed', ui.sidebarCollapsed);
+      syncSidebarExpandBtn();
       return;
     }
     if ((e.ctrlKey || e.metaKey) && e.key === '\\' && isDesktop() && ui.view === 'editor') {
