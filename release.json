@@ -1,19 +1,19 @@
 {
-  "version": "1.5.2",
-  "versionCode": 28,
-  "publishedAt": "2026-12-23T11:04:00Z",
-  "htmlUrl": "https://github.com/Moiradimension/mojian/releases/tag/v1.5.2",
-  "notes": "墨笺 v1.5.2：本地优先中文小说写作工具（Android + Windows 桌面端），新增 12 款多品类书籍封面与 6 档文字位置/横竖排定制（同步 EPUB 3），全面强化长按稳定性、WebView 崩溃恢复与桌面端侧栏交互。",
+  "version": "1.5.3",
+  "versionCode": 29,
+  "publishedAt": "2026-12-23T11:22:00Z",
+  "htmlUrl": "https://github.com/Moiradimension/mojian/releases/tag/v1.5.3",
+  "notes": "墨笺 v1.5.3：本地优先中文小说写作工具（Android + Windows 桌面端），内置 12 款多品类书籍封面、紧致横竖排书名与作者署名装帧及长书名平衡断行，支持应用内自动检测与更新及多端同步。",
   "apkAsset": {
-    "name": "mojian-v1.5.2.apk",
-    "url": "https://github.com/Moiradimension/mojian/releases/download/v1.5.2/mojian-v1.5.2.apk",
+    "name": "mojian-v1.5.3.apk",
+    "url": "https://github.com/Moiradimension/mojian/releases/download/v1.5.3/mojian-v1.5.3.apk",
     "size": 8448578,
-    "sha256": "1718F8703C19812500F1D139E5EC50643F64CC3E56E7CF3FEEA0B72EC94CC59F"
+    "sha256": "6A8EAC078972D84D1391A557F748D5D71AEF2E36BEB542C43E3BF26CC7DBED21"
   },
   "winAsset": {
-    "name": "mojian-windows-v1.5.2.zip",
-    "url": "https://github.com/Moiradimension/mojian/releases/download/v1.5.2/mojian-windows-v1.5.2.zip",
-    "size": 8490138,
-    "sha256": "3A2A26413F12C283085F96D43E0B16787F3CFE402D0FBDC1457BC05DD906ADD7"
+    "name": "mojian-windows-v1.5.3.zip",
+    "url": "https://github.com/Moiradimension/mojian/releases/download/v1.5.3/mojian-windows-v1.5.3.zip",
+    "size": 8491967,
+    "sha256": "18005D5E260454CC96679056221A1927F3F6F7B8FE5D12A06582387141045944"
   }
 }

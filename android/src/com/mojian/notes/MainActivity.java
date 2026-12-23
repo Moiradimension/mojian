@@ -959,7 +959,7 @@ public class MainActivity extends Activity {
                 long code = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P ? pi.getLongVersionCode() : pi.versionCode;
                 return "{\"version\":" + jsQuote(pi.versionName) + ",\"versionCode\":" + code + "}";
             } catch (Exception e) {
-                return "{\"version\":\"1.5.2\",\"versionCode\":28}";
+                return "{\"version\":\"1.5.3\",\"versionCode\":29}";
             }
         }
 

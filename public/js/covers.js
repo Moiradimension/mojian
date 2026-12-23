@@ -1,4 +1,4 @@
-// Genre-oriented book cover presets, text placement & SVG renderer for 墨笺
+// Genre-oriented book cover presets, cohesive title+author lockup, long-title balancing & EPUB 3 SVG
 // Zero external images, zero heavy blur; shared by Shelf cards, Cover Preview & EPUB 3 export.
 import { escapeHtml } from './utils.js';
 
@@ -102,6 +102,51 @@ export function resolveBookCover(book, fallbackIndex = 0) {
   return { presetId: preset.id, preset, pos, dir, showAuthor };
 }
 
+// Split long book titles into balanced chunks (prefers spaces / punctuation near midpoint)
+export function splitBalancedLines(rawTitle, maxLines = 2, maxCharsPerLine = 7) {
+  const clean = String(rawTitle || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return ['新书'];
+  if (clean.length <= maxCharsPerLine || maxLines <= 1) return [clean];
+
+  // Try natural delimiter split first (· / ： / ， / 空格 / —)
+  const mid = clean.length / 2;
+  let bestIdx = -1;
+  let bestDist = Infinity;
+  for (let i = 2; i < clean.length - 1; i++) {
+    const ch = clean[i];
+    if (' ·・:：,，—-之的'.includes(ch)) {
+      const cut = ' ·・:：,，—-'.includes(ch) ? i : i + 1;
+      const d = Math.abs(cut - mid);
+      if (d < bestDist && cut >= 2 && clean.length - cut >= 2) {
+        bestDist = d;
+        bestIdx = cut;
+      }
+    }
+  }
+  const splitAt = (bestIdx > 0 && bestDist <= Math.max(3, clean.length * 0.3))
+    ? bestIdx
+    : Math.ceil(clean.length / 2);
+
+  let first = clean.slice(0, splitAt).replace(/[ ·・:：,，—-]+$/, '').trim();
+  let rest = clean.slice(splitAt).replace(/^[ ·・:：,，—-]+/, '').trim();
+  if (!first) return [rest || clean];
+  if (!rest) return [first];
+
+  if (maxLines === 2) {
+    if (first.length > maxCharsPerLine + 1) first = `${first.slice(0, maxCharsPerLine)}…`;
+    if (rest.length > maxCharsPerLine + 1) rest = `${rest.slice(0, maxCharsPerLine)}…`;
+    return [first, rest];
+  }
+  return [first, ...splitBalancedLines(rest, maxLines - 1, maxCharsPerLine)];
+}
+
+export function getTitleLengthClass(len) {
+  if (len <= 2) return 'is-short';
+  if (len <= 5) return 'is-normal';
+  if (len <= 10) return 'is-medium';
+  return 'is-long';
+}
+
 function motifSvgBody(motif, strokeColor, accentColor) {
   switch (motif) {
     case 'dot-frame':
@@ -122,9 +167,9 @@ function motifSvgBody(motif, strokeColor, accentColor) {
         <rect x="15" y="15" width="12" height="12" fill="none" stroke="${accentColor}" stroke-width="1.4"/>
         <circle cx="21" cy="21" r="2.2" fill="${accentColor}"/>`;
     case 'seal':
-      return `<rect x="13" y="0" width="10" height="140" fill="${accentColor}" opacity="0.28"/>
+      return `<rect x="13" y="0" width="10" height="140" fill="${accentColor}" opacity="0.24"/>
         <rect x="10" y="10" width="80" height="120" fill="none" stroke="${strokeColor}" stroke-width="1.4"/>
-        <rect x="72" y="108" width="10" height="16" fill="${accentColor}" opacity="0.9"/>`;
+        <rect x="72" y="108" width="10" height="16" fill="${accentColor}" opacity="0.32"/>`;
     case 'orbit':
       return `<ellipse cx="50" cy="86" rx="48" ry="18" transform="rotate(-24 50 86)" fill="none" stroke="${strokeColor}" stroke-width="1.4"/>
         <circle cx="74" cy="42" r="5.5" fill="${accentColor}" opacity="0.9"/>
@@ -159,14 +204,35 @@ function motifSvgBody(motif, strokeColor, accentColor) {
 export function renderBookCoverInnerHtml(book, fallbackIndex = 0, { isPreview = false } = {}) {
   const { preset, pos, dir, showAuthor } = resolveBookCover(book, fallbackIndex);
   const rawTitle = String(book?.title || '新书').replace(/^示例\s*[·・]\s*/, '').trim() || '新书';
-  const maxChars = isPreview ? 14 : (dir === 'horizontal' ? 10 : 7);
-  const shortTitle = rawTitle.slice(0, maxChars);
-  const authorText = showAuthor ? String(book?.author || '').trim().slice(0, 8) : '';
-  const lenCls = shortTitle.length >= 7 ? 'is-long' : shortTitle.length <= 2 ? 'is-short' : '';
+  const maxTitleChars = isPreview ? 18 : 14;
+  const displayTitle = rawTitle.length > maxTitleChars ? `${rawTitle.slice(0, maxTitleChars - 1)}…` : rawTitle;
+  const lenCls = getTitleLengthClass(displayTitle.length);
+  const authorText = showAuthor ? String(book?.author || '').trim().slice(0, isPreview ? 10 : 8) : '';
   const svg = `<svg class="bc-motif" viewBox="0 0 100 140" preserveAspectRatio="none" aria-hidden="true">${motifSvgBody(preset.motif, preset.lineHex, preset.accent)}</svg>`;
-  return `${svg}<span class="bc-text pos-${pos} dir-${dir} ${lenCls}">
-    <span class="bc-title">${escapeHtml(shortTitle)}</span>
-    ${authorText && isPreview ? `<span class="bc-author">${escapeHtml(authorText)}</span>` : ''}
+
+  if (dir === 'vertical') {
+    const maxCols = isPreview ? 2 : 2;
+    const colMax = isPreview ? 8 : 6;
+    const cols = splitBalancedLines(displayTitle, maxCols, colMax);
+    const leftSide = pos === 'top-left' || pos === 'bottom-left';
+    const titleHtml = `<span class="bc-vcols">${cols.map((c) => `<span class="bc-vcol">${escapeHtml(c)}</span>`).join('')}</span>`;
+    const authorHtml = authorText ? `<span class="bc-author bc-vauthor">${escapeHtml(authorText)}</span>` : '';
+    return `${svg}<span class="bc-stage pos-${pos}">
+      <span class="bc-lockup dir-vertical ${leftSide ? 'is-left' : ''} ${lenCls}">
+        ${authorHtml}${titleHtml}
+      </span>
+    </span>`;
+  }
+
+  // Horizontal cohesive lockup: title -> delicate hairline -> author right underneath!
+  const authorHtml = authorText
+    ? `<span class="bc-rule" aria-hidden="true"></span><span class="bc-author">${escapeHtml(authorText)}</span>`
+    : '';
+  return `${svg}<span class="bc-stage pos-${pos}">
+    <span class="bc-lockup dir-horizontal align-${pos} ${lenCls}">
+      <span class="bc-title">${escapeHtml(displayTitle)}</span>
+      ${authorHtml}
+    </span>
   </span>`;
 }
 
@@ -190,40 +256,53 @@ function xmlEsc(s) {
     .replace(/'/g, '&apos;');
 }
 
-// High-resolution 800×1200 EPUB 3 SVG matching the user's chosen cover preset & title placement
+// High-resolution 800×1200 EPUB 3 SVG matching the exact cohesive lockup & balanced long-title wrapping
 export function buildEpubCoverSvg(book, authorOverride = '') {
   const { preset, pos, dir, showAuthor } = resolveBookCover(book, 0);
-  const title = String(book?.title || '未命名作品').trim().slice(0, 18);
-  const author = showAuthor ? String(authorOverride || book?.author || '墨笺').trim().slice(0, 20) : '';
+  const rawTitle = String(book?.title || '未命名作品').trim();
+  const displayTitle = rawTitle.length > 22 ? `${rawTitle.slice(0, 21)}…` : rawTitle;
+  const author = showAuthor ? String(authorOverride || book?.author || '').trim().slice(0, 20) : '';
 
-  const coords = {
-    'top-left':     { x: 110, y: 210, anchor: 'start',  ax: 110, ay: 1060 },
-    'top-center':   { x: 400, y: 210, anchor: 'middle', ax: 400, ay: 1060 },
-    'top-right':    { x: 690, y: 210, anchor: 'end',    ax: 400, ay: 1060 },
-    'center':       { x: 400, y: 580, anchor: 'middle', ax: 400, ay: 1060 },
-    'bottom-left':  { x: 110, y: 920, anchor: 'start',  ax: 110, ay: 1040 },
-    'bottom-right': { x: 690, y: 920, anchor: 'end',    ax: 690, ay: 1040 },
-  }[pos] || { x: 400, y: 580, anchor: 'middle', ax: 400, ay: 1060 };
-
-  let textNode = '';
+  const nodes = [];
   if (dir === 'vertical') {
-    const vx = pos.endsWith('left') ? 160 : pos.endsWith('right') ? 640 : 400;
-    const vy = pos.startsWith('top') ? 170 : pos === 'center' ? 330 : 480;
-    textNode = `<text x="${vx}" y="${vy}" writing-mode="tb" glyph-orientation-vertical="0" font-family="serif" font-size="68" font-weight="700" letter-spacing="10" fill="${preset.fg}">${xmlEsc(title)}</text>`;
+    const cols = splitBalancedLines(displayTitle, 3, 8);
+    const fSize = displayTitle.length > 10 ? 54 : displayTitle.length > 5 ? 62 : 70;
+    const colGap = fSize + 18;
+    const startY = pos.startsWith('top') ? 160 : pos === 'center' ? 300 : 460;
+    const baseRightX = pos.endsWith('left') ? (150 + (cols.length - 1) * colGap) : pos.endsWith('right') ? 650 : (400 + ((cols.length - 1) * colGap) / 2);
+    cols.forEach((col, i) => {
+      const cx = baseRightX - i * colGap;
+      nodes.push(`<text x="${cx}" y="${startY}" writing-mode="tb" glyph-orientation-vertical="0" font-family="serif" font-size="${fSize}" font-weight="700" letter-spacing="8" fill="${preset.fg}">${xmlEsc(col)}</text>`);
+    });
+    if (author) {
+      const isLeft = pos.endsWith('left');
+      const ax = isLeft ? (baseRightX + 62) : (baseRightX - (cols.length - 1) * colGap - 62);
+      const ay = startY + Math.max(240, Math.max(...cols.map((c) => c.length)) * (fSize + 8) - 20);
+      nodes.push(`<text x="${ax}" y="${Math.min(1060, ay)}" text-anchor="end" writing-mode="tb" font-family="sans-serif" font-size="28" letter-spacing="6" fill="${preset.fg}" opacity="0.78">${xmlEsc(author)}</text>`);
+    }
   } else {
-    const fSize = title.length > 10 ? 50 : 62;
-    textNode = `<text x="${coords.x}" y="${coords.y}" text-anchor="${coords.anchor}" font-family="serif" font-size="${fSize}" font-weight="700" letter-spacing="4" fill="${preset.fg}">${xmlEsc(title)}</text>`;
+    const lines = splitBalancedLines(displayTitle, 3, 9);
+    const fSize = displayTitle.length > 12 ? 48 : displayTitle.length > 6 ? 56 : 68;
+    const lineH = Math.round(fSize * 1.32);
+    const totalH = lines.length * lineH + (author ? 74 : 0);
+    const anchor = pos.endsWith('left') ? 'start' : pos.endsWith('right') ? 'end' : 'middle';
+    const x = pos.endsWith('left') ? 108 : pos.endsWith('right') ? 692 : 400;
+    let y0 = pos.startsWith('top') ? 190 : pos === 'center' ? Math.round((1200 - totalH) / 2) + fSize : (1060 - totalH + fSize);
+    lines.forEach((ln, i) => {
+      nodes.push(`<text x="${x}" y="${y0 + i * lineH}" text-anchor="${anchor}" font-family="serif" font-size="${fSize}" font-weight="700" letter-spacing="4" fill="${preset.fg}">${xmlEsc(ln)}</text>`);
+    });
+    if (author) {
+      const ruleY = y0 + (lines.length - 1) * lineH + 34;
+      const rx1 = anchor === 'start' ? x : anchor === 'end' ? x - 76 : x - 38;
+      nodes.push(`<line x1="${rx1}" y1="${ruleY}" x2="${rx1 + 76}" y2="${ruleY}" stroke="${preset.fg}" stroke-width="2" opacity="0.4"/>`);
+      nodes.push(`<text x="${x}" y="${ruleY + 46}" text-anchor="${anchor}" font-family="sans-serif" font-size="28" letter-spacing="5" fill="${preset.fg}" opacity="0.8">${xmlEsc(author)}</text>`);
+    }
   }
-
-  const authorNode = author
-    ? `<text x="${coords.ax}" y="${coords.ay}" text-anchor="${coords.anchor}" font-family="sans-serif" font-size="28" letter-spacing="4" fill="${preset.fg}" opacity="0.78">${xmlEsc(author)}</text>`
-    : '';
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 1200" width="800" height="1200">
   <rect width="800" height="1200" fill="${preset.bg}"/>
   <g transform="scale(8, 8.5714)">${motifSvgBody(preset.motif, preset.lineHex, preset.accent)}</g>
-  ${textNode}
-  ${authorNode}
+  ${nodes.join('\n  ')}
 </svg>`;
 }

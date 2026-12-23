@@ -655,53 +655,95 @@ input::placeholder, textarea::placeholder { color: var(--ink-muted); opacity: 0.
 }
 .book-cover {
   position: relative; overflow: hidden;
-  width: 58px; height: 80px; border-radius: 7px; flex: none;
+  width: 64px; height: 90px; border-radius: 7px; flex: none;
   background: var(--bc-bg, #262522); color: var(--bc-fg, #F2EEE6);
   box-shadow: inset 0 0 0 1px rgba(255,255,255,0.12), 0 2px 8px rgba(0,0,0,0.08);
   padding: 0; display: block; text-align: start;
   -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
 }
 .book-cover .bc-motif { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
-.book-cover .bc-text {
-  position: absolute; inset: 8px 7px;
-  display: flex; flex-direction: column; gap: 2px;
-  pointer-events: none; z-index: 1;
+/* Predictable horizontal-tb positioning stage for all 6 slots & both writing directions */
+.book-cover .bc-stage {
+  position: absolute; inset: 8px 7px; z-index: 1; pointer-events: none;
+  display: flex; flex-direction: column;
 }
+.book-cover .bc-stage.pos-top-left     { justify-content: flex-start; align-items: flex-start; }
+.book-cover .bc-stage.pos-top-center   { justify-content: flex-start; align-items: center; }
+.book-cover .bc-stage.pos-top-right    { justify-content: flex-start; align-items: flex-end; }
+.book-cover .bc-stage.pos-center       { justify-content: center;     align-items: center; }
+.book-cover .bc-stage.pos-bottom-left  { justify-content: flex-end;   align-items: flex-start; }
+.book-cover .bc-stage.pos-bottom-right { justify-content: flex-end;   align-items: flex-end; }
+
+/* Cohesive Title + Hairline + Author lockup (never drifts apart!) */
+.book-cover .bc-lockup { display: inline-flex; max-width: 100%; max-height: 100%; }
+.book-cover .bc-lockup.dir-horizontal { flex-direction: column; gap: 2px; }
+.book-cover .bc-lockup.dir-horizontal.align-top-left,
+.book-cover .bc-lockup.dir-horizontal.align-bottom-left  { align-items: flex-start; text-align: start; }
+.book-cover .bc-lockup.dir-horizontal.align-top-center,
+.book-cover .bc-lockup.dir-horizontal.align-center       { align-items: center;     text-align: center; }
+.book-cover .bc-lockup.dir-horizontal.align-top-right,
+.book-cover .bc-lockup.dir-horizontal.align-bottom-right { align-items: flex-end;   text-align: end; }
+
 .book-cover .bc-title {
-  font-family: var(--font-serif); font-size: 0.68rem; font-weight: 700;
-  line-height: 1.15; letter-spacing: 0.05em; color: var(--bc-fg, #F2EEE6);
-  overflow: hidden; max-width: 100%; max-height: 100%;
+  font-family: var(--font-serif); font-size: 0.66rem; font-weight: 700;
+  line-height: 1.18; letter-spacing: 0.03em; color: var(--bc-fg, #F2EEE6);
+  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; line-clamp: 3;
+  overflow: hidden; word-break: break-word; overflow-wrap: anywhere; text-wrap: balance;
+}
+.book-cover .bc-rule {
+  display: block; width: 12px; height: 1px; margin: 1px 0;
+  background: var(--bc-fg, #F2EEE6); opacity: 0.42; flex: none;
 }
 .book-cover .bc-author {
-  font-size: 0.62rem; letter-spacing: 0.06em; color: var(--bc-fg, #F2EEE6); opacity: 0.76;
+  font-family: var(--font-sans); font-size: 0.5rem; font-weight: 500;
+  line-height: 1.15; letter-spacing: 0.06em; color: var(--bc-fg, #F2EEE6); opacity: 0.8;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%;
 }
-.book-cover .bc-text.dir-vertical { writing-mode: vertical-rl; text-orientation: upright; }
-.book-cover .bc-text.dir-vertical .bc-title { letter-spacing: 0.08em; line-height: 1.12; }
-.book-cover .bc-text.dir-horizontal { writing-mode: horizontal-tb; word-break: break-all; }
-.book-cover .bc-text.dir-horizontal .bc-title { font-size: 0.64rem; line-height: 1.18; }
-.book-cover .bc-text.is-short .bc-title { font-size: 0.8rem; }
-.book-cover .bc-text.is-long .bc-title { font-size: 0.56rem; }
-.book-cover .bc-text.dir-vertical.pos-top-left     { justify-content: flex-end;   align-items: flex-start; }
-.book-cover .bc-text.dir-vertical.pos-top-center   { justify-content: center;     align-items: flex-start; }
-.book-cover .bc-text.dir-vertical.pos-top-right    { justify-content: flex-start; align-items: flex-start; }
-.book-cover .bc-text.dir-vertical.pos-center       { justify-content: center;     align-items: center; }
-.book-cover .bc-text.dir-vertical.pos-bottom-left  { justify-content: flex-end;   align-items: flex-end; }
-.book-cover .bc-text.dir-vertical.pos-bottom-right { justify-content: flex-start; align-items: flex-end; }
-.book-cover .bc-text.dir-horizontal.pos-top-left     { justify-content: flex-start; align-items: flex-start; text-align: start; }
-.book-cover .bc-text.dir-horizontal.pos-top-center   { justify-content: flex-start; align-items: center;     text-align: center; }
-.book-cover .bc-text.dir-horizontal.pos-top-right    { justify-content: flex-start; align-items: flex-end;   text-align: end; }
-.book-cover .bc-text.dir-horizontal.pos-center       { justify-content: center;     align-items: center;     text-align: center; }
-.book-cover .bc-text.dir-horizontal.pos-bottom-left  { justify-content: flex-end;   align-items: flex-start; text-align: start; }
-.book-cover .bc-text.dir-horizontal.pos-bottom-right { justify-content: flex-end;   align-items: flex-end;   text-align: end; }
+
+/* Vertical lockup: author sits snug right beside the title column (右题左署 / 左题右署) */
+.book-cover .bc-lockup.dir-vertical { flex-direction: row; align-items: flex-end; gap: 3px; }
+.book-cover .bc-lockup.dir-vertical.is-left { flex-direction: row-reverse; }
+.book-cover .bc-vcols { display: inline-flex; flex-direction: row-reverse; gap: 1px; align-items: flex-start; max-height: 100%; }
+.book-cover .bc-vcol {
+  writing-mode: vertical-rl; text-orientation: mixed;
+  font-family: var(--font-serif); font-size: 0.68rem; font-weight: 700;
+  line-height: 1.08; letter-spacing: 0.06em; color: var(--bc-fg, #F2EEE6);
+  max-height: 74px; overflow: hidden; white-space: nowrap;
+}
+.book-cover .bc-vauthor {
+  writing-mode: vertical-rl; text-orientation: mixed;
+  max-width: none; max-height: 60px; letter-spacing: 0.06em; flex: none;
+}
+
+/* Smart adaptive font-size tiers for short -> very long titles */
+.book-cover .bc-lockup.is-short .bc-title,
+.book-cover .bc-lockup.is-short .bc-vcol  { font-size: 0.78rem; }
+.book-cover .bc-lockup.is-normal .bc-title,
+.book-cover .bc-lockup.is-normal .bc-vcol { font-size: 0.66rem; }
+.book-cover .bc-lockup.is-medium .bc-title { font-size: 0.5625rem; line-height: 1.18; }
+.book-cover .bc-lockup.is-medium .bc-vcol  { font-size: 0.58rem; letter-spacing: 0.03em; }
+.book-cover .bc-lockup.is-long .bc-title   { font-size: 0.5rem; line-height: 1.16; }
+.book-cover .bc-lockup.is-long .bc-vcol    { font-size: 0.5rem; letter-spacing: 0.02em; }
 
 /* Cover Editor & Live Preview */
 .cover-editor-top { display: flex; gap: 1rem; align-items: flex-start; margin-bottom: 0.75rem; }
-.book-cover.is-preview { width: 96px; height: 134px; border-radius: 9px; box-shadow: 0 6px 20px rgba(0,0,0,0.14); }
-.book-cover.is-preview .bc-text { inset: 12px 11px; gap: 4px; }
-.book-cover.is-preview .bc-title { font-size: 0.96rem; }
-.book-cover.is-preview .bc-text.dir-horizontal .bc-title { font-size: 0.88rem; }
-.book-cover.is-preview .bc-text.is-short .bc-title { font-size: 1.15rem; }
-.book-cover.is-preview .bc-text.is-long .bc-title { font-size: 0.78rem; }
+.book-cover.is-preview { width: 104px; height: 146px; border-radius: 9px; box-shadow: 0 6px 20px rgba(0,0,0,0.14); }
+.book-cover.is-preview .bc-stage { inset: 12px 11px; }
+.book-cover.is-preview .bc-lockup.dir-horizontal { gap: 4px; }
+.book-cover.is-preview .bc-lockup.dir-vertical { gap: 6px; }
+.book-cover.is-preview .bc-vcols { gap: 2px; }
+.book-cover.is-preview .bc-rule { width: 18px; margin: 1px 0; }
+.book-cover.is-preview .bc-author { font-size: 0.64rem; letter-spacing: 0.08em; }
+.book-cover.is-preview .bc-vcol { max-height: 120px; }
+.book-cover.is-preview .bc-vauthor { max-height: 96px; }
+.book-cover.is-preview .bc-lockup.is-short .bc-title,
+.book-cover.is-preview .bc-lockup.is-short .bc-vcol  { font-size: 1.15rem; }
+.book-cover.is-preview .bc-lockup.is-normal .bc-title,
+.book-cover.is-preview .bc-lockup.is-normal .bc-vcol { font-size: 0.94rem; }
+.book-cover.is-preview .bc-lockup.is-medium .bc-title { font-size: 0.78rem; line-height: 1.24; }
+.book-cover.is-preview .bc-lockup.is-medium .bc-vcol  { font-size: 0.8rem; letter-spacing: 0.04em; }
+.book-cover.is-preview .bc-lockup.is-long .bc-title   { font-size: 0.68rem; line-height: 1.22; }
+.book-cover.is-preview .bc-lockup.is-long .bc-vcol    { font-size: 0.68rem; letter-spacing: 0.03em; }
 .cover-controls-col { flex: 1; min-inline-size: 0; display: flex; flex-direction: column; gap: 0.45rem; }
 .cover-pos-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
 .cover-pos-btn {

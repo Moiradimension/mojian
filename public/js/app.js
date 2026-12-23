@@ -2632,13 +2632,24 @@ function openBookCoverDialog(bookId) {
   };
   openModal({
     title: `封面与排版 · ${book.title}`,
-    bodyHtml: `<div id="coverEditorBox"></div><p class="muted-note" style="margin-top:0.6rem;font-size:0.74rem;">保存后书架与导出的 EPUB 3 电子书将同步使用此封面，并随局域网/云端同步。</p>`,
+    bodyHtml: `<div id="coverEditorBox"></div>
+      <label for="cvAuthorInput" class="field-label" style="margin-top:0.6rem;">作者署名（可选 · 留空则不显示）</label>
+      <input id="cvAuthorInput" type="text" class="full-input" value="${escapeHtml(book.author || '')}" placeholder="输入作者笔名，勾选「作者」即显示在封面" />
+      <p class="muted-note" style="margin-top:0.5rem;font-size:0.74rem;">保存后书架与导出的 EPUB 3 电子书将同步使用此封面，并随局域网/云端同步。</p>`,
     footerHtml: `<button type="submit" value="cancel" class="btn-secondary">取消</button><button type="submit" value="ok" class="btn-primary">应用封面</button>`,
     onMount: (form) => {
-      renderCoverEditorSection(state, $('#coverEditorBox', form), null, () => ({ title: book.title, author: book.author }));
+      const rerenderCover = renderCoverEditorSection(
+        state,
+        $('#coverEditorBox', form),
+        null,
+        () => ({ title: book.title, author: $('#cvAuthorInput', form)?.value.trim() || '' })
+      );
+      $('#cvAuthorInput', form)?.addEventListener('input', rerenderCover);
     },
-    onSubmit: async () => {
+    onSubmit: async (form) => {
+      const author = $('#cvAuthorInput', form)?.value.trim() || '';
       store.updateBook(bookId, {
+        author,
         cover: { preset: state.preset, pos: state.pos, dir: state.dir, showAuthor: state.showAuthor },
       });
       await store.flush();
