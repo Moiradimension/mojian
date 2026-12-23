@@ -63,8 +63,8 @@ export function stripForPreview(text, maxLen = 72) {
   return clean.length > maxLen ? `${clean.slice(0, maxLen)}…` : clean;
 }
 
-// One-tap Chinese novel typography beautifier
-export function beautifyNovelText(text, { indent = true, blankLineBetween = true, fixQuotes = true } = {}) {
+// One-tap Chinese novel typography beautifier (no extra blank lines between paragraphs)
+export function beautifyNovelText(text, { indent = true, blankLineBetween = false, fixQuotes = true } = {}) {
   if (!text) return '';
   let lines = String(text).replace(/\r\n?/g, '\n').split('\n');
 
@@ -310,7 +310,7 @@ export function formatBookAsTxt(book, volumes, entries, { indent = false } = {})
     .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
 
   const appendEntry = (e) => {
-    const body = indent ? beautifyNovelText(e.content, { indent: true, blankLineBetween: true, fixQuotes: false }) : (e.content || '');
+    const body = indent ? beautifyNovelText(e.content, { indent: true, blankLineBetween: false, fixQuotes: false }) : (e.content || '');
     parts.push(e.title || '未命名章节', '', body, '', '');
   };
 

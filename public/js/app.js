@@ -1979,15 +1979,30 @@ function openProofreadModal() {
   const chars = entry.bookId ? store.listEntries({ bookId: entry.bookId, kind: 'character' }) : [];
   const clues = entry.bookId ? store.listEntries({ bookId: entry.bookId, kind: 'world' }) : [];
   const res = proofreadChapter(ta.value, { characters: chars, clues });
-  const typeLabel = { punct: '标点', repeat: '重字', grammar: '用字', name: '人名' };
+  const typeLabel = { punct: '标点', repeat: '重字', grammar: '用字', typo: '错字', name: '人名' };
+  const matchedSet = new Set((res.chapterMatchedClues || []).map((c) => c.id));
+  const charNote = res.mentionedChars.length
+    ? `<p class="muted-note" style="margin-top:0.65rem;color:var(--ink);">本章出场人物：${res.mentionedChars.map((c) => `${escapeHtml(c.title)} <span class="mono" style="color:var(--ink-muted);">×${c.hitCount}</span>`).join('、')}</p>`
+    : (res.totalCharacterSheets === 0
+        ? `<p class="muted-note" style="margin-top:0.65rem;">尚未建立人物卡，在「人物」中添加后即可自动统计出场与检测人名错字。</p>`
+        : `<p class="muted-note" style="margin-top:0.65rem;">本章未匹配到已建档人物姓名（已建 ${res.totalCharacterSheets} 人，支持在人物卡标题用「/」写别名）。</p>`);
+  const clueSection = res.unresolvedClues.length
+    ? `<div style="margin-top:0.65rem;border-top:1px solid var(--rule);padding-top:0.45rem;">
+        <div class="field-label" style="margin:0 0 0.25rem;">待回收伏笔（${res.unresolvedClues.length}${matchedSet.size ? ` · 本章命中 ${matchedSet.size}` : ''}）</div>
+        ${res.unresolvedClues.slice(0, 8).map((c) => `<div class="setting-row" style="padding:0.35rem 0;">
+          <span style="flex:1;min-inline-size:0;font-size:0.82rem;">${matchedSet.has(c.id) ? `<strong style="color:var(--accent);">[本章] </strong>` : ''}${escapeHtml(c.title)}${c.clueChapter ? ` <span class="muted-note" style="margin:0;font-size:0.72rem;">(${escapeHtml(c.clueChapter)})</span>` : ''}</span>
+          <button type="button" class="mini-btn" data-resolve-clue="${escapeHtml(c.id)}">标为已回收</button>
+        </div>`).join('')}
+      </div>`
+    : `<p class="muted-note" style="margin-top:0.35rem;">当前无已埋待回收伏笔。</p>`;
   const bodyHtml = `
     <div class="stat-ledger" style="margin-top:0;">
       <div class="stat-cell"><span class="stat-k">检出提醒</span><span class="stat-v mono">${res.issues.length}</span></div>
       <div class="stat-cell"><span class="stat-k">出场人物</span><span class="stat-v mono">${res.mentionedChars.length}</span></div>
-      <div class="stat-cell"><span class="stat-k">未回收伏笔</span><span class="stat-v mono">${res.unresolvedClues.length}</span></div>
+      <div class="stat-cell"><span class="stat-k">待回收伏笔</span><span class="stat-v mono">${res.unresolvedClues.length}</span></div>
     </div>
     ${res.issues.length
-      ? `<div style="max-height:40dvh;overflow-y:auto;border:1px solid var(--rule);">
+      ? `<div style="max-height:38dvh;overflow-y:auto;border:1px solid var(--rule);">
           ${res.issues.map((it, idx) => `<div class="issue-row">
             <div class="issue-head-row">
               <button type="button" style="text-align:start;flex:1;min-inline-size:0;" data-jump-issue="${idx}">
@@ -1995,14 +2010,15 @@ function openProofreadModal() {
                 <div class="muted-note" style="margin:0.12rem 0 0;font-size:0.78rem;">…${escapeHtml(it.context)}…</div>
                 ${it.hint ? `<div class="muted-note" style="margin:0.08rem 0 0;font-size:0.72rem;color:var(--ink-muted);">${escapeHtml(it.hint)}</div>` : ''}
               </button>
-              ${it.replace !== null && it.replace !== undefined ? `<button type="button" class="issue-fix-btn" data-fix-issue="${idx}">修正</button>` : ''}
+              ${it.replace !== null && it.replace !== undefined ? `<button type="button" class="issue-fix-btn" data-fix-issue="${idx}">${it.replace === '' ? '删除' : '修正'}</button>` : ''}
             </div>
           </div>`).join('')}
         </div>`
-      : `<p class="muted-note" style="color:var(--ink);">本章未检出常见标点、重字、的/地/得或三字人名错字。</p>`}
+      : `<p class="muted-note" style="color:var(--ink);">本章未检出符号不配对、常见错字、重复标点、的/地/得或三字人名错字。</p>`}
     ${res.frequentTics?.length ? `<div class="tic-strip">${res.frequentTics.map((t) => `<span class="tic-chip mono">高频词「${escapeHtml(t.word)}」×${t.count}</span>`).join('')}</div>` : ''}
-    ${res.mentionedChars.length ? `<p class="muted-note" style="margin-top:0.65rem;">出场人物：${res.mentionedChars.map((c) => escapeHtml(c.title)).join('、')}</p>` : ''}
-    ${res.unresolvedClues.length ? `<p class="muted-note" style="margin-top:0.25rem;">本书待回收伏笔（${res.unresolvedClues.length}）：${res.unresolvedClues.slice(0, 6).map((c) => escapeHtml(c.title)).join('、')}</p>` : ''}
+    ${charNote}
+    ${clueSection}
+    <p class="muted-note" style="margin-top:0.5rem;font-size:0.72rem;">注：本地规则校对支持符号配对、115+ 常见错词、的/地/得与人物名检测；语境类同音字（如在/再、他/她）需人工通读确认。</p>
   `;
   openModal({
     title: '智能校对与伏笔检查',
@@ -2014,6 +2030,16 @@ function openProofreadModal() {
         dlg.close();
         toast(`已高亮 ${res.issues.length} 处（修改正文后自动清除）`);
       });
+      $$('[data-resolve-clue]', form).forEach((btn) => btn.addEventListener('click', () => {
+        const cid = btn.dataset.resolveClue;
+        const clue = store.state.entries[cid];
+        if (!clue) return;
+        store.updateEntry(cid, { clueStatus: 'resolved' });
+        sync.scheduleSync(300);
+        toast(`已回收伏笔：${clue.title}`);
+        dlg.close();
+        setTimeout(() => openProofreadModal(), 60);
+      }));
       $$('[data-fix-issue]', form).forEach((btn) => btn.addEventListener('click', () => {
         const it = res.issues[Number(btn.dataset.fixIssue)];
         if (!it || it.replace === null || it.replace === undefined) return;
@@ -2135,10 +2161,10 @@ function applyEditorAction(action) {
     }
     case 'beautify': {
       const before = ta.value;
-      const formatted = beautifyNovelText(before, { indent: store.settings.autoIndent, blankLineBetween: true, fixQuotes: true });
+      const formatted = beautifyNovelText(before, { indent: store.settings.autoIndent, blankLineBetween: false, fixQuotes: true });
       if (formatted === before) { toast('排版已整齐'); return; }
       tap('light'); store.saveSnapshot(entry, 'auto'); ta.value = formatted; recordUndo(formatted);
-      commitEditorChange({ trackWords: false }); toast('已排版（缩进 / 空行 / 引号）'); break;
+      commitEditorChange({ trackWords: false }); toast('已排版（缩进 / 引号 / 去空行）'); break;
     }
     case 'find': {
       const bar = $('#findBar'); bar.hidden = !bar.hidden;
@@ -3346,9 +3372,10 @@ function seedOfflineIfEmpty() {
   const ch1 = '　　雾是从凌晨三点涨起来的。\n\n　　林舟坐在灯塔二楼的木桌前，面前摊开一本边角卷起的航海志。煤油灯的灯芯被剪得很短，只够照亮纸面上那一行褪色的字——“逢七日大潮，旧港钟声自水下来。”\n\n　　窗外没有船笛，也没有海鸟。只有铁皮雨棚上偶尔滑落一滴水，“嗒”地敲在石阶上，像谁在替他数着时间。';
   store.state.entries['entry-demo-ch1'] = { id: 'entry-demo-ch1', bookId, volumeId: 'vol-demo-1', title: '第一章 凌晨三点的雾', content: ch1, status: 'draft', kind: 'chapter', tags: [], annotations: [], boundOutlineId: 'entry-demo-outline', wordCount: countNovelWords(ch1), pinned: false, order: 0, createdAt: now, updatedAt: now, deletedAt: null, purged: false, rev: 1, serverSeq: 0, baseSeq: 0 };
   store.state.entries['entry-demo-outline'] = { id: 'entry-demo-outline', bookId, volumeId: 'vol-demo-outline', title: '第一卷结构卡', content: '【起】林舟接替失踪守塔人，发现旧航海志。\n【承】每逢七日大潮，旧物被冲上码头。\n【转】认出停在 03:07 的怀表。', status: 'wip', kind: 'outline', tags: [], annotations: [], wordCount: 54, pinned: false, order: 0, createdAt: now, updatedAt: now, deletedAt: null, purged: false, rev: 1, serverSeq: 0, baseSeq: 0 };
+  store.state.entries['entry-demo-char1'] = { id: 'entry-demo-char1', bookId, volumeId: 'vol-demo-char', title: '林舟（主角）', content: '身份：新任守塔人 / 前旧书修复师\n性格：克制、爱做纸质笔记\n随身物品：停在 03:07 的怀表、黑色钢笔', status: 'done', kind: 'character', tags: ['主角'], annotations: [], wordCount: 39, pinned: false, order: 0, createdAt: now, updatedAt: now, deletedAt: null, purged: false, rev: 1, serverSeq: 0, baseSeq: 0 };
   store.state.entries['entry-demo-world1'] = { id: 'entry-demo-world1', bookId, volumeId: 'vol-demo-world', title: '伏笔 · 停在 03:07 的怀表', content: '第 1 章埋下“三点起雾”的时间锚点，预计第 5 章回收。', status: 'wip', kind: 'world', clueStatus: 'planted', clueChapter: '第1章埋', tags: [], annotations: [], wordCount: 28, pinned: false, order: 0, createdAt: now, updatedAt: now, deletedAt: null, purged: false, rev: 1, serverSeq: 0, baseSeq: 0 };
   store.state.entries['entry-demo-idea1'] = { id: 'entry-demo-idea1', bookId: null, volumeId: null, title: '一句对白', content: '“你记住的不是那天发生的事，而是每次讲起它时，替自己补上的那一半。”', status: 'draft', kind: 'idea', tags: [], annotations: [], wordCount: 34, pinned: true, order: 0, createdAt: now, updatedAt: now, deletedAt: null, purged: false, rev: 1, serverSeq: 0, baseSeq: 0 };
-  ['entry-demo-ch1', 'entry-demo-outline', 'entry-demo-world1', 'entry-demo-idea1'].forEach((id) => store.markDirty('entries', id));
+  ['entry-demo-ch1', 'entry-demo-outline', 'entry-demo-char1', 'entry-demo-world1', 'entry-demo-idea1'].forEach((id) => store.markDirty('entries', id));
   store.flush();
 }
 
