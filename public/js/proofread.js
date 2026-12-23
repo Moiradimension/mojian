@@ -79,11 +79,13 @@ function escapeRegExp(s) {
   return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-export function proofreadChapter(text, { characters = [], clues = [] } = {}) {
+export function proofreadChapter(text, { characters = [], clues = [], ignoreWords = [] } = {}) {
   const src = String(text || '');
+  const ignoreSet = new Set((ignoreWords || []).map((w) => String(w || '').trim()).filter(Boolean));
   const issues = [];
   const push = (type, label, match, index, hint = '', replace = null) => {
     if (issues.length >= 160) return;
+    if (ignoreSet.has(match) || ignoreSet.has(String(match || '').trim())) return;
     const start = Math.max(0, index - 10);
     const end = Math.min(src.length, index + match.length + 14);
     issues.push({
@@ -206,6 +208,7 @@ export function proofreadChapter(text, { characters = [], clues = [] } = {}) {
   const frequentTics = [];
   if (src.length >= 200) {
     for (const w of ticWords) {
+      if (ignoreSet.has(w)) continue;
       const cnt = src.split(w).length - 1;
       if (cnt >= 5) frequentTics.push({ word: w, count: cnt });
     }

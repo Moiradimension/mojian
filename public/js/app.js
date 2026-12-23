@@ -1,144 +1,44 @@
-// 墨笺 MR-001 v3 — Complete P0 + P1 + P2 Application Controller
-// Visual System: 相対性理論 / みらいレコーズ / SPREAD Editorial Minimalism
+// 墨笺 — Modular Application Controller
 import { LocalStore, STATUS_LABELS, KIND_LABELS, CLUE_LABELS } from './storage.js';
 import { SyncEngine } from './sync.js';
-import { renderQrSvg } from './qr.js';
 import { computeLineDiff, buildDiffHunks, splitTxtIntoChapters, generateNameEntries } from './diff.js';
 import { buildEpubBytes, buildDocxBytes, buildWordDocHtml, PLATFORM_PRESETS, formatForPlatform } from './epub.js';
 import { extractDocumentText } from './docx.js';
-import { proofreadChapter, verifyLibraryIntegrity } from './proofread.js';
+import { proofreadChapter } from './proofread.js';
+import { PAPER_PRESETS, UI_MODES, KIND_CODES, STATUS_CODES, EMPTY_SVG, NAME_CATEGORIES, renderNameGridHtml } from './constants.js';
+import { $, $$, isDesktop, isApkMode, pad2, pad3, syncStatusCode, openModal, confirmModal, createToaster } from './modals.js';
+import { createUndoController } from './undo.js';
+import { renderSyncView as renderSyncViewMod } from './views-sync.js';
+import { renderIdeasView as renderIdeasViewMod, renderSearchView as renderSearchViewMod } from './views-ideas-search.js';
 import {
-  countNovelWords,
-  countHanOnly,
-  countParagraphs,
-  formatRelativeTime,
-  formatNumber,
-  escapeHtml,
-  stripForPreview,
-  beautifyNovelText,
-  copyText,
-  downloadTextFile,
-  downloadBinaryFile,
-  hapticTap,
-  hashPin,
-  verifyPin,
-  encryptE2eePayload,
-  decryptE2eePayload,
-  isImeComposing,
-  formatBookAsTxt,
-  formatBookAsMarkdown,
-  uid,
+  countNovelWords, countHanOnly, countParagraphs, formatRelativeTime, formatNumber,
+  escapeHtml, stripForPreview, beautifyNovelText, copyText, downloadTextFile,
+  downloadBinaryFile, hapticTap, hashPin, verifyPin, encryptE2eePayload,
+  decryptE2eePayload, isImeComposing, formatBookAsTxt, formatBookAsMarkdown, uid,
 } from './utils.js';
 
 const store = new LocalStore();
 let sync = null;
 
 const ui = {
-  view: 'shelf',
-  prevView: 'shelf',
-  activeBookId: null,
-  activeBookTab: 'chapter',
-  activeEntryId: null,
-  worldFilter: 'all', // all | planted | resolved | pending
-  refOpenDesktop: false,
-  refTab: 'outline',  // outline | character | world | anno | names | neighbors
-  searchQuery: '',
-  focusMode: false,
-  selectedLanIdx: 0,
-  qrMode: 'web',      // web | apk
-  lastToastMsg: '',
-  toastTimer: null,
-  autoSnapTimer: null,
-  lastAutoSnapHash: '',
-  // Compact delta-based undo stack (stores patch ops instead of 80 full chapter copies!)
-  undoBase: '',
-  undoOps: [],        // [{ start, removed, inserted }]
-  redoOps: [],
-  suppressUndo: false,
-  lastSnapText: '',
-  lastUndoAt: 0,
-  findMatches: [],
-  findIndex: 0,
-  lastLightPaper: 'pure',
-  lastDarkPaper: 'night',
-  themeFilter: 'all', // all | light | dark
-  // Pomodoro focus timer
-  timerEndAt: null,
-  timerInterval: null,
-  // Name generator state
-  nameCat: 'modern',
-  nameList: [],
-  // Drag reorder & long-form view states
-  dragEntryId: null,
-  timelineSort: 'order', // order | story
-  compareEntryId: '',
-  // Lock state
-  unlocked: false,
-  unlockedBooks: new Set(),
-  hiddenAt: 0,
-  isComposing: false,
-  ttsActive: false,
+  view: 'shelf', prevView: 'shelf', activeBookId: null, activeBookTab: 'chapter', activeEntryId: null,
+  worldFilter: 'all', refOpenDesktop: false, refTab: 'outline',
+  searchQuery: '', searchScope: 'all', searchKind: 'all', pendingSearchJump: null,
+  batchMode: false, batchSelected: new Set(), ideaTagFilter: 'all', ideaSearch: '', lastMilestoneWords: 0,
+  focusMode: false, sidebarCollapsed: false, selectedLanIdx: 0, qrMode: 'web',
+  lastToastMsg: '', toastTimer: null, autoSnapTimer: null, lastAutoSnapHash: '',
+  undoBase: '', undoOps: [], redoOps: [], suppressUndo: false, lastSnapText: '', lastUndoAt: 0,
+  findMatches: [], findIndex: 0, lastLightPaper: 'pure', lastDarkPaper: 'night', themeFilter: 'all',
+  timerEndAt: null, timerInterval: null, nameCat: 'modern', nameList: [],
+  dragEntryId: null, timelineSort: 'order', compareEntryId: '', showBoundOutline: false,
+  unlocked: false, unlockedBooks: new Set(), hiddenAt: 0, isComposing: false, ttsActive: false,
   loadedFontFaces: new Map(),
 };
 
-const PAPER_PRESETS = [
-  { id: 'pure',     code: '01', name: '白紙', mode: 'light', bg: '#FDFDFB', fg: '#090909', rule: '#C8C8BE', accent: '#D62E4C' },
-  { id: 'hifi',     code: '封面', name: '黄书', mode: 'light', cover: 'hifi', coverMark: '33:21', bg: '#FBF0A8', fg: '#090909', rule: '#CBB84E', accent: '#C9283E' },
-  { id: 'chiffon',  code: '03', name: '霧桃', mode: 'light', bg: '#FAF5F6', fg: '#130D0E', rule: '#D5C3C6', accent: '#C83D5B' },
-  { id: 'shinsho',  code: '04', name: '新書', mode: 'light', bg: '#F3EFE5', fg: '#0F0E0A', rule: '#C7BEA8', accent: '#C22C3D' },
-  { id: 'acetate',  code: '05', name: '薄荷', mode: 'light', bg: '#ECF3F2', fg: '#081111', rule: '#B8CBC9', accent: '#007A86' },
-  { id: 'butter',   code: '06', name: '淡黄', mode: 'light', bg: '#FAF5E1', fg: '#141106', rule: '#CEC39B', accent: '#B8501A' },
-  { id: 'sky',      code: '07', name: '晴空', mode: 'light', bg: '#EFF4FA', fg: '#0A1018', rule: '#B9C8DC', accent: '#2757B8' },
-  { id: 'matcha',   code: '08', name: '若草', mode: 'light', bg: '#ECF3EA', fg: '#0C140C', rule: '#B8C8B4', accent: '#2F6E3E' },
-  { id: 'ash',      code: '09', name: '素灰', mode: 'light', bg: '#EAEAE7', fg: '#080808', rule: '#BBBBB3', accent: '#D62E4C' },
-  { id: 'jingle',   code: '封面', name: '天声', mode: 'dark',  cover: 'jingle', coverMark: '!', bg: '#070707', fg: '#F4F4EF', rule: '#303030', accent: '#FF3B4E' },
-  { id: 'oled',     code: '11', name: '纯黑', mode: 'dark',  bg: '#000000', fg: '#EAEAE4', rule: '#242424', accent: '#FF4D67' },
-  { id: 'night',    code: '12', name: '夜空', mode: 'dark',  bg: '#0A0B0E', fg: '#ECECE6', rule: '#343945', accent: '#FF5573' },
-  { id: 'slate',    code: '13', name: '午夜', mode: 'dark',  bg: '#101520', fg: '#E6ECF5', rule: '#324159', accent: '#5BB6FF' },
-  { id: 'forest',   code: '14', name: '深林', mode: 'dark',  bg: '#0E1612', fg: '#E5EFE8', rule: '#30453A', accent: '#6CD19B' },
-  { id: 'espresso', code: '15', name: '墨咖', mode: 'dark',  bg: '#171310', fg: '#EFE6DA', rule: '#443931', accent: '#E8925C' },
-];
-
-const KIND_CODES = { chapter: '章', outline: '纲', character: '人', world: '设', idea: '片' };
-const STATUS_CODES = { draft: '草稿', wip: '写作中', done: '已完成' };
-
-// Original deadpan geometric monoline emblems (cold geometry × light whimsy)
-const EMPTY_SVG = `<svg class="empty-glyph" width="54" height="54" viewBox="0 0 54 54" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true">
-  <rect x="11" y="9" width="32" height="36"/>
-  <circle cx="34" cy="18" r="3.2"/>
-  <line x1="17" y1="27" x2="31" y2="27"/>
-  <line x1="17" y1="33" x2="26" y2="33"/>
-  <path d="M8 14 L15 11" stroke-width="2.5"/>
-  <circle cx="39" cy="40" r="2.4" fill="var(--accent)" stroke="none"/>
-</svg>`;
-
-const $ = (sel, root = document) => root.querySelector(sel);
-const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
-const isDesktop = () => window.matchMedia('(min-width: 960px)').matches;
 const isNightMode = () => (PAPER_PRESETS.find((p) => p.id === store.settings.paper)?.mode === 'dark');
-const isApkMode = () => location.hostname === 'appassets.androidplatform.net' || Boolean(globalThis.AndroidBridge);
-const pad2 = (n) => String(Number(n) + 1).padStart(2, '0');
-const pad3 = (n) => String(Number(n) + 1).padStart(3, '0');
+function tap(style = 'light') { if (store.settings.haptics !== false) hapticTap(style); }
+const toast = createToaster(ui);
 
-function tap(style = 'light') {
-  if (store.settings.haptics !== false) hapticTap(style);
-}
-
-function syncStatusCode(status) {
-  return { synced: '已同步', syncing: '同步中', pending: '待同步', conflict: '有冲突', 'needs-pair': '未配对' }[status] || '仅本地';
-}
-
-function toast(message, durationMs = 2400) {
-  const el = $('#toastLive');
-  if (!el) return;
-  let text = String(message || '');
-  if (text === ui.lastToastMsg) text += '\u00A0';
-  ui.lastToastMsg = text;
-  if (ui.toastTimer) clearTimeout(ui.toastTimer);
-  el.textContent = text;
-  el.hidden = false;
-  ui.toastTimer = setTimeout(() => { el.hidden = true; el.textContent = ''; }, durationMs);
-}
 
 // ---------------------------------------------------------------------------
 // Custom Font Loader (IndexedDB FontFace)
@@ -174,8 +74,14 @@ function applySettings() {
   else ui.lastLightPaper = preset.id;
 
   const root = document.documentElement;
+  const uiMode = ['hybrid', 'journal', 'native'].includes(s.uiMode) ? s.uiMode : 'hybrid';
+  if (uiMode !== s.uiMode) s.uiMode = uiMode;
   root.setAttribute('data-paper', paper);
-  try { localStorage.setItem('mojian:paper', paper); } catch { /* ignore */ }
+  root.setAttribute('data-uimode', uiMode);
+  try {
+    localStorage.setItem('mojian:paper', paper);
+    localStorage.setItem('mojian:uimode', uiMode);
+  } catch { /* ignore */ }
 
   const fontVal = s.fontFamily || 'sans';
   if (fontVal.startsWith('custom:')) {
@@ -194,16 +100,18 @@ function applySettings() {
   }
 
   root.style.setProperty('--editor-size', `${s.fontSizeRem || 1.0625}rem`);
-  root.style.setProperty('--editor-lh', String(s.lineHeight || 1.9));
+  root.style.setProperty('--editor-lh', String(s.lineHeight || 1.92));
   root.style.setProperty('--editor-max-w', { narrow: '36rem', normal: '44rem', wide: '56rem' }[s.focusWidth] || '44rem');
   root.style.setProperty('--ref-pane-w', `${Math.max(240, Math.min(560, Number(s.refPaneWidth) || 320))}px`);
 
   const isDark = preset.mode === 'dark';
-  $('#metaThemeColor')?.setAttribute('content', preset.bg);
+  const edBg = getComputedStyle(root).getPropertyValue('--ed-bg').trim() || preset.bg;
+  const sysBg = (ui.view === 'editor' && uiMode !== 'journal') ? edBg : preset.bg;
+  $('#metaThemeColor')?.setAttribute('content', sysBg);
   $$('.theme-glyph').forEach((el) => { el.textContent = isDark ? '昼' : '夜'; });
 
   if (globalThis.AndroidBridge?.setTheme) {
-    try { globalThis.AndroidBridge.setTheme(preset.bg, isDark); } catch { /* ignore */ }
+    try { globalThis.AndroidBridge.setTheme(sysBg, isDark); } catch { /* ignore */ }
   }
 
   const pb = $('#punctBar');
@@ -223,27 +131,6 @@ function toggleDayNight() {
 // ---------------------------------------------------------------------------
 // Unified Opening Splash & Password Lock Curtain
 // ---------------------------------------------------------------------------
-const NAME_CATEGORIES = [
-  ['modern', '现代'],
-  ['classic', '古风'],
-  ['place', '地名'],
-  ['sect', '门派'],
-  ['west', '欧美名'],
-  ['west_place', '欧美地名'],
-];
-
-function renderNameGridHtml(list, cat, dataAttr) {
-  const wide = cat === 'west' || cat === 'west_place';
-  return `<div class="name-grid ${wide ? 'is-wide' : ''}">${list.map((it) => {
-    const label = typeof it === 'string' ? it : it.text;
-    const sub = typeof it === 'string' ? '' : (it.sub || '');
-    return `<button type="button" class="name-chip" ${dataAttr}="${escapeHtml(label)}">
-      <span>${escapeHtml(label)}</span>
-      ${sub ? `<span class="name-chip-sub">${escapeHtml(sub)}</span>` : ''}
-    </button>`;
-  }).join('')}</div>`;
-}
-
 function canBiometric() {
   try { return Boolean(globalThis.AndroidBridge?.canUseBiometric?.()); } catch { return false; }
 }
@@ -368,44 +255,6 @@ function updateSyncBadges() {
   if ($('#mobSyncDot')) $('#mobSyncDot').hidden = !(status === 'conflict' || status === 'needs-pair' || status === 'pending');
 }
 
-function openModal({ title, bodyHtml, footerHtml, onMount, onSubmit }) {
-  const dlg = $('#modalDialog'), form = $('#modalForm');
-  $('#modalTitle').textContent = title || '提示';
-  $('#modalBody').innerHTML = bodyHtml || '';
-  $('#modalFooter').innerHTML = footerHtml || `<button type="submit" value="ok" class="btn-primary">确定</button>`;
-  form.onsubmit = async (e) => {
-    if (e.submitter?.value === 'cancel') return;
-    if (onSubmit) {
-      e.preventDefault();
-      const res = await onSubmit(form, dlg);
-      if (res !== false) dlg.close('ok');
-    }
-  };
-  dlg.onclose = () => { dlg.returnValue = ''; form.onsubmit = null; };
-  if (!dlg.open) dlg.showModal();
-  if (onMount) onMount(form, dlg);
-}
-
-// Dedicated #confirmDialog prevents async `close` events from colliding with #modalDialog
-function confirmModal(title, message, confirmText = '确定', isDanger = false) {
-  return new Promise((resolve) => {
-    const dlg = $('#confirmDialog');
-    $('#confirmTitle').textContent = title || '确认';
-    $('#confirmBody').innerHTML = `<p class="muted-note" style="color:var(--ink);font-size:0.9rem;">${escapeHtml(message)}</p>`;
-    $('#confirmFooter').innerHTML = `<button type="submit" value="cancel" class="btn-secondary" autofocus>取消</button><button type="submit" value="ok" class="${isDanger ? 'btn-danger' : 'btn-primary'}">${escapeHtml(confirmText)}</button>`;
-    dlg.returnValue = '';
-    let settled = false;
-    const onClose = () => {
-      if (settled) return;
-      settled = true;
-      const confirmed = dlg.returnValue === 'ok';
-      dlg.returnValue = '';
-      resolve(confirmed);
-    };
-    dlg.addEventListener('close', onClose, { once: true });
-    if (!dlg.open) dlg.showModal();
-  });
-}
 
 // ---------------------------------------------------------------------------
 // Platform Fallbacks, Resizable Ref Splitter & Android Deep Link / Back
@@ -597,87 +446,21 @@ function startFocusTimer(minutes) {
   ui.timerInterval = setInterval(tick, 1000);
 }
 
-// ---------------------------------------------------------------------------
-// Compact Patch Undo / Redo Engine (avoids storing 80 full chapter copies!)
-// ---------------------------------------------------------------------------
-function diffSimplePatch(prev, next) {
-  if (prev === next) return null;
-  let start = 0;
-  const minLen = Math.min(prev.length, next.length);
-  while (start < minLen && prev.charCodeAt(start) === next.charCodeAt(start)) start++;
-  let endPrev = prev.length;
-  let endNext = next.length;
-  while (endPrev > start && endNext > start && prev.charCodeAt(endPrev - 1) === next.charCodeAt(endNext - 1)) {
-    endPrev--; endNext--;
-  }
-  return { start, removed: prev.slice(start, endPrev), inserted: next.slice(start, endNext) };
-}
-
-function updateUndoButtons() {
-  $('#btnUndo')?.setAttribute('aria-disabled', String(ui.undoOps.length === 0));
-  $('#btnRedo')?.setAttribute('aria-disabled', String(ui.redoOps.length === 0));
-}
-
-function resetUndo(text) {
-  ui.undoOps = [];
-  ui.redoOps = [];
-  ui.lastSnapText = String(text ?? '');
-  ui.lastUndoAt = 0;
-  updateUndoButtons();
-}
-
-function recordUndo(nextText) {
-  if (ui.suppressUndo) return;
-  const now = Date.now();
-  const patch = diffSimplePatch(ui.lastSnapText, nextText);
-  if (!patch) return;
-  const last = ui.undoOps[ui.undoOps.length - 1];
-  // Merge rapid sequential single-char inserts within 600ms
-  if (last && now - ui.lastUndoAt < 600 && !patch.removed && !last.removed && patch.start === last.start + last.inserted.length && patch.inserted.length <= 2) {
-    last.inserted += patch.inserted;
-  } else {
-    ui.undoOps.push(patch);
-    if (ui.undoOps.length > 200) ui.undoOps.shift();
-  }
-  ui.redoOps = [];
-  ui.lastSnapText = nextText;
-  ui.lastUndoAt = now;
-  updateUndoButtons();
-}
-
-function performUndo() {
-  const op = ui.undoOps.pop();
-  if (!op) { toast('无更早记录'); return; }
-  const ta = $('#editorTextarea');
-  const cur = ta.value;
-  const next = cur.slice(0, op.start) + op.removed + cur.slice(op.start + op.inserted.length);
-  ui.redoOps.push(op);
-  ui.suppressUndo = true;
-  ta.value = next;
-  ta.setSelectionRange(op.start + op.removed.length, op.start + op.removed.length);
-  ui.lastSnapText = next;
-  ui.suppressUndo = false;
-  updateUndoButtons();
-  commitEditorChange({ trackWords: false });
-  toast('已撤回');
-}
-
-function performRedo() {
-  const op = ui.redoOps.pop();
-  if (!op) { toast('已至最新'); return; }
-  const ta = $('#editorTextarea');
-  const cur = ta.value;
-  const next = cur.slice(0, op.start) + op.inserted + cur.slice(op.start + op.removed.length);
-  ui.undoOps.push(op);
-  ui.suppressUndo = true;
-  ta.value = next;
-  ta.setSelectionRange(op.start + op.inserted.length, op.start + op.inserted.length);
-  ui.lastSnapText = next;
-  ui.suppressUndo = false;
-  updateUndoButtons();
-  commitEditorChange({ trackWords: false });
-  toast('已恢复');
-}
+// Undo/Redo controller delegated to ./undo.js
+const undoCtrl = createUndoController({
+  ui,
+  getTextarea: () => $('#editorTextarea'),
+  onStateChange: (uLen, rLen) => {
+    $('#btnUndo')?.setAttribute('aria-disabled', String(uLen === 0));
+    $('#btnRedo')?.setAttribute('aria-disabled', String(rLen === 0));
+  },
+  onCommit: (opts) => commitEditorChange(opts),
+  toast,
+});
+const resetUndo = (t) => undoCtrl.resetUndo(t);
+const recordUndo = (t) => undoCtrl.recordUndo(t);
+const performUndo = () => undoCtrl.performUndo();
+const performRedo = () => undoCtrl.performRedo();
 
 // ---------------------------------------------------------------------------
 // Navigation
@@ -693,6 +476,10 @@ function navigate(view, opts = {}) {
     $('#viewEditor').style.transform = '';
   }
 
+  if (view !== 'book') {
+    ui.batchMode = false;
+    ui.batchSelected.clear();
+  }
   ui.prevView = ui.view;
   ui.view = view;
   if (opts.bookId !== undefined) ui.activeBookId = opts.bookId;
@@ -747,17 +534,17 @@ function renderSidebarTree() {
     tree.innerHTML = `<div class="tree-section-label">作品</div><p class="muted-note" style="padding:0 1.15rem;">暂无作品。</p>`;
     return;
   }
-  const html = [`<div class="tree-section-label">作品 (${String(books.length).padStart(2, '0')})</div>`];
+  const html = [`<div class="tree-section-label">作品</div>`];
   for (const b of books) {
     html.push(`<button type="button" class="tree-book-btn" data-open-book="${escapeHtml(b.id)}">
       <span class="tree-entry-title">${escapeHtml(b.title)}</span>
       <span class="tree-count">${formatNumber(store.bookWordCount(b.id))}</span>
     </button>`);
     if (ui.activeBookId === b.id || books.length === 1) {
-      store.listEntries({ bookId: b.id, kind: 'chapter' }).slice(0, 20).forEach((ch, idx) => {
+      store.listEntries({ bookId: b.id, kind: 'chapter' }).slice(0, 20).forEach((ch) => {
         const isActive = ui.view === 'editor' && ui.activeEntryId === ch.id;
         html.push(`<button type="button" class="tree-entry-btn ${isActive ? 'active' : ''}" data-open-entry="${escapeHtml(ch.id)}">
-          <span class="tree-entry-title"><span class="mono" style="font-size:0.68rem;margin-right:0.35rem;opacity:0.65;">${pad3(idx)}</span>${escapeHtml(ch.title || '无题')}</span>
+          <span class="tree-entry-title">${escapeHtml(ch.title || '无题')}</span>
           <span class="tree-count">${ch.wordCount || 0}</span>
         </button>`);
       });
@@ -779,7 +566,8 @@ function renderShelf() {
   const lastEntry = store.state.lastEntryId ? store.state.entries[store.state.lastEntryId] : null;
   const continueEntry = lastEntry && !lastEntry.deletedAt && !lastEntry.purged ? lastEntry : recents[0] || null;
   const trashCount = store.listTrash().length + store.listTrashBooks().length;
-  const todayLabel = new Date().toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' }).replace(/\//g, '.');
+  const nowDate = new Date();
+  const todayLabel = `${nowDate.getMonth() + 1}月${nowDate.getDate()}日`;
   const hmMode = store.settings.heatmapMode === '365' ? '365' : '35';
   const hmDays = store.getHeatmapDays(hmMode === '365' ? 364 : 35);
   const peakHour = store.getPeakWritingHour();
@@ -794,46 +582,55 @@ function renderShelf() {
   const lastSafeAt = Math.max(store.state.lastSyncAt || 0, store.state.lastBackupAt || 0, store.settings.webdavLocal?.lastSyncAt || 0);
   const daysSinceBackup = lastSafeAt ? Math.floor((Date.now() - lastSafeAt) / 86400000) : 0;
   const showBackupHint = isApkMode() && lastSafeAt > 0 && daysSinceBackup >= 7;
+  const conflictEntries = Object.values(store.state.entries).filter((e) => store.isEntryVisible(e) && e.conflictOf);
 
+  const coverAlts = ['', 'alt-1', 'alt-2', 'alt-3'];
   const booksHtml = books.length
     ? books.map((b, i) => {
+        const chList = store.listEntries({ bookId: b.id, kind: 'chapter' });
         const wc = store.bookWordCount(b.id);
-        const chCount = store.listEntries({ bookId: b.id, kind: 'chapter' }).length;
+        const chCount = chList.length;
         const noteCount = store.listEntries({ bookId: b.id, kind: 'character' }).length + store.listEntries({ bookId: b.id, kind: 'outline' }).length + store.listEntries({ bookId: b.id, kind: 'world' }).length;
         const prog = b.targetWords ? Math.min(100, Math.round((wc / b.targetWords) * 100)) : 0;
-        return `<article class="folio-row">
-          <div class="folio-num">${pad2(i)}</div>
-          <div class="folio-main">
-            <div class="folio-head">
-              <button type="button" class="folio-title" data-open-book="${escapeHtml(b.id)}">${b.locked ? '🔒 ' : ''}${escapeHtml(b.title)}</button>
-              <button type="button" class="rect-btn" data-new-ch-in-book="${escapeHtml(b.id)}">+ 新章</button>
+        const latestCh = [...chList].sort((a, z) => (z.updatedAt || 0) - (a.updatedAt || 0))[0] || null;
+        const shortCover = String(b.title || '新书').replace(/^示例\s*[·・]\s*/, '').trim().slice(0, 6);
+        const altCls = coverAlts[i % coverAlts.length];
+        return `<article class="book-card" data-book-card="${escapeHtml(b.id)}">
+          <button type="button" class="book-cover ${altCls}" data-open-book="${escapeHtml(b.id)}" aria-label="打开 ${escapeHtml(b.title)}">
+            <span class="book-cover-dot" aria-hidden="true"></span>
+            <span class="book-cover-title">${escapeHtml(shortCover)}</span>
+          </button>
+          <div class="book-card-main">
+            <div class="book-card-head">
+              <button type="button" class="book-card-title" data-open-book="${escapeHtml(b.id)}">${b.locked ? '🔒 ' : ''}${escapeHtml(b.title)}</button>
+              <button type="button" class="rect-btn" style="flex:none;" data-new-ch-in-book="${escapeHtml(b.id)}">新章</button>
             </div>
-            ${b.subtitle ? `<div class="folio-sub">${escapeHtml(b.subtitle)}</div>` : ''}
-            <div class="folio-meta">
+            ${b.subtitle ? `<div class="book-card-sub">${escapeHtml(b.subtitle)}</div>` : ''}
+            <div class="book-card-meta">
               <span>${formatNumber(wc)} 字</span>
-              <span>${String(chCount).padStart(2, '0')} 章</span>
-              <span>${String(noteCount).padStart(2, '0')} 设定</span>
-              <span>进度 ${prog}%</span>
+              <span>${chCount} 章</span>
+              ${noteCount ? `<span>${noteCount} 条设定</span>` : ''}
+              ${b.targetWords ? `<span>${prog}%</span>` : ''}
             </div>
-            <div class="folio-actions">
-              <button type="button" class="mini-btn" data-open-book="${escapeHtml(b.id)}">目录</button>
-              <button type="button" class="mini-btn" data-open-export="${escapeHtml(b.id)}">导出</button>
-              <button type="button" class="mini-btn" data-edit-book="${escapeHtml(b.id)}">编辑</button>
-              <button type="button" class="mini-btn" style="color:var(--accent);" data-del-book="${escapeHtml(b.id)}">删除</button>
+            ${b.targetWords ? `<div class="book-card-bar"><i style="width:${prog}%"></i></div>` : ''}
+            <div class="book-card-foot">
+              ${latestCh
+                ? `<button type="button" class="book-continue-link" data-open-entry="${escapeHtml(latestCh.id)}">续写 · ${escapeHtml(stripForPreview(latestCh.title || '无题', 14))} →</button>`
+                : `<button type="button" class="book-continue-link" data-new-ch-in-book="${escapeHtml(b.id)}">写第一章 →</button>`}
+              <button type="button" class="book-more-btn" data-book-menu="${escapeHtml(b.id)}" aria-label="更多操作">⋯</button>
             </div>
           </div>
         </article>`;
       }).join('')
-    : `<div class="empty-box">${EMPTY_SVG}<p>尚无在写作品。</p><div class="btn-row" style="justify-content:center;"><button type="button" class="btn-primary" id="emptyNewBookBtn">+ 新建第一部作品</button></div></div>`;
+    : `<div class="empty-box">${EMPTY_SVG}<p>还没有在写作品</p><div class="btn-row" style="justify-content:center;"><button type="button" class="btn-primary pill-add" id="emptyNewBookBtn">新建第一部作品</button></div></div>`;
 
   const recentsHtml = recents.map((e) => {
     const b = e.bookId ? store.state.books[e.bookId] : null;
-    const code = e.conflictOf ? '冲突' : (KIND_CODES[e.kind] || '记');
     return `<article class="index-row">
       <button type="button" class="index-row-btn" data-open-entry="${escapeHtml(e.id)}">
         <div class="index-row-top">
-          <div class="index-row-title"><span class="index-code ${e.conflictOf ? 'conflict' : ''}">[${code}]</span>${escapeHtml(e.title || '无题')}</div>
-          <span class="mono" style="font-size:0.72rem;color:var(--ink-muted);flex:none;">${e.wordCount || 0} 字</span>
+          <div class="index-row-title">${e.conflictOf ? `<span class="index-code conflict">冲突</span>` : ''}${escapeHtml(e.title || '无题')}</div>
+          <span style="font-size:0.74rem;color:var(--ink-muted);flex:none;font-variant-numeric:tabular-nums;">${e.wordCount || 0} 字</span>
         </div>
         <div class="index-row-preview">${escapeHtml(stripForPreview(e.content, 68))}</div>
         <div class="index-row-meta"><span>${b ? escapeHtml(b.title) : '断片'}</span><span>${formatRelativeTime(e.updatedAt)}</span></div>
@@ -846,55 +643,53 @@ function renderShelf() {
       <div class="header-brand page-title-wrap mobile-only">
         <span class="header-wordmark">墨笺</span>
       </div>
-      <div class="page-title-wrap desktop-only" style="align-items:baseline;gap:0.65rem;">
-        <span class="page-title" style="font-size:1.05rem;">书架</span>
+      <div class="page-title-wrap desktop-only" style="align-items:baseline;">
+        <span class="page-title">书架</span>
       </div>
       <button type="button" class="icon-btn mono-icon-btn mobile-only" data-theme-toggle aria-label="切换昼夜模式">
         <span class="theme-glyph">${isNightMode() ? '昼' : '夜'}</span>
       </button>
-      <button type="button" class="rect-btn mobile-only" id="shelfAppearanceBtn" aria-label="主题、排版与密码锁">设置</button>
-      <button type="button" class="btn-primary" id="shelfNewBookBtn">+ 新建</button>
+      <button type="button" class="rect-btn mobile-only" id="shelfAppearanceBtn" aria-label="外观与设置">设置</button>
+      <button type="button" class="btn-primary pill-add" id="shelfNewBookBtn">新建</button>
     </header>
     <div class="page-inner">
-      ${showBackupHint ? `<div class="inline-banner" style="margin-bottom:0.85rem;"><span>已 ${daysSinceBackup} 天未同步/备份。</span><button type="button" class="mini-btn" data-nav="sync">去交信</button></div>` : ''}
-      <section class="hero-specimen" aria-label="今日码字记录">
-        <div class="specimen-top-meta">
-          <span class="tape-bar">LOG ${todayLabel}</span>
-          <button type="button" class="ghost-link mono" id="editGoalBtn">TARGET ${formatNumber(today.goal)}</button>
+      ${conflictEntries.length ? `<div class="inline-banner" style="margin:0 0 0.75rem;"><span>有 ${conflictEntries.length} 处同步冲突副本待合并</span><button type="button" class="mini-btn" data-open-entry="${escapeHtml(conflictEntries[0].id)}">去查看</button></div>` : ''}
+      ${showBackupHint ? `<div class="inline-banner" style="margin:0 0 0.9rem;"><span>已 ${daysSinceBackup} 天未同步或备份</span><button type="button" class="mini-btn" data-nav="sync">去同步</button></div>` : ''}
+      <section class="today-strip" aria-label="今日写作">
+        <div class="today-left">
+          <span class="today-date">${todayLabel}${streak > 0 ? ` · 连续 ${streak} 天` : ''}${peakHour ? ` · 常写 ${peakHour.label}` : ''}</span>
+          <span class="today-words">今天写了 <strong>${today.words.toLocaleString('en-US')}</strong> 字 · 目标 <button type="button" class="today-goal-btn" id="editGoalBtn">${formatNumber(today.goal)}</button></span>
         </div>
-        <div>
-          <span class="big-counter">${today.words.toLocaleString('en-US')}</span>
-          <span class="counter-denom">/ ${today.goal.toLocaleString('en-US')} 净增 · ${pct}%</span>
+        <div class="today-ring-wrap">
+          <div class="mini-ring" style="--pct:${pct}%" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100" aria-label="今日进度 ${pct}%"></div>
         </div>
-        <div class="streak-meta">累计录入 ${today.gross.toLocaleString('en-US')} 字 · 连续 ${streak} 天${peakHour ? ` · 高效时段 ${peakHour.label}` : ''}</div>
-        <div class="razor-progress" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100" aria-label="今日目标进度">
-          <div class="razor-progress-fill ${pct >= 100 ? 'done' : ''}" style="width:${pct}%"></div>
-        </div>
-        <div class="btn-row" style="margin:0;">
-          ${continueEntry ? `<button type="button" class="btn-primary" data-open-entry="${escapeHtml(continueEntry.id)}">继续写作 · ${escapeHtml(stripForPreview(continueEntry.title || '无题', 12))}</button>` : ''}
-          <button type="button" class="btn-secondary" id="quickIdeaBtn">+ 记断片</button>
-          <button type="button" class="btn-secondary" id="shelfNameGenBtn">起名器</button>
-          ${trashCount > 0 ? `<button type="button" class="btn-secondary" id="openTrashFromShelfBtn">回收站 (${trashCount})</button>` : ''}
-        </div>
-        <details class="heatmap-details" ${hmMode === '365' ? 'open' : ''}>
-          <summary>码字热力图（点选查看每日字数）</summary>
-          <div class="filter-strip" style="margin:0.35rem 0 0;">
-            <button type="button" class="mini-btn ${hmMode === '35' ? 'active' : ''}" id="hmMode35">近 35 天</button>
-            <button type="button" class="mini-btn ${hmMode === '365' ? 'active' : ''}" id="hmMode365">近 1 年</button>
-          </div>
-          <div class="${hmMode === '365' ? 'heatmap-scroll' : ''}">
-            <div class="heatmap-grid ${hmMode === '365' ? 'is-yearly' : ''}" id="heatmapGrid" role="group" aria-label="写作记录热力图">
-              ${hmDays.map((d, idx) => `<button type="button" class="hm-cell" data-hm-idx="${idx}" data-level="${d.level}" aria-pressed="${idx === hmDays.length - 1}" aria-label="${d.key} 净增 ${d.words} 字" title="${d.key}: ${d.words} 字"></button>`).join('')}
-            </div>
-          </div>
-          <div id="heatmapDetail" class="heatmap-detail" aria-live="polite"></div>
-        </details>
       </section>
 
-      <div class="ledger-section-head"><h2>作品 (${String(books.length).padStart(2, '0')})</h2></div>
+      <div class="shelf-quick-row">
+        ${continueEntry ? `<button type="button" class="btn-secondary" data-open-entry="${escapeHtml(continueEntry.id)}">续写 · ${escapeHtml(stripForPreview(continueEntry.title || '无题', 10))}</button>` : ''}
+        <button type="button" class="btn-secondary" id="quickIdeaBtn">记断片</button>
+        <button type="button" class="btn-secondary" id="shelfNameGenBtn">起名器</button>
+        ${trashCount > 0 ? `<button type="button" class="btn-secondary" id="openTrashFromShelfBtn">回收站 · ${trashCount}</button>` : ''}
+      </div>
+
+      <details class="heatmap-details" ${hmMode === '365' ? 'open' : ''}>
+        <summary>写作记录</summary>
+        <div class="filter-strip" style="margin:0.4rem 0 0;">
+          <button type="button" class="mini-btn ${hmMode === '35' ? 'active' : ''}" id="hmMode35">近 35 天</button>
+          <button type="button" class="mini-btn ${hmMode === '365' ? 'active' : ''}" id="hmMode365">近一年</button>
+        </div>
+        <div class="${hmMode === '365' ? 'heatmap-scroll' : ''}">
+          <div class="heatmap-grid ${hmMode === '365' ? 'is-yearly' : ''}" id="heatmapGrid" role="group" aria-label="写作记录热力图">
+            ${hmDays.map((d, idx) => `<button type="button" class="hm-cell" data-hm-idx="${idx}" data-level="${d.level}" aria-pressed="${idx === hmDays.length - 1}" aria-label="${d.key} 净增 ${d.words} 字" title="${d.key}: ${d.words} 字"></button>`).join('')}
+          </div>
+        </div>
+        <div id="heatmapDetail" class="heatmap-detail" aria-live="polite"></div>
+      </details>
+
+      <div class="ledger-section-head"><h2>作品</h2></div>
       <div class="ledger-list">${booksHtml}</div>
 
-      ${recentsHtml ? `<div class="ledger-section-head"><h2>最近编辑</h2></div><div class="ledger-list">${recentsHtml}</div>` : ''}
+      ${recentsHtml ? `<div class="ledger-section-head"><h2>最近修改</h2></div><div class="ledger-list">${recentsHtml}</div>` : ''}
     </div>
   `;
 
@@ -928,6 +723,24 @@ function renderShelf() {
       tap('light');
       renderHmDetail(Number(btn.dataset.hmIdx));
     });
+  });
+
+  // Long-press / right-click on book card opens Book Action Sheet
+  $$('[data-book-card]', container).forEach((card) => {
+    const bid = card.dataset.bookCard;
+    let lpTimer = null, lx = 0, ly = 0, fired = false;
+    const stop = () => { if (lpTimer) { clearTimeout(lpTimer); lpTimer = null; } };
+    card.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      if (e.target.closest('.book-more-btn') || e.target.closest('[data-new-ch-in-book]')) return;
+      fired = false; lx = e.clientX; ly = e.clientY; stop();
+      lpTimer = setTimeout(() => { lpTimer = null; fired = true; tap('strong'); openBookActionSheet(bid); }, 480);
+    });
+    card.addEventListener('pointermove', (e) => { if (lpTimer && Math.hypot(e.clientX - lx, e.clientY - ly) > 10) stop(); });
+    card.addEventListener('pointerup', stop);
+    card.addEventListener('pointercancel', stop);
+    card.addEventListener('click', (e) => { if (fired) { e.preventDefault(); e.stopPropagation(); fired = false; } }, true);
+    card.addEventListener('contextmenu', (e) => { e.preventDefault(); stop(); openBookActionSheet(bid); });
   });
 }
 
@@ -1024,14 +837,15 @@ function renderBookView() {
       <div class="ledger-list">${manualRels.map((rel, rIdx) => `<div class="setting-row"><span><strong>${escapeHtml(rel.a)}</strong> ↔ <strong>${escapeHtml(rel.b)}</strong> · <span style="color:var(--accent);font-weight:600;">${escapeHtml(rel.label)}</span>${rel.chapterRef ? ` <span class="muted-note" style="margin:0;">(${escapeHtml(rel.chapterRef)})</span>` : ''}</span><button type="button" class="mini-btn" data-del-rel="${rIdx}">删</button></div>`).join('')}${edges.filter((e) => !e.label).sort((a, b) => b.co - a.co).map((e) => `<div class="setting-row"><span><strong>${escapeHtml(names[e.i])}</strong> ↔ <strong>${escapeHtml(names[e.j])}</strong></span><span class="mono" style="color:var(--ink-muted);">共现 ${e.co} 章</span></div>`).join('')}${(!edges.length && !manualRels.length) ? `<p class="muted-note">尚未检测到共现或手动关系标签。</p>` : ''}</div>`;
     }
   } else if (tab === 'trash') {
-    const deleted = store.listTrash().filter((e) => !e.bookId || e.bookId === book.id);
+    // Strictly show only this book's trashed items (never mix in global deleted 断片!)
+    const deleted = store.listTrash().filter((e) => e.bookId === book.id);
     bodyHtml = deleted.length
       ? `<div class="btn-row" style="margin:0 0 0.75rem;"><button type="button" class="btn-danger" id="emptyBookTrashBtn">清空回收站 (${deleted.length})</button></div>
          <div class="ledger-list">${deleted.map((e) => `
           <article class="index-row">
-            <div class="index-row-title"><span class="index-code">[删]</span>${escapeHtml(e.title || '无题')}</div>
+            <div class="index-row-title">${escapeHtml(e.title || '无题')}</div>
             <div class="index-row-preview">${escapeHtml(stripForPreview(e.content))}</div>
-            <div class="index-row-meta"><span>${e.wordCount || 0}W</span><span>${formatRelativeTime(e.deletedAt)}</span></div>
+            <div class="index-row-meta"><span>${e.wordCount || 0} 字</span><span>${formatRelativeTime(e.deletedAt)}</span></div>
             <div class="card-action-row">
               <button type="button" class="btn-secondary" data-restore-entry="${escapeHtml(e.id)}">恢复</button>
               <button type="button" class="mini-btn" style="color:var(--accent);" data-purge-entry="${escapeHtml(e.id)}">彻底删除</button>
@@ -1039,10 +853,7 @@ function renderBookView() {
           </article>`).join('')}</div>`
       : `<div class="empty-box">${EMPTY_SVG}回收站为空。</div>`;
   } else {
-    let vols = store.listVolumes(book.id, tab);
-    if (!vols.length) {
-      vols = [store.createVolume({ bookId: book.id, title: { chapter: '第一卷', outline: '大纲与细纲', character: '人物档案', world: '设定与伏笔' }[tab], kind: tab })];
-    }
+    const vols = store.listVolumes(book.id, tab);
 
     if (tab === 'world') {
       bodyHtml += `<div class="filter-strip">
@@ -1054,64 +865,91 @@ function renderBookView() {
 
     const volIds = new Set(vols.map((v) => v.id));
     const filterClue = (e) => tab !== 'world' || ui.worldFilter === 'all' || (e.clueStatus || 'pending') === ui.worldFilter;
+    const allVisibleIds = [];
+    const batchOn = Boolean(ui.batchMode);
+
+    if (batchOn) {
+      bodyHtml += `<div class="batch-bar" role="region" aria-label="批量操作">
+        <span style="font-size:0.8rem;font-weight:600;margin-right:auto;">已选 ${ui.batchSelected.size} 篇</span>
+        <button type="button" class="mini-btn" id="batchAllBtn">全选</button>
+        <button type="button" class="mini-btn" data-batch-status="draft">草稿</button>
+        <button type="button" class="mini-btn" data-batch-status="wip">写作中</button>
+        <button type="button" class="mini-btn" data-batch-status="done">已完成</button>
+        <button type="button" class="mini-btn" id="batchMoveVolBtn">移至卷</button>
+        <button type="button" class="mini-btn" style="color:var(--accent);" id="batchDelBtn">删除</button>
+        <button type="button" class="mini-btn active" id="batchExitBtn">完成</button>
+      </div>`;
+    }
 
     const rowHtml = (e, idx, total) => {
+      allVisibleIds.push(e.id);
+      const checked = ui.batchSelected.has(e.id);
       const clueBadge = tab === 'world' ? `<button type="button" class="mini-btn mono" data-cycle-clue="${escapeHtml(e.id)}">${e.clueStatus === 'resolved' ? '已回收' : e.clueStatus === 'planted' ? '已埋' : '待构思'}</button>` : '';
-      return `<article class="index-row" draggable="true" data-drag-id="${escapeHtml(e.id)}">
-        <button type="button" class="index-row-btn" data-open-entry="${escapeHtml(e.id)}">
-          <div class="index-row-top">
-            <div class="index-row-title">
-              <span class="index-code ${e.conflictOf ? 'conflict' : (e.clueStatus === 'resolved' ? 'clue-resolved' : '')}">${e.conflictOf ? '[!]' : pad3(idx)}</span>${escapeHtml(e.title || '无题')}
+      return `<article class="index-row ${batchOn ? 'index-row-with-chk' : ''}" draggable="${!batchOn}" data-drag-id="${escapeHtml(e.id)}">
+        ${batchOn ? `<input type="checkbox" class="batch-chk" data-batch-chk="${escapeHtml(e.id)}" ${checked ? 'checked' : ''} aria-label="选择 ${escapeHtml(e.title || '无题')}" />` : ''}
+        <div class="${batchOn ? 'index-row-inner' : ''}">
+          <button type="button" class="index-row-btn" ${batchOn ? `data-batch-toggle="${escapeHtml(e.id)}"` : `data-open-entry="${escapeHtml(e.id)}"`}>
+            <div class="index-row-top">
+              <div class="index-row-title">
+                <span class="index-code ${e.conflictOf ? 'conflict' : (e.clueStatus === 'resolved' ? 'clue-resolved' : '')}">${e.conflictOf ? '冲突' : String(idx + 1).padStart(2, '0')}</span>${escapeHtml(e.title || '无题')}
+              </div>
+              <span style="font-size:0.74rem;color:var(--ink-muted);flex:none;font-variant-numeric:tabular-nums;">${e.wordCount || 0} 字</span>
             </div>
-            <span class="mono" style="font-size:0.72rem;color:var(--ink-muted);flex:none;">${e.wordCount || 0}W</span>
-          </div>
-          <div class="index-row-preview">${escapeHtml(stripForPreview(e.content, 64))}</div>
-          <div class="index-row-meta">
-            <span>${e.conflictOf ? '冲突' : (STATUS_CODES[e.status] || '草稿')}</span>
-            ${e.clueChapter ? `<span>@${escapeHtml(e.clueChapter)}</span>` : ''}
-            <span>${formatRelativeTime(e.updatedAt)}</span>
-          </div>
-        </button>
-        <div class="card-action-row">
-          <span class="drag-handle" title="拖拽排序" aria-label="拖拽排序">≡</span>
-          <button type="button" class="mini-btn mono" data-move-entry="${escapeHtml(e.id)}" data-delta="-1" ${idx === 0 ? 'disabled' : ''}>↑</button>
-          <button type="button" class="mini-btn mono" data-move-entry="${escapeHtml(e.id)}" data-delta="1" ${idx === total - 1 ? 'disabled' : ''}>↓</button>
-          ${clueBadge}
-          ${e.conflictOf ? `<button type="button" class="mini-btn" style="border-color:var(--accent);color:var(--accent);" data-merge-conflict="${escapeHtml(e.id)}">合并对比</button>` : ''}
-          <button type="button" class="mini-btn" data-copy-entry="${escapeHtml(e.id)}">复制</button>
-          <button type="button" class="mini-btn" data-del-entry="${escapeHtml(e.id)}">删</button>
+            <div class="index-row-preview">${escapeHtml(stripForPreview(e.content, 64))}</div>
+            <div class="index-row-meta">
+              <span>${e.conflictOf ? '冲突副本' : (STATUS_CODES[e.status] || '草稿')}</span>
+              ${e.clueChapter ? `<span>${escapeHtml(e.clueChapter)}</span>` : ''}
+              <span>${formatRelativeTime(e.updatedAt)}</span>
+            </div>
+          </button>
+          ${batchOn ? '' : `<div class="card-action-row">
+            <span class="drag-handle" title="拖拽排序（支持跨卷）" aria-label="拖拽排序">≡</span>
+            <button type="button" class="mini-btn" data-move-entry="${escapeHtml(e.id)}" data-delta="-1" ${idx === 0 ? 'disabled' : ''}>↑</button>
+            <button type="button" class="mini-btn" data-move-entry="${escapeHtml(e.id)}" data-delta="1" ${idx === total - 1 ? 'disabled' : ''}>↓</button>
+            ${clueBadge}
+            ${e.conflictOf ? `<button type="button" class="mini-btn" style="color:var(--accent);font-weight:600;" data-merge-conflict="${escapeHtml(e.id)}">合并对比</button>` : ''}
+            <button type="button" class="mini-btn" data-entry-menu="${escapeHtml(e.id)}">更多</button>
+            <button type="button" class="mini-btn" data-del-entry="${escapeHtml(e.id)}">删</button>
+          </div>`}
         </div>
       </article>`;
     };
 
-    bodyHtml += vols.map((vol, vi) => {
+    bodyHtml += vols.map((vol) => {
       const list = store.listEntries({ bookId: book.id, volumeId: vol.id, kind: tab }).filter(filterClue);
       const vw = list.reduce((s, e) => s + (e.wordCount || 0), 0);
       return `<details class="volume-group" open>
-        <summary>
-          <span><span class="mono" style="font-size:0.72rem;color:var(--ink-muted);margin-right:0.45rem;">卷 ${pad2(vi)}</span>${escapeHtml(vol.title)} <span class="mono" style="font-size:0.71rem;font-weight:400;color:var(--ink-muted);">/ ${list.length} · ${formatNumber(vw)}</span></span>
+        <summary data-drop-vol="${escapeHtml(vol.id)}">
+          <span>${escapeHtml(vol.title)} <span style="font-size:0.74rem;font-weight:400;color:var(--ink-muted);margin-left:0.3rem;font-variant-numeric:tabular-nums;">${list.length} 篇 · ${formatNumber(vw)} 字</span></span>
           <span class="btn-row" style="margin:0;">
-            <button type="button" class="mini-btn mono" data-new-entry-vol="${escapeHtml(vol.id)}" data-new-entry-kind="${tab}">+ 新建</button>
+            <button type="button" class="mini-btn" data-new-entry-vol="${escapeHtml(vol.id)}" data-new-entry-kind="${tab}">+ 新建</button>
             <button type="button" class="mini-btn" data-rename-vol="${escapeHtml(vol.id)}">改名</button>
+            <button type="button" class="mini-btn" style="color:var(--accent);" data-delete-vol="${escapeHtml(vol.id)}">删卷</button>
           </span>
         </summary>
         <div class="volume-body">
-          ${list.length ? list.map((e, i) => rowHtml(e, i, list.length)).join('') : `<p class="muted-note" style="padding:0.45rem 0;">空。</p>`}
+          ${list.length ? list.map((e, i) => rowHtml(e, i, list.length)).join('') : `<p class="muted-note" style="padding:0.45rem 0;">本卷暂无内容（可拖拽章节到卷标题移入）。</p>`}
         </div>
       </details>`;
     }).join('');
 
     const orphans = store.listEntries({ bookId: book.id, kind: tab }).filter((e) => !volIds.has(e.volumeId)).filter(filterClue);
     if (orphans.length) {
-      bodyHtml += `<details class="volume-group" open><summary><span>未分卷 (${orphans.length})</span></summary><div class="volume-body">${orphans.map((e, i) => rowHtml(e, i, orphans.length)).join('')}</div></details>`;
+      bodyHtml += `<details class="volume-group" open><summary data-drop-vol=""><span>未分卷 (${orphans.length})</span></summary><div class="volume-body">${orphans.map((e, i) => rowHtml(e, i, orphans.length)).join('')}</div></details>`;
+    }
+
+    if (!vols.length && !orphans.length) {
+      bodyHtml += `<div class="empty-box">${EMPTY_SVG}暂无分卷或内容，点下方新建。</div>`;
     }
 
     bodyHtml += `<div class="btn-row">
       <button type="button" class="btn-secondary" id="newVolBtn">+ 新建分卷</button>
+      <button type="button" class="btn-secondary" id="bookBatchToggleBtn">${batchOn ? '退出多选' : '多选批量'}</button>
       <button type="button" class="btn-secondary" id="bookFindReplaceBtn">全书查找替换</button>
       <button type="button" class="btn-secondary" id="bookSnapshotsBtn">整书快照</button>
       <button type="button" class="btn-secondary" data-open-export="${escapeHtml(book.id)}">导出</button>
     </div>`;
+    ui._bookVisibleIds = allVisibleIds;
   }
 
   container.innerHTML = `
@@ -1140,6 +978,79 @@ function renderBookView() {
   $('#bookBackBtn')?.addEventListener('click', () => navigate('shelf'));
   $('#bookQuickNewBtn')?.addEventListener('click', () => createAndOpenEntry(book.id, null, tab === 'trash' ? 'chapter' : tab));
   $('#newVolBtn')?.addEventListener('click', () => openNewVolumeDialog(book.id, tab));
+  $('#bookBatchToggleBtn')?.addEventListener('click', () => {
+    ui.batchMode = !ui.batchMode;
+    ui.batchSelected.clear();
+    renderBookView();
+  });
+  $('#batchExitBtn')?.addEventListener('click', () => { ui.batchMode = false; ui.batchSelected.clear(); renderBookView(); });
+  $('#batchAllBtn')?.addEventListener('click', () => {
+    const all = ui._bookVisibleIds || [];
+    if (ui.batchSelected.size >= all.length) ui.batchSelected.clear();
+    else all.forEach((id) => ui.batchSelected.add(id));
+    renderBookView();
+  });
+  $$('[data-batch-chk]', container).forEach((chk) => chk.addEventListener('change', () => {
+    const id = chk.dataset.batchChk;
+    if (chk.checked) ui.batchSelected.add(id); else ui.batchSelected.delete(id);
+    renderBookView();
+  }));
+  $$('[data-batch-toggle]', container).forEach((btn) => btn.addEventListener('click', () => {
+    const id = btn.dataset.batchToggle;
+    if (ui.batchSelected.has(id)) ui.batchSelected.delete(id); else ui.batchSelected.add(id);
+    renderBookView();
+  }));
+  $$('[data-batch-status]', container).forEach((btn) => btn.addEventListener('click', async () => {
+    if (!ui.batchSelected.size) { toast('请先勾选条目'); return; }
+    const st = btn.dataset.batchStatus;
+    ui.batchSelected.forEach((id) => store.updateEntry(id, { status: st }));
+    await store.flush(); sync.scheduleSync(300);
+    toast(`已将 ${ui.batchSelected.size} 篇设为${STATUS_LABELS[st]}`);
+    ui.batchMode = false; ui.batchSelected.clear(); renderBookView();
+  }));
+  $('#batchMoveVolBtn')?.addEventListener('click', () => {
+    if (!ui.batchSelected.size) { toast('请先勾选条目'); return; }
+    const vols = store.listVolumes(book.id, tab);
+    if (!vols.length) { toast('请先新建目标分卷'); return; }
+    openModal({
+      title: `移动 ${ui.batchSelected.size} 篇至分卷`,
+      bodyHtml: `<label for="bmvSel" class="field-label" style="margin-top:0;">目标分卷</label><select id="bmvSel" class="full-input">${vols.map((v) => `<option value="${escapeHtml(v.id)}">${escapeHtml(v.title)}</option>`).join('')}</select>`,
+      onSubmit: async (form) => {
+        const tv = $('#bmvSel', form).value;
+        ui.batchSelected.forEach((id) => store.moveEntryToVolume(id, tv));
+        await store.flush(); sync.scheduleSync(300);
+        toast(`已移动 ${ui.batchSelected.size} 篇`);
+        ui.batchMode = false; ui.batchSelected.clear(); renderBookView(); renderSidebarTree();
+      },
+    });
+  });
+  $('#batchDelBtn')?.addEventListener('click', async () => {
+    if (!ui.batchSelected.size) { toast('请先勾选条目'); return; }
+    const n = ui.batchSelected.size;
+    if (await confirmModal('批量移入回收站', `确定将选中的 ${n} 篇移入回收站吗？`, '移入回收站', true)) {
+      ui.batchSelected.forEach((id) => store.softDeleteEntry(id));
+      await store.flush(); sync.scheduleSync(300);
+      toast(`已移入回收站 ${n} 篇`);
+      ui.batchMode = false; ui.batchSelected.clear(); renderBookView(); renderSidebarTree();
+    }
+  });
+  // Allow dropping a dragged entry onto a volume header (even empty volumes!)
+  $$('summary[data-drop-vol]', container).forEach((sum) => {
+    sum.addEventListener('dragover', (e) => {
+      if (!ui.dragEntryId) return;
+      e.preventDefault();
+      sum.classList.add('drop-vol-hover');
+    });
+    sum.addEventListener('dragleave', () => sum.classList.remove('drop-vol-hover'));
+    sum.addEventListener('drop', (e) => {
+      e.preventDefault();
+      sum.classList.remove('drop-vol-hover');
+      const targetVol = sum.dataset.dropVol || null;
+      if (ui.dragEntryId && store.moveEntryToVolume(ui.dragEntryId, targetVol)) {
+        tap('light'); sync.scheduleSync(300); toast('已移至目标分卷'); renderBookView(); renderSidebarTree();
+      }
+    });
+  });
   $('#bookFindReplaceBtn')?.addEventListener('click', () => openBookFindReplaceModal(book.id));
   $('#emptyBookTrashBtn')?.addEventListener('click', async () => {
     if (await confirmModal('清空回收站', '彻底删除后无法恢复，确定清空吗？', '彻底清空', true)) {
@@ -1212,508 +1123,55 @@ function renderBookView() {
         tap('light'); sync.scheduleSync(300); renderBookView();
       }
     });
-  });
-}
 
-// ---------------------------------------------------------------------------
-// View 3: Ideas (02 // 断片)
-// ---------------------------------------------------------------------------
-function renderIdeasView() {
-  const container = $('#viewIdeas');
-  const ideas = store.listEntries({ bookId: null, kind: 'idea' });
-  container.innerHTML = `
-    <header class="page-header">
-      <div class="page-title-wrap"><h1 class="page-title">断片</h1></div>
-      <button type="button" class="icon-btn mono-icon-btn mobile-only" data-theme-toggle aria-label="切换昼夜模式"><span class="theme-glyph">${isNightMode() ? '昼' : '夜'}</span></button>
-    </header>
-    <div class="page-inner">
-      <form id="ideaForm" class="quick-capture-box">
-        <label for="ideaInput" class="sr-only">记录断片</label>
-        <textarea id="ideaInput" placeholder="一句对白、一个场景、一闪而过的念头…"></textarea>
-        <div class="quick-capture-foot"><span class="muted-note" style="margin:0;font-size:0.72rem;">自动保存</span><button type="submit" class="btn-primary">记录</button></div>
-      </form>
-      <div class="ledger-list">
-        ${ideas.length ? ideas.map((e, i) => `
-          <article class="index-row">
-            <button type="button" class="index-row-btn" data-open-entry="${escapeHtml(e.id)}">
-              <div class="index-row-top">
-                <div class="index-row-title"><span class="index-code ${e.pinned ? 'conflict' : ''}">${e.pinned ? '[顶]' : `#${pad2(i)}`}</span>${escapeHtml(e.title || '断片')}</div>
-                <span class="mono" style="font-size:0.72rem;color:var(--ink-muted);">${e.wordCount || 0} 字</span>
-              </div>
-              <div class="index-row-preview" style="-webkit-line-clamp:4;line-clamp:4;color:var(--ink-2);">${escapeHtml(e.content || '')}</div>
-              <div class="index-row-meta"><span>${formatRelativeTime(e.updatedAt)}</span></div>
-            </button>
-            <div class="card-action-row">
-              <button type="button" class="mini-btn" data-pin-entry="${escapeHtml(e.id)}">${e.pinned ? '取消置顶' : '置顶'}</button>
-              <button type="button" class="mini-btn" data-move-to-book="${escapeHtml(e.id)}">转入作品</button>
-              <button type="button" class="mini-btn" data-copy-entry="${escapeHtml(e.id)}">复制</button>
-              <button type="button" class="mini-btn" data-del-entry="${escapeHtml(e.id)}">删</button>
-            </div>
-          </article>`).join('') : `<div class="empty-box">${EMPTY_SVG}尚无断片记录。</div>`}
-      </div>
-    </div>
-  `;
-  const form = $('#ideaForm'), input = $('#ideaInput');
-  form?.addEventListener('submit', (e) => {
-    e.preventDefault();
-    const val = input.value.trim(); if (!val) return;
-    tap('light');
-    store.createEntry({ bookId: null, volumeId: null, title: val.split('\n')[0].replace(/^[　\s]+/, '').slice(0, 22) || '断片', content: val, kind: 'idea', status: 'draft' });
-    input.value = ''; sync?.scheduleSync(400); toast('已记录'); renderIdeasView();
-  });
-  input?.addEventListener('keydown', (e) => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); form.requestSubmit(); } });
-}
-
-// ---------------------------------------------------------------------------
-// View 4: Global Search (03 // 索引)
-// ---------------------------------------------------------------------------
-function renderSearchView() {
-  const container = $('#viewSearch');
-  const q = ui.searchQuery || '';
-  container.innerHTML = `
-    <header class="page-header">
-      <div class="page-title-wrap"><h1 class="page-title">索引</h1></div>
-      <button type="button" class="icon-btn mono-icon-btn mobile-only" data-theme-toggle aria-label="切换昼夜模式"><span class="theme-glyph">${isNightMode() ? '昼' : '夜'}</span></button>
-    </header>
-    <div class="page-inner">
-      <form id="globalSearchForm" class="search-line-form">
-        <label for="globalSearchInput" class="sr-only">搜索词</label>
-        <input type="search" id="globalSearchInput" value="${escapeHtml(q)}" placeholder="检索人名、伏笔、章节或句子…" autocomplete="off" />
-        <button type="submit" class="btn-primary">搜索</button>
-      </form>
-      <div class="btn-row" style="margin:0 0 1rem;">
-        <button type="button" class="mini-btn" id="openGlobalReplaceBtn">全书批量查找替换</button>
-        <button type="button" class="mini-btn" id="openNameGenFromSearchBtn">随机起名器</button>
-      </div>
-      <div id="searchResults" class="ledger-list"></div>
-    </div>
-  `;
-  const input = $('#globalSearchInput');
-  const run = () => { ui.searchQuery = input.value.trim(); renderSearchResults(ui.searchQuery); };
-  $('#globalSearchForm')?.addEventListener('submit', (e) => { e.preventDefault(); run(); });
-  input?.addEventListener('input', run);
-  input?.addEventListener('keydown', (e) => { if (e.key === 'Enter' && isImeComposing(e)) e.preventDefault(); });
-  $('#openGlobalReplaceBtn')?.addEventListener('click', () => {
-    const bid = ui.activeBookId || store.listBooks()[0]?.id;
-    if (bid) openBookFindReplaceModal(bid); else toast('请先新建作品');
-  });
-  $('#openNameGenFromSearchBtn')?.addEventListener('click', openNameGeneratorModal);
-  renderSearchResults(q);
-}
-
-function highlightSnippet(text, query) {
-  const src = String(text || '');
-  const idx = src.toLowerCase().indexOf(query.toLowerCase());
-  if (idx < 0) return escapeHtml(stripForPreview(src, 86));
-  const start = Math.max(0, idx - 26), end = Math.min(src.length, idx + query.length + 52);
-  return `${escapeHtml((start > 0 ? '…' : '') + src.slice(start, idx).replace(/\n/g, ' '))}<mark class="hit">${escapeHtml(src.slice(idx, idx + query.length))}</mark>${escapeHtml(src.slice(idx + query.length, end).replace(/\n/g, ' ') + (end < src.length ? '…' : ''))}`;
-}
-
-function renderSearchResults(q) {
-  const out = $('#searchResults'); if (!out) return;
-  if (!q) { out.innerHTML = `<div class="empty-box">${EMPTY_SVG}检索范围：全部正文 / 大纲 / 人物 / 伏笔 / 断片。</div>`; return; }
-  const ql = q.toLowerCase();
-  const hits = Object.values(store.state.entries)
-    .filter((e) => !e.deletedAt && !e.purged && ((e.title || '').toLowerCase().includes(ql) || (e.content || '').toLowerCase().includes(ql)))
-    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-  if (!hits.length) { out.innerHTML = `<div class="empty-box">未检索到 “${escapeHtml(q)}”。</div>`; return; }
-  out.innerHTML = hits.map((e) => {
-    const b = e.bookId ? store.state.books[e.bookId] : null;
-    return `<article class="index-row"><button type="button" class="index-row-btn" data-open-entry="${escapeHtml(e.id)}">
-      <div class="index-row-title"><span class="index-code">[${KIND_CODES[e.kind] || 'NOTE'}]</span>${highlightSnippet(e.title || '无题', q)}</div>
-      <div class="index-row-preview" style="-webkit-line-clamp:3;line-clamp:3;">${highlightSnippet(e.content, q)}</div>
-      <div class="index-row-meta"><span>${b ? escapeHtml(b.title) : '断片'}</span><span>${e.wordCount || 0}W</span></div>
-    </button></article>`;
-  }).join('');
-}
-
-// ---------------------------------------------------------------------------
-// View 5: Sync / Direct APK WebDAV / App Lock / Beam / Export (04 // 交信)
-// ---------------------------------------------------------------------------
-function renderSyncView() {
-  const container = $('#viewSync');
-  const info = sync.serverInfo;
-  const isLocalServer = sync.isLocal && Boolean(info?.pairPin);
-  const apk = isApkMode();
-  const lanList = info?.lanUrls || [];
-  const selectedLan = lanList[Math.min(ui.selectedLanIdx, Math.max(0, lanList.length - 1))];
-  let qrSvg = '';
-  const qrValue = ui.qrMode === 'apk' ? selectedLan?.apkDeepLink : selectedLan?.pairUrl;
-  if (isLocalServer && qrValue) {
-    try { qrSvg = renderQrSvg(qrValue, { sizePx: 196, margin: 3 }); } catch { qrSvg = ''; }
-  }
-  const beams = store.listBeams();
-  const s = store.settings;
-  const wdLocal = s.webdavLocal || {};
-
-  container.innerHTML = `
-    <header class="page-header">
-      <div class="page-title-wrap"><h1 class="page-title">交信</h1></div>
-      <button type="button" class="icon-btn mono-icon-btn mobile-only" data-theme-toggle aria-label="切换昼夜模式"><span class="theme-glyph">${isNightMode() ? '昼' : '夜'}</span></button>
-      <button type="button" class="btn-primary mono" id="syncNowBtn">SYNC</button>
-    </header>
-    <div class="page-inner">
-      <section class="sync-block">
-        <h2><span class="led-dot" data-status="${escapeHtml(sync.status)}"></span> 同步状态 · ${escapeHtml(syncStatusCode(sync.status))}</h2>
-        <p class="muted-note">
-          设备：<strong>${escapeHtml(s.deviceName || '本机')}</strong> · 待传：<span class="mono">${store.dirtyCount()}</span>
-          · 上次同步：${store.state.lastSyncAt ? formatRelativeTime(store.state.lastSyncAt) : '未同步'}
-          ${apk ? ' · Android 端' : ''}
-        </p>
-        ${sync.lastError ? `<p class="error-note">${escapeHtml(sync.lastError)}</p>` : ''}
-        <div class="btn-row">
-          <button type="button" class="btn-secondary" id="editDeviceBtn">设备与服务器</button>
-          <button type="button" class="btn-secondary" id="syncAppearanceBtn">主题 · 设置</button>
-          <button type="button" class="btn-secondary" id="appLockBtn">${s.appLockHash ? '密码锁：已开' : '密码锁：未开'}</button>
-          <button type="button" class="btn-secondary" id="syncTrashBtn">回收站 (${store.listTrash().length + store.listTrashBooks().length})</button>
-        </div>
-        <div class="setting-row" style="border-bottom:0;padding-bottom:0;">
-          <label for="autoSyncToggle">停笔自动双向同步</label>
-          <input type="checkbox" id="autoSyncToggle" ${s.autoSync ? 'checked' : ''} />
-        </div>
-      </section>
-
-      ${!isLocalServer ? `
-        <section class="sync-block">
-          <h2>连接电脑局域网同步</h2>
-          <p class="muted-note">同一 Wi-Fi 下填入电脑「04 交信」显示的网址和 4 位 PIN，或粘贴配对链接。</p>
-          <form id="apkPairForm">
-            <label for="apkServerInput" class="field-label">服务器地址</label>
-            <input type="text" id="apkServerInput" class="full-input mono" value="${escapeHtml(s.syncServerUrl || '')}" placeholder="http://192.168.1.100:3780" />
-            <label for="apkPinInput" class="field-label">4 位配对码 (PIN)</label>
-            <input type="text" id="apkPinInput" class="full-input mono" inputmode="numeric" maxlength="6" placeholder="例如 4820" />
-            <div class="btn-row">
-              <button type="submit" class="btn-primary">连接并同步</button>
-              <button type="button" class="btn-secondary" id="pastePairLinkBtn">粘贴配对链接</button>
-            </div>
-          </form>
-        </section>
-      ` : `
-        <section class="sync-block">
-          <h2>手机扫码或填地址直连</h2>
-          ${lanList.length ? `
-            <div class="filter-strip">
-              <button type="button" class="mini-btn ${ui.qrMode === 'web' ? 'active' : ''}" data-qr-mode="web">浏览器扫码</button>
-              <button type="button" class="mini-btn ${ui.qrMode === 'apk' ? 'active' : ''}" data-qr-mode="apk">APK 直连扫码</button>
-            </div>
-            <div class="qr-grid">
-              <div class="qr-plate">${qrSvg}</div>
-              <div>
-                <p class="muted-note" style="color:var(--ink);">${ui.qrMode === 'apk' ? '用系统相机扫描此码可直接唤起已安装的「墨笺 APK」并自动配对。' : '手机浏览器扫码直接打开并自动配对；也可点下方下载 APK 局域网直装。'}</p>
-                ${lanList.length > 1 ? `<select id="lanSelect" class="full-input">${lanList.map((it, idx) => `<option value="${idx}" ${idx === ui.selectedLanIdx ? 'selected' : ''}>${escapeHtml(it.name)} — ${escapeHtml(it.url)}</option>`).join('')}</select>` : ''}
-                <div class="url-box">${escapeHtml(selectedLan.url)}</div>
-                <div style="display:flex;align-items:center;gap:0.75rem;margin-top:0.5rem;flex-wrap:wrap;">
-                  <span class="mono muted-note" style="margin:0;">PIN</span>
-                  <span class="pin-display">${escapeHtml(info.pairPin)}</span>
-                </div>
-                <div class="btn-row">
-                  <button type="button" class="btn-secondary" id="copyLanUrlBtn">复制网址</button>
-                  <button type="button" class="btn-secondary" id="copyPairDeepBtn">复制配对码链</button>
-                  <a class="btn-secondary" href="/download/mojian.apk" download>下载 APK</a>
-                  <button type="button" class="btn-secondary" id="resetPairBtn">重置 PIN</button>
-                </div>
-              </div>
-            </div>
-          ` : `<p class="error-note">未检测到局域网 IPv4，请检查 Wi-Fi。</p>`}
-        </section>
-      `}
-
-      <!-- Direct APK WebDAV (Works on 5G anywhere — ZERO PC required!) -->
-      ${apk ? `
-        <details class="details-box" ${wdLocal.url ? 'open' : ''}>
-          <summary><span>手机直连坚果云 WebDAV（无需电脑）</span><span class="mono" style="font-size:0.75rem;">+</span></summary>
-          <p class="muted-note">出门在外用 5G 也能直接把手机文稿备份或合并到坚果云 / Alist / Nextcloud（填写“应用专用密码”）。</p>
-          <form id="apkWebdavForm" style="padding:0.4rem 0 0.7rem;">
-            <label for="awdUrl" class="field-label">服务器地址</label>
-            <input type="url" id="awdUrl" class="full-input" value="${escapeHtml(wdLocal.url || '')}" placeholder="https://dav.jianguoyun.com/dav/" />
-            <label for="awdUser" class="field-label">账号</label>
-            <input type="text" id="awdUser" class="full-input" value="${escapeHtml(wdLocal.username || '')}" />
-            <label for="awdPass" class="field-label">应用专用密码</label>
-            <input type="password" id="awdPass" class="full-input" value="${escapeHtml(wdLocal.password || '')}" placeholder="应用专用密码" />
-            <label for="awdPath" class="field-label">远端路径</label>
-            <input type="text" id="awdPath" class="full-input" value="${escapeHtml(wdLocal.remotePath || 'mojian/mojian-sync.json')}" />
-            <label for="awdE2ee" class="field-label">端到端加密口令（可选 · AES-256-GCM）</label>
-            <input type="password" id="awdE2ee" class="full-input" value="${escapeHtml(wdLocal.e2eeKey || '')}" placeholder="留空不加密；填写后云端仅存密文" />
-            <label class="setting-row" style="border-bottom:0;"><span>停笔自动增量云同步</span><input id="awdAutoChk" type="checkbox" ${wdLocal.autoBackup ? 'checked' : ''} /></label>
-            <div class="btn-row">
-              <button type="submit" class="btn-secondary">保存</button>
-              <button type="button" class="btn-secondary" id="awdTestBtn">测试直连</button>
-              <button type="button" class="btn-primary" id="awdPushBtn">上传云端</button>
-              <button type="button" class="btn-secondary" id="awdPullBtn">拉取合并</button>
-            </div>
-            ${wdLocal.lastSyncAt ? `<p class="muted-note">上次同步：${formatRelativeTime(wdLocal.lastSyncAt)}</p>` : ''}
-          </form>
-        </details>
-      ` : ''}
-
-      <section class="sync-block">
-        <h2>隔空快传板</h2>
-        <form id="beamForm" class="quick-capture-box" style="border-top:0;margin:0;padding-top:0;">
-          <label for="beamInput" class="sr-only">输入快传文字</label>
-          <textarea id="beamInput" placeholder="发一句台词、链接或参考段落到另一端…"></textarea>
-          <div class="quick-capture-foot"><span class="muted-note" style="margin:0;font-size:0.72rem;">双向同步</span><button type="submit" class="btn-primary">发送</button></div>
-        </form>
-        <div class="beam-list">
-          ${beams.length ? beams.map((b) => `<div class="beam-item">
-            <div class="beam-text">${escapeHtml(b.text)}</div>
-            <div class="beam-meta">
-              <span>${escapeHtml(b.deviceLabel || '设备')} / ${formatRelativeTime(b.createdAt)}</span>
-              <span class="btn-row" style="margin:0;">
-                <button type="button" class="mini-btn" data-copy-beam="${escapeHtml(b.id)}">复制</button>
-                <button type="button" class="mini-btn" data-beam-to-idea="${escapeHtml(b.id)}">存断片</button>
-                <button type="button" class="mini-btn" data-del-beam="${escapeHtml(b.id)}">删</button>
-              </span>
-            </div>
-          </div>`).join('') : `<p class="muted-note">暂无快传记录。</p>`}
-        </div>
-      </section>
-
-      <section class="sync-block">
-        <h2>导出作品、备份与安全自检</h2>
-        ${(() => {
-          const allBooks = store.listBooks();
-          const ideaList = store.listEntries({ bookId: null, kind: 'idea' });
-          const chosenBookId = (ui.activeBookId && allBooks.some((b) => b.id === ui.activeBookId)) ? ui.activeBookId : (allBooks[0]?.id || '');
-          const curPlat = store.settings.exportPlatform || 'general';
-          if (allBooks.length) {
-            return `<label for="syncExportBookSelect" class="field-label" style="margin-top:0;">选择要导出的作品</label>
-              <select id="syncExportBookSelect" class="full-input">${allBooks.map((b) => `<option value="${escapeHtml(b.id)}" ${b.id === chosenBookId ? 'selected' : ''}>${escapeHtml(b.title)}（${formatNumber(store.bookWordCount(b.id))} 字）</option>`).join('')}</select>
-              <label for="syncExportPlatform" class="field-label">TXT 平台排版规范</label>
-              <select id="syncExportPlatform" class="full-input">${Object.entries(PLATFORM_PRESETS).map(([k, v]) => `<option value="${k}" ${k === curPlat ? 'selected' : ''}>${v.label}</option>`).join('')}</select>
-              <div class="btn-row">
-                <button type="button" class="btn-primary mono" data-sync-exp="docx">.DOCX (真 Word)</button>
-                <button type="button" class="btn-secondary mono" data-sync-exp="epub">.EPUB 3 (含封面)</button>
-                <button type="button" class="btn-secondary mono" data-sync-exp="txt">.TXT</button>
-                <button type="button" class="btn-secondary mono" data-sync-exp="md">.MD</button>
-                <button type="button" class="btn-secondary" id="syncOpenExportModalBtn">按卷导出…</button>
-              </div>`;
-          }
-          if (ideaList.length) {
-            return `<p class="muted-note">当前暂无作品，可直接导出全部断片（${ideaList.length} 条）。</p>
-              <div class="btn-row">
-                <button type="button" class="btn-primary mono" id="syncExportIdeasTxtBtn">导出断片 .TXT</button>
-                <button type="button" class="btn-secondary mono" id="syncExportIdeasMdBtn">导出断片 .MD</button>
-              </div>`;
-          }
-          return `<p class="muted-note">暂无可导出的作品或断片。</p>`;
-        })()}
-        ${apk ? `<div class="field-label" style="margin-top:1rem;">手机本地防丢目录（卸载 App 稿子不丢）</div>
-          <p class="muted-note">${escapeHtml(globalThis.AndroidBridge?.getBackupDirLabel?.() || '未选择目录，推荐选 Documents/墨笺备份')} ${store.settings.safLastBackupAt ? `· 上次：${formatRelativeTime(store.settings.safLastBackupAt)}` : ''}</p>
-          <div class="btn-row">
-            <button type="button" class="btn-secondary" id="chooseSafDirBtn">选择备份目录</button>
-            <button type="button" class="btn-secondary" id="runSafBackupBtn">立即全量镜像</button>
-            <button type="button" class="btn-secondary" id="clearSafDirBtn">清除</button>
-          </div>` : ''}
-        <div class="field-label" style="margin-top:1rem;">备份、加密归档与导入</div>
-        ${info?.mirrorDir ? `<div class="url-box">${escapeHtml(info.mirrorDir)}</div>` : `<p class="muted-note">支持导入 <code>.docx / .doc / .txt / .md</code>（自动切章）或 <code>.json / .mjenc</code> 加密备份。</p>`}
-        <div class="btn-row">
-          <button type="button" class="btn-secondary" id="exportBackupBtn">导出备份 (.JSON)</button>
-          <button type="button" class="btn-secondary" id="exportEncBackupBtn">加密归档 (.MJENC)</button>
-          <button type="button" class="btn-secondary" id="importBackupBtn">导入文件</button>
-          <button type="button" class="btn-secondary" id="integrityCheckBtn">完整性自检</button>
-          ${info ? `<button type="button" class="btn-secondary" id="refreshMirrorBtn">刷新 TXT 镜像</button>` : ''}
-        </div>
-      </section>
-
-      ${isLocalServer ? `
-        <details class="details-box" ${info?.webdav?.url ? 'open' : ''}>
-          <summary><span>电脑端云同步 (WebDAV)</span><span class="mono" style="font-size:0.75rem;">+</span></summary>
-          <form id="webdavForm" style="padding:0.5rem 0 0.75rem;">
-            <label for="wdUrl" class="field-label">服务器地址</label><input type="url" id="wdUrl" class="full-input" value="${escapeHtml(info?.webdav?.url || '')}" placeholder="https://dav.jianguoyun.com/dav/" />
-            <label for="wdUser" class="field-label">账号</label><input type="text" id="wdUser" class="full-input" value="${escapeHtml(info?.webdav?.username || '')}" />
-            <label for="wdPass" class="field-label">应用专用密码 ${info?.webdav?.hasPassword ? '(已保存)' : ''}</label><input type="password" id="wdPass" class="full-input" placeholder="应用专用密码" />
-            <label for="wdPath" class="field-label">远端路径</label><input type="text" id="wdPath" class="full-input" value="${escapeHtml(info?.webdav?.remotePath || 'mojian/mojian-sync.json')}" />
-            <div class="btn-row">
-              <button type="submit" class="btn-secondary">保存</button>
-              <button type="button" class="btn-secondary" id="wdTestBtn">测试</button>
-              <button type="button" class="btn-primary" id="wdPushBtn">上传</button>
-              <button type="button" class="btn-secondary" id="wdPullBtn">拉取合并</button>
-            </div>
-          </form>
-        </details>
-      ` : ''}
-    </div>
-  `;
-
-  $$('[data-qr-mode]', container).forEach((b) => b.addEventListener('click', () => { ui.qrMode = b.dataset.qrMode; renderSyncView(); }));
-  $('#syncNowBtn')?.addEventListener('click', async () => {
-    tap('light');
-    const res = await sync.syncNow({ manual: true });
-    toast(res.ok ? (res.conflicts?.length ? `已同步，另存 ${res.conflicts.length} 处冲突副本` : '已同步') : (res.needsPair ? '请输入配对码' : '离线 · 本地已存'));
-    if (ui.view === 'sync') renderSyncView();
-  });
-  $('#apkPairForm')?.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    try { await sync.pairWithPin($('#apkPinInput').value.trim(), $('#apkServerInput').value.trim()); toast('配对成功'); renderSyncView(); renderSidebarTree(); }
-    catch (err) { toast(`配对失败：${err.message}`); }
-  });
-  $('#pastePairLinkBtn')?.addEventListener('click', async () => {
-    try {
-      const txt = await navigator.clipboard?.readText?.();
-      if (txt && txt.startsWith('mojian://')) { await globalThis.__mojianDeepLink(txt); return; }
-      openModal({
-        title: '粘贴配对链接',
-        bodyHtml: `<label for="pLinkIn" class="field-label mono">MOJIAN:// LINK</label><input id="pLinkIn" type="text" class="full-input mono" placeholder="mojian://pair?..." autofocus />`,
-        onSubmit: async (form) => {
-          const val = $('#pLinkIn', form).value.trim();
-          if (!val) return false;
-          await globalThis.__mojianDeepLink(val);
-        },
-      });
-    } catch { toast('请长按输入框粘贴 mojian:// 链接'); }
-  });
-  $('#autoSyncToggle')?.addEventListener('change', (e) => { store.updateSettings({ autoSync: e.target.checked }); toast(e.target.checked ? '已开启自动同步' : '已切换手动同步'); });
-  $('#editDeviceBtn')?.addEventListener('click', openDeviceDialog);
-  $('#syncAppearanceBtn')?.addEventListener('click', openAppearanceDialog);
-  $('#appLockBtn')?.addEventListener('click', openAppLockSetupDialog);
-  $('#syncTrashBtn')?.addEventListener('click', openGlobalTrashModal);
-  $('#lanSelect')?.addEventListener('change', (e) => { ui.selectedLanIdx = Number(e.target.value) || 0; renderSyncView(); });
-  $('#copyLanUrlBtn')?.addEventListener('click', async () => toast((await copyText(selectedLan?.url || '')) ? '已复制' : '复制失败'));
-  $('#copyPairDeepBtn')?.addEventListener('click', async () => toast((await copyText(selectedLan?.apkDeepLink || '')) ? '已复制配对链接' : '复制失败'));
-  $('#resetPairBtn')?.addEventListener('click', async () => {
-    if (await confirmModal('重置配对码', '重置后已配对设备需重新连接，本地文稿不会丢失。', '重置', true)) {
-      try { await sync.resetPairing(); toast('已重置 PIN'); renderSyncView(); } catch (err) { toast(err.message); }
-    }
-  });
-  $('#beamForm')?.addEventListener('submit', (e) => {
-    e.preventDefault();
-    const inp = $('#beamInput'); if (!inp.value.trim()) return;
-    tap('light'); store.addBeam(inp.value.trim()); inp.value = ''; sync.scheduleSync(200); toast('已发送快传'); renderSyncView();
-  });
-  $('#exportBackupBtn')?.addEventListener('click', () => {
-    downloadTextFile(`墨笺备份-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(store.exportBackupObject(), null, 2), 'application/json;charset=utf-8');
-    toast('已导出 .JSON');
-  });
-  $('#syncExportPlatform')?.addEventListener('change', (e) => {
-    store.updateSettings({ exportPlatform: e.target.value });
-    toast(`TXT 排版：${PLATFORM_PRESETS[e.target.value]?.label || '通用排版'}`);
-  });
-  $$('[data-sync-exp]', container).forEach((b) => b.addEventListener('click', () => {
-    const bid = $('#syncExportBookSelect', container)?.value;
-    const book = bid ? store.state.books[bid] : null;
-    if (!book) { toast('请先选择作品'); return; }
-    const fmt = b.dataset.syncExp;
-    const vols = store.listVolumes(bid, 'chapter');
-    const chapters = store.listEntries({ bookId: bid, kind: 'chapter' });
-    const baseName = book.title.replace(/[\\/:*?"<>|]/g, '_');
-    const plat = $('#syncExportPlatform', container)?.value || store.settings.exportPlatform || 'general';
-    if (fmt === 'txt') {
-      const formattedChapters = plat === 'general'
-        ? chapters
-        : chapters.map((c) => ({ ...c, content: formatForPlatform(c.content, plat) }));
-      const txtOut = plat === 'general'
-        ? formatBookAsTxt(book, vols, chapters, { indent: store.settings.autoIndent })
-        : formatBookAsTxt(book, vols, formattedChapters, { indent: false });
-      downloadTextFile(`${baseName}.txt`, txtOut);
-    } else if (fmt === 'md') {
-      downloadTextFile(`${baseName}.md`, formatBookAsMarkdown(book, vols, chapters), 'text/markdown;charset=utf-8');
-    } else if (fmt === 'epub') {
-      downloadBinaryFile(`${baseName}.epub`, buildEpubBytes(book, chapters, { volumes: vols, author: book.author || '' }), 'application/epub+zip');
-    } else if (fmt === 'docx') {
-      downloadBinaryFile(`${baseName}.docx`, buildDocxBytes(book, chapters, { volumes: vols, author: book.author || '', fontFamily: store.settings.fontFamily }), 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
-    } else if (fmt === 'doc') {
-      downloadTextFile(`${baseName}.doc`, buildWordDocHtml(book, chapters), 'application/msword;charset=utf-8');
-    }
-    toast(`已导出 .${fmt.toUpperCase()}`);
-  }));
-  $('#syncOpenExportModalBtn')?.addEventListener('click', () => {
-    const bid = $('#syncExportBookSelect', container)?.value;
-    if (bid) openExportBookModal(bid);
-  });
-  $('#syncExportIdeasTxtBtn')?.addEventListener('click', () => {
-    const list = store.listEntries({ bookId: null, kind: 'idea' });
-    const body = list.map((it) => `【${it.title || '断片'}】\n${it.content || ''}`).join('\n\n---\n\n');
-    downloadTextFile(`墨笺断片-${new Date().toISOString().slice(0, 10)}.txt`, body);
-    toast('已导出 .TXT');
-  });
-  $('#syncExportIdeasMdBtn')?.addEventListener('click', () => {
-    const list = store.listEntries({ bookId: null, kind: 'idea' });
-    const body = list.map((it) => `## ${it.title || '断片'}\n\n${it.content || ''}`).join('\n\n---\n\n');
-    downloadTextFile(`墨笺断片-${new Date().toISOString().slice(0, 10)}.md`, body, 'text/markdown;charset=utf-8');
-    toast('已导出 .MD');
-  });
-  $('#chooseSafDirBtn')?.addEventListener('click', () => {
-    globalThis.__mojianBackupDirChanged = (label) => {
-      toast(label ? `已绑定防丢目录：${label}` : '已清除目录绑定');
-      if (ui.view === 'sync') renderSyncView();
-    };
-    globalThis.AndroidBridge?.chooseBackupDir?.();
-  });
-  $('#runSafBackupBtn')?.addEventListener('click', async () => {
-    toast('正在全量镜像到手机目录…');
-    const r = await sync.syncSafMirror({ full: true });
-    toast(r.ok ? `已镜像写入 ${r.written} 个文件` : (r.noDir ? '请先选择防丢备份目录' : '写入失败'));
-    renderSyncView();
-  });
-  $('#clearSafDirBtn')?.addEventListener('click', () => {
-    globalThis.__mojianBackupDirChanged = () => {
-      if (ui.view === 'sync') renderSyncView();
-    };
-    globalThis.AndroidBridge?.clearBackupDir?.();
-    toast('已清除防丢备份目录绑定');
-    renderSyncView();
-  });
-  $('#exportEncBackupBtn')?.addEventListener('click', () => {
-    openModal({
-      title: '导出加密归档 (.MJENC)',
-      bodyHtml: `<label for="encPassI" class="field-label">设置加密口令（至少 4 位，AES-256-GCM）</label><input id="encPassI" type="password" class="full-input" autofocus placeholder="请牢记此口令，忘记无法解密" /><p class="muted-note">导出文件为高强度密文，可放心存入网盘或发送给自己归档。</p>`,
-      footerHtml: `<button type="submit" value="cancel" class="btn-secondary">取消</button><button type="submit" value="ok" class="btn-primary">加密并导出</button>`,
-      onSubmit: async (form) => {
-        const pass = $('#encPassI', form).value;
-        try {
-          const encJson = await encryptE2eePayload(JSON.stringify(store.exportBackupObject()), pass);
-          downloadTextFile(`墨笺加密备份-${new Date().toISOString().slice(0, 10)}.mjenc`, encJson, 'application/json;charset=utf-8');
-          toast('已导出 .MJENC 加密归档');
-        } catch (err) {
-          toast(`加密失败：${err.message}`);
-          return false;
-        }
-      },
+    // Long-press (mobile touch) & right-click (desktop) chapter action sheet
+    let lpTimer = null;
+    let lpStartX = 0;
+    let lpStartY = 0;
+    let lpFired = false;
+    const clearLp = () => { if (lpTimer) { clearTimeout(lpTimer); lpTimer = null; } };
+    row.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      if (e.target.closest('.drag-handle') || e.target.closest('.card-action-row')) return;
+      lpFired = false;
+      lpStartX = e.clientX;
+      lpStartY = e.clientY;
+      clearLp();
+      lpTimer = setTimeout(() => {
+        lpTimer = null;
+        lpFired = true;
+        tap('strong');
+        openEntryActionSheet(row.dataset.dragId);
+      }, 460);
+    });
+    row.addEventListener('pointermove', (e) => {
+      if (!lpTimer) return;
+      if (Math.hypot(e.clientX - lpStartX, e.clientY - lpStartY) > 10) clearLp();
+    });
+    row.addEventListener('pointerup', clearLp);
+    row.addEventListener('pointercancel', clearLp);
+    row.addEventListener('click', (e) => {
+      if (lpFired) { e.preventDefault(); e.stopPropagation(); lpFired = false; }
+    }, true);
+    row.addEventListener('contextmenu', (e) => {
+      if (e.target.closest('input, textarea')) return;
+      e.preventDefault();
+      clearLp();
+      openEntryActionSheet(row.dataset.dragId);
     });
   });
-  $('#integrityCheckBtn')?.addEventListener('click', () => {
-    const r = verifyLibraryIntegrity(store.state);
-    const healthy = r.orphanBook === 0 && r.orphanVol === 0 && r.conflicts === 0;
-    openModal({
-      title: '本地书库完整性自检',
-      bodyHtml: `<div class="stat-ledger" style="margin-top:0;">
-        <div class="stat-cell"><span class="stat-k">在册作品</span><span class="stat-v mono">${r.activeBooks}</span></div>
-        <div class="stat-cell"><span class="stat-k">有效条目</span><span class="stat-v mono">${r.activeEntries}</span></div>
-        <div class="stat-cell"><span class="stat-k">正文总字数</span><span class="stat-v mono">${formatNumber(r.totalWords)}</span></div>
-        <div class="stat-cell"><span class="stat-k">空正文章节</span><span class="stat-v mono">${r.emptyChapters}</span></div>
-      </div>
-      <p class="muted-note" style="color:${healthy ? 'var(--ink)' : 'var(--accent)'};">
-        ${healthy ? '结构完好：无孤立卷、无孤立章节、无未处理冲突副本。' : `发现异常：孤立作品引用 ${r.orphanBook} 条 / 孤立分卷引用 ${r.orphanVol} 条 / 冲突副本 ${r.conflicts} 份。`}
-      </p>`,
-      footerHtml: `<button type="submit" value="cancel" class="btn-primary">完成</button>`,
-    });
-  });
-  $('#importBackupBtn')?.addEventListener('click', () => $('#importFileInput').click());
-  $('#refreshMirrorBtn')?.addEventListener('click', async () => {
-    try { const r = await sync.triggerMirror(); toast(`已镜像 ${r.fileCount} 份 TXT`); } catch (err) { toast(err.message); }
-  });
-
-  // Native APK direct WebDAV bindings
-  const getAwd = () => ({
-    url: $('#awdUrl')?.value.trim() || '',
-    username: $('#awdUser')?.value.trim() || '',
-    password: $('#awdPass')?.value || '',
-    remotePath: $('#awdPath')?.value.trim() || 'mojian/mojian-sync.json',
-    e2eeKey: $('#awdE2ee')?.value || '',
-    autoBackup: Boolean($('#awdAutoChk')?.checked),
-  });
-  $('#apkWebdavForm')?.addEventListener('submit', (e) => { e.preventDefault(); store.updateSettings({ webdavLocal: getAwd() }); store.flush(); toast('已保存直连 WebDAV'); });
-  $('#awdTestBtn')?.addEventListener('click', async () => { try { const r = await sync.runLocalWebdav('test', getAwd()); toast(r.message); } catch (err) { toast(err.message); } });
-  $('#awdPushBtn')?.addEventListener('click', async () => { try { store.updateSettings({ webdavLocal: getAwd() }); const r = await sync.runLocalWebdav('push', getAwd()); toast(r.message); renderSyncView(); } catch (err) { toast(err.message); } });
-  $('#awdPullBtn')?.addEventListener('click', async () => { try { store.updateSettings({ webdavLocal: getAwd() }); const r = await sync.runLocalWebdav('pull', getAwd()); toast(r.message); renderSyncView(); renderSidebarTree(); } catch (err) { toast(err.message); } });
-
-  // PC Server WebDAV bindings
-  const getWd = () => ({ url: $('#wdUrl')?.value.trim() || '', username: $('#wdUser')?.value.trim() || '', password: $('#wdPass')?.value || '', remotePath: $('#wdPath')?.value.trim() || 'mojian/mojian-sync.json' });
-  $('#webdavForm')?.addEventListener('submit', async (e) => { e.preventDefault(); try { await sync.saveWebdavConfig(getWd()); toast('已保存 WebDAV'); renderSyncView(); } catch (err) { toast(err.message); } });
-  $('#wdTestBtn')?.addEventListener('click', async () => { try { toast((await sync.runWebdavAction('test', getWd())).message); } catch (err) { toast(err.message); } });
-  $('#wdPushBtn')?.addEventListener('click', async () => { try { await sync.saveWebdavConfig(getWd()); toast((await sync.runWebdavAction('push')).message); renderSyncView(); } catch (err) { toast(err.message); } });
-  $('#wdPullBtn')?.addEventListener('click', async () => { try { await sync.saveWebdavConfig(getWd()); toast((await sync.runWebdavAction('pull')).message); renderSyncView(); } catch (err) { toast(err.message); } });
 }
+
+// View wrappers (delegated to modular ES views)
+const getViewCtx = () => ({
+  store, getSync: () => sync, ui, isNightMode, tap, toast, navigate,
+  renderSidebarTree, openBookFindReplaceModal, openDeviceDialog,
+  openAppearanceDialog, openAppLockSetupDialog, openGlobalTrashModal, openExportBookModal,
+});
+const renderIdeasView = () => renderIdeasViewMod(getViewCtx());
+const renderSearchView = () => renderSearchViewMod(getViewCtx());
+const renderSyncView = () => renderSyncViewMod(getViewCtx());
+
 
 // ---------------------------------------------------------------------------
 // View 6: Editor (Pinned Toolbar + Typewriter Scroll + Bound Outline + Annotations)
@@ -1751,9 +1209,15 @@ function renderPunctToolbar() {
 
 function renderBoundOutlineStrip(entry) {
   const strip = $('#boundOutlineStrip');
-  if (!strip) return;
+  const peekBtn = $('#editorOutlinePeekBtn');
   const ol = entry?.boundOutlineId ? store.state.entries[entry.boundOutlineId] : null;
-  if (!ol || ol.deletedAt || ol.purged) { strip.hidden = true; return; }
+  const hasOl = Boolean(ol && !ol.deletedAt && !ol.purged);
+  if (peekBtn) {
+    peekBtn.hidden = !hasOl;
+    peekBtn.setAttribute('aria-pressed', String(hasOl && ui.showBoundOutline));
+  }
+  if (!strip) return;
+  if (!hasOl || !ui.showBoundOutline) { strip.hidden = true; return; }
   strip.hidden = false;
   strip.innerHTML = `<span class="bound-outline-text"><strong style="margin-right:0.4rem;">细纲</strong>${escapeHtml(ol.title)} — ${escapeHtml(stripForPreview(ol.content, 52))}</span>
     <button type="button" class="mini-btn" id="openBoundOutlineBtn">展开</button>`;
@@ -1768,12 +1232,13 @@ function loadEditorEntry(entryId) {
   if (!entry || entry.deletedAt || entry.purged) { navigate('shelf'); return; }
   ui.activeEntryId = entry.id;
   ui.activeBookId = entry.bookId || ui.activeBookId;
+  ui.showBoundOutline = false;
   store.state.lastEntryId = entry.id;
   store.queuePersist('meta');
 
   const book = entry.bookId ? store.state.books[entry.bookId] : null;
-  const vol = entry.volumeId ? store.state.volumes[entry.volumeId] : null;
-  $('#editorCrumb').textContent = book ? `${book.title} / ${vol ? vol.title : KIND_CODES[entry.kind]}` : '断片';
+  const crumbEl = $('#editorCrumb');
+  if (crumbEl) crumbEl.textContent = book ? book.title.replace(/^示例\s*[·・]\s*/, '').slice(0, 8) : (entry.kind === 'idea' ? '断片' : '返回');
   $('#editorTitleInput').value = entry.title || '';
   $('#editorTextarea').value = entry.content || '';
   $('#editorStatusSelect').value = entry.status || 'draft';
@@ -1782,9 +1247,9 @@ function loadEditorEntry(entryId) {
   if (entry.conflictOf) {
     const orig = store.state.entries[entry.conflictOf];
     cb.hidden = false;
-    cb.innerHTML = `<span>冲突副本 · 原版与本副本均已保留。</span>
+    cb.innerHTML = `<span>冲突副本 · 原版与本副本均已保留</span>
       <span class="btn-row" style="margin:0;">
-        ${orig && !orig.deletedAt ? `<button type="button" class="mini-btn" style="border-color:var(--accent);color:var(--accent);" data-merge-conflict="${escapeHtml(entry.id)}">可视化合并对比</button>` : ''}
+        ${orig && !orig.deletedAt ? `<button type="button" class="mini-btn" style="color:var(--accent);font-weight:600;" data-merge-conflict="${escapeHtml(entry.id)}">可视化合并对比</button>` : ''}
         <button type="button" class="mini-btn" id="clearConflictMarkBtn">保留独立</button>
       </span>`;
     $('#clearConflictMarkBtn')?.addEventListener('click', () => {
@@ -1793,12 +1258,31 @@ function loadEditorEntry(entryId) {
   } else cb.hidden = true;
 
   renderBoundOutlineStrip(entry);
+  updateChapterNavStrip(entry);
+  const selBar = $('#selActionBar');
+  if (selBar) selBar.hidden = true;
   resetUndo(entry.content || '');
+  ui.lastMilestoneWords = countNovelWords(entry.content || '');
   ui.lastAutoSnapHash = `${entry.title}\n${entry.content}`;
   $('#findBar').hidden = true;
   clearEditorBackdrop();
   updateEditorWordCount();
   updateDesktopRefVisibility();
+
+  // Auto-jump & highlight if opened from a search hit
+  if (ui.pendingSearchJump && ui.pendingSearchJump.entryId === entry.id && ui.pendingSearchJump.query) {
+    const q = ui.pendingSearchJump.query;
+    ui.pendingSearchJump = null;
+    setTimeout(() => {
+      const fb = $('#findBar'), fi = $('#findInput');
+      if (fb && fi) {
+        fb.hidden = false;
+        fi.value = q;
+        runChapterFind();
+        if (ui.findMatches.length) toast(`已定位 ${ui.findMatches.length} 处「${q.slice(0, 12)}」`);
+      }
+    }, 60);
+  }
 
   if ((entry.content || '').trim().length > 20) {
     store.listSnapshots(entry.id).then((snaps) => { if (!snaps.length) store.saveSnapshot(entry, 'auto'); });
@@ -1852,10 +1336,81 @@ function updateEditorWordCount() {
     const rawMin = chCustom > 0 ? chCustom : Math.max(100, Number(store.settings.chapterTargetMin || 2000));
     const rawMax = chCustom > 0 ? Math.round(chCustom * 1.4) : Math.max(rawMin, Number(store.settings.chapterTargetMax || 4000));
     flag.hidden = false;
-    if (total < rawMin) { flag.textContent = `距 ${rawMin} 差 ${rawMin - total}`; flag.className = 'target-flag mono'; }
-    else if (total > rawMax) { flag.textContent = `超 ${rawMax} (+${total - rawMax})`; flag.className = 'target-flag mono warn'; }
-    else { flag.textContent = `达标 ${rawMin}-${rawMax}`; flag.className = 'target-flag mono'; }
+    if (total < rawMin) { flag.textContent = `距 ${rawMin} 差 ${rawMin - total}`; flag.className = 'target-flag'; }
+    else if (total > rawMax) { flag.textContent = `超 ${rawMax} (+${total - rawMax})`; flag.className = 'target-flag warn'; }
+    else { flag.textContent = `已达标`; flag.className = 'target-flag'; }
   } else if (flag) flag.hidden = true;
+}
+
+function getOrderedBookEntries(bookId, kind = 'chapter') {
+  if (!bookId) return [];
+  const vols = store.listVolumes(bookId, kind);
+  const volIds = new Set(vols.map((v) => v.id));
+  const out = [];
+  for (const v of vols) out.push(...store.listEntries({ bookId, volumeId: v.id, kind }));
+  out.push(...store.listEntries({ bookId, kind }).filter((e) => !volIds.has(e.volumeId)));
+  return out;
+}
+
+function updateChapterNavStrip(entry) {
+  const strip = $('#chapterNavStrip');
+  if (!strip) return;
+  if (!entry?.bookId) { strip.hidden = true; return; }
+  const list = getOrderedBookEntries(entry.bookId, entry.kind);
+  if (list.length < 2) { strip.hidden = true; return; }
+  const idx = list.findIndex((x) => x.id === entry.id);
+  if (idx < 0) { strip.hidden = true; return; }
+  strip.hidden = false;
+  const noun = entry.kind === 'chapter' ? '章' : '篇';
+  $('#edPrevChBtn').textContent = `‹ 上一${noun}`;
+  $('#edNextChBtn').textContent = `下一${noun} ›`;
+  $('#edPrevChBtn').disabled = idx <= 0;
+  $('#edNextChBtn').disabled = idx >= list.length - 1;
+  $('#edChPosLabel').textContent = `${idx + 1} / ${list.length}`;
+}
+
+function stepChapter(delta) {
+  const entry = store.state.entries[ui.activeEntryId];
+  if (!entry?.bookId) return;
+  const list = getOrderedBookEntries(entry.bookId, entry.kind);
+  const idx = list.findIndex((x) => x.id === entry.id);
+  const target = list[idx + delta];
+  if (!target) { toast(delta < 0 ? '已是第一篇' : '已是最后一篇'); return; }
+  tap('light');
+  leaveEditor();
+  loadEditorEntry(target.id);
+  renderSidebarTree();
+}
+
+function updateSelectionActionBar() {
+  const bar = $('#selActionBar'), ta = $('#editorTextarea');
+  if (!bar || !ta || ui.view !== 'editor' || ui.isComposing || ui.focusMode) {
+    if (bar) bar.hidden = true;
+    return;
+  }
+  const s = ta.selectionStart ?? 0, e = ta.selectionEnd ?? 0;
+  const ok = document.activeElement === ta && e > s && ta.value.slice(s, e).trim().length >= 2;
+  bar.hidden = !ok;
+}
+
+function openQuickAnnoDialog(quoteText) {
+  const entry = store.state.entries[ui.activeEntryId];
+  if (!entry) return;
+  openModal({
+    title: '添加批注',
+    bodyHtml: `<div class="anno-card" style="margin-bottom:0.6rem;"><div class="anno-quote">“${escapeHtml(stripForPreview(quoteText, 80))}”</div></div>
+      <label for="qaNote" class="field-label" style="margin-top:0;">批注内容</label>
+      <textarea id="qaNote" class="full-textarea" style="min-block-size:3lh;" placeholder="写下修改思路或备注…" autofocus required></textarea>`,
+    onSubmit: (form) => {
+      const note = $('#qaNote', form).value.trim();
+      if (!note) return false;
+      const list = Array.isArray(entry.annotations) ? [...entry.annotations] : [];
+      list.unshift({ id: uid('an'), quote: quoteText.slice(0, 120), note, createdAt: Date.now() });
+      store.updateEntry(entry.id, { annotations: list });
+      sync.scheduleSync(300);
+      toast('已添加批注');
+    },
+  });
 }
 
 function measureCaretTopPx(ta, overridePos = null) {
@@ -1978,7 +1533,8 @@ function openProofreadModal() {
   if (!ta || !entry) return;
   const chars = entry.bookId ? store.listEntries({ bookId: entry.bookId, kind: 'character' }) : [];
   const clues = entry.bookId ? store.listEntries({ bookId: entry.bookId, kind: 'world' }) : [];
-  const res = proofreadChapter(ta.value, { characters: chars, clues });
+  const ignoreList = Array.isArray(store.settings.ignoreWords) ? store.settings.ignoreWords : [];
+  const res = proofreadChapter(ta.value, { characters: chars, clues, ignoreWords: ignoreList });
   const typeLabel = { punct: '标点', repeat: '重字', grammar: '用字', typo: '错字', name: '人名' };
   const matchedSet = new Set((res.chapterMatchedClues || []).map((c) => c.id));
   const charNote = res.mentionedChars.length
@@ -2002,7 +1558,7 @@ function openProofreadModal() {
       <div class="stat-cell"><span class="stat-k">待回收伏笔</span><span class="stat-v mono">${res.unresolvedClues.length}</span></div>
     </div>
     ${res.issues.length
-      ? `<div style="max-height:38dvh;overflow-y:auto;border:1px solid var(--rule);">
+      ? `<div style="max-height:38dvh;overflow-y:auto;background:var(--surface);border-radius:12px;">
           ${res.issues.map((it, idx) => `<div class="issue-row">
             <div class="issue-head-row">
               <button type="button" style="text-align:start;flex:1;min-inline-size:0;" data-jump-issue="${idx}">
@@ -2011,14 +1567,16 @@ function openProofreadModal() {
                 ${it.hint ? `<div class="muted-note" style="margin:0.08rem 0 0;font-size:0.72rem;color:var(--ink-muted);">${escapeHtml(it.hint)}</div>` : ''}
               </button>
               ${it.replace !== null && it.replace !== undefined ? `<button type="button" class="issue-fix-btn" data-fix-issue="${idx}">${it.replace === '' ? '删除' : '修正'}</button>` : ''}
+              ${it.type !== 'punct' ? `<button type="button" class="issue-ignore-btn" data-ignore-word="${escapeHtml(it.match)}">忽略</button>` : ''}
             </div>
           </div>`).join('')}
         </div>`
       : `<p class="muted-note" style="color:var(--ink);">本章未检出符号不配对、常见错字、重复标点、的/地/得或三字人名错字。</p>`}
-    ${res.frequentTics?.length ? `<div class="tic-strip">${res.frequentTics.map((t) => `<span class="tic-chip mono">高频词「${escapeHtml(t.word)}」×${t.count}</span>`).join('')}</div>` : ''}
+    ${res.frequentTics?.length ? `<div class="tic-strip">${res.frequentTics.map((t) => `<button type="button" class="tic-chip" data-ignore-word="${escapeHtml(t.word)}" title="点击加入忽略白名单">高频词「${escapeHtml(t.word)}」×${t.count} · 忽略</button>`).join('')}</div>` : ''}
+    ${ignoreList.length ? `<p class="muted-note" style="margin-top:0.5rem;font-size:0.74rem;">已忽略 ${ignoreList.length} 个词（${escapeHtml(ignoreList.slice(0, 6).join('、'))}${ignoreList.length > 6 ? '…' : ''}）· <button type="button" class="ghost-link" id="clearIgnoreWordsBtn" style="padding:0;font-size:0.74rem;">清空</button></p>` : ''}
     ${charNote}
     ${clueSection}
-    <p class="muted-note" style="margin-top:0.5rem;font-size:0.72rem;">注：本地规则校对支持符号配对、115+ 常见错词、的/地/得与人物名检测；语境类同音字（如在/再、他/她）需人工通读确认。</p>
+    <p class="muted-note" style="margin-top:0.5rem;font-size:0.72rem;">注：本地规则校对支持符号配对、170+ 常见错词、的/地/得与人物名检测；语境类同音字（如在/再、他/她）需人工通读确认。</p>
   `;
   openModal({
     title: '智能校对与伏笔检查',
@@ -2050,6 +1608,21 @@ function openProofreadModal() {
         dlg.close();
         setTimeout(() => openProofreadModal(), 60);
       }));
+      $$('[data-ignore-word]', form).forEach((btn) => btn.addEventListener('click', () => {
+        const w = String(btn.dataset.ignoreWord || '').trim();
+        if (!w) return;
+        const cur = Array.isArray(store.settings.ignoreWords) ? store.settings.ignoreWords : [];
+        if (!cur.includes(w)) store.updateSettings({ ignoreWords: [...cur, w] });
+        toast(`已忽略「${w.slice(0, 10)}」`);
+        dlg.close();
+        setTimeout(() => openProofreadModal(), 60);
+      }));
+      $('#clearIgnoreWordsBtn', form)?.addEventListener('click', () => {
+        store.updateSettings({ ignoreWords: [] });
+        toast('已清空忽略白名单');
+        dlg.close();
+        setTimeout(() => openProofreadModal(), 60);
+      });
       $$('[data-jump-issue]', form).forEach((btn) => btn.addEventListener('click', () => {
         const it = res.issues[Number(btn.dataset.jumpIssue)];
         if (!it) return;
@@ -2076,8 +1649,21 @@ function applyTypewriterScroll() {
 function commitEditorChange({ trackWords = true } = {}) {
   const entry = store.state.entries[ui.activeEntryId];
   if (!entry) return;
-  store.updateEntry(entry.id, { title: $('#editorTitleInput').value, content: $('#editorTextarea').value }, { trackWords });
+  const content = $('#editorTextarea').value;
+  store.updateEntry(entry.id, { title: $('#editorTitleInput').value, content }, { trackWords });
   updateEditorWordCount();
+  if (trackWords && entry.kind === 'chapter' && store.settings.milestoneToast !== false) {
+    const wc = countNovelWords(content);
+    const prev = ui.lastMilestoneWords || 0;
+    const chGoal = Number(entry.targetWords || store.settings.chapterTargetMin || 2000);
+    const marks = Array.from(new Set([1000, 2000, 3000, 4000, 5000, chGoal])).sort((a, b) => a - b);
+    const hit = marks.find((m) => prev < m && wc >= m);
+    if (hit) {
+      tap('light');
+      toast(`已满 ${hit.toLocaleString('en-US')} 字`);
+    }
+    ui.lastMilestoneWords = wc;
+  }
   sync.scheduleSync(1100);
 }
 
@@ -2601,65 +2187,61 @@ function openAppearanceDialog() {
   const dlg = $('#appearanceDialog'), box = $('#appearanceContent');
   const render = (preserveScrollLeft = null) => {
     const cur = store.settings;
+    const curMode = ['hybrid', 'journal', 'native'].includes(cur.uiMode) ? cur.uiMode : 'hybrid';
+    const curModeObj = UI_MODES.find((m) => m.id === curMode) || UI_MODES[0];
     const customFonts = store.state.customFonts || [];
     const filtered = PAPER_PRESETS.filter((p) => ui.themeFilter === 'all' || p.mode === ui.themeFilter);
     const lightCount = PAPER_PRESETS.filter((p) => p.mode === 'light').length;
     const darkCount = PAPER_PRESETS.filter((p) => p.mode === 'dark').length;
 
     box.innerHTML = `
-      <div class="field-label" style="margin-top:0;">专辑主题 (${PAPER_PRESETS.length})</div>
+      <div class="field-label" style="margin-top:0;">界面模式</div>
+      <div class="mode-seg" role="group" aria-label="界面模式">
+        ${UI_MODES.map((m) => `<button type="button" class="mode-seg-btn" data-uimode-pick="${m.id}" aria-pressed="${curMode === m.id}">${m.label}</button>`).join('')}
+      </div>
+      <p class="muted-note" style="margin:0.2rem 0 0.9rem;font-size:0.76rem;">${curModeObj.desc}</p>
+
+      <div class="field-label">主题配色</div>
       <div class="filter-strip" style="margin-bottom:0.35rem;">
-        <button type="button" class="mini-btn ${ui.themeFilter === 'all' ? 'active' : ''}" data-tfilter="all">全部 (${PAPER_PRESETS.length})</button>
-        <button type="button" class="mini-btn ${ui.themeFilter === 'light' ? 'active' : ''}" data-tfilter="light">昼 · 白纸黑字 (${lightCount})</button>
-        <button type="button" class="mini-btn ${ui.themeFilter === 'dark' ? 'active' : ''}" data-tfilter="dark">夜 · 深色护眼 (${darkCount})</button>
+        <button type="button" class="mini-btn ${ui.themeFilter === 'all' ? 'active' : ''}" data-tfilter="all">全部 ${PAPER_PRESETS.length}</button>
+        <button type="button" class="mini-btn ${ui.themeFilter === 'light' ? 'active' : ''}" data-tfilter="light">浅色 ${lightCount}</button>
+        <button type="button" class="mini-btn ${ui.themeFilter === 'dark' ? 'active' : ''}" data-tfilter="dark">深色 ${darkCount}</button>
       </div>
       <div class="theme-carousel-wrap">
-        <div class="theme-carousel" id="themeCarousel" role="region" aria-label="左右滑动选择主题">
+        <div class="theme-carousel" id="themeCarousel" role="region" aria-label="主题配色">
           ${filtered.map((p) => {
             const active = cur.paper === p.id;
-            const coverCls = p.cover ? `is-cover cover-${p.cover}` : '';
-            const middleHtml = p.cover
-              ? `<div class="sleeve-cover-mark">${p.coverMark}</div><div class="sleeve-glyph" style="font-size:1.15rem;margin-top:0.15rem;">${p.name}</div>`
-              : `<div class="sleeve-glyph">墨</div><div class="sleeve-lines"><i></i><i></i></div>`;
-            return `<button type="button" class="theme-sleeve ${coverCls}" data-paper-pick="${p.id}"
-              style="background:${p.bg};color:${p.fg};border-color:${p.cover ? p.fg : p.rule};"
+            return `<button type="button" class="theme-sleeve" data-paper-pick="${p.id}"
+              style="background:${p.bg};color:${p.fg};"
               aria-pressed="${active}">
-              <div class="sleeve-top">
-                <span>${p.code}</span>
-                <span class="sleeve-dot" style="background:${p.accent};"></span>
-              </div>
-              ${middleHtml}
-              <div class="sleeve-foot">
+              <span class="sleeve-preview">落笔<br/>于此。</span>
+              <span class="sleeve-foot">
                 <span>${p.name}</span>
-                ${active ? `<span class="sleeve-badge" style="color:${p.accent};">当前</span>` : `<span class="sleeve-badge">${p.mode === 'dark' ? '夜' : '昼'}</span>`}
-              </div>
+                <span class="sleeve-dot" style="background:${active ? p.accent : p.rule};"></span>
+              </span>
             </button>`;
           }).join('')}
         </div>
-        <div class="carousel-hint">
-          <span>← 左右滑动浏览并点选（含相对性理论封面款）</span>
-          <span>${filtered.length} 款</span>
-        </div>
       </div>
 
-      <div class="field-label">密码锁与工具</div>
+      <div class="field-label">隐私与小工具</div>
       <div class="setting-row">
         <div>
           <div style="font-weight:600;">密码锁</div>
-          <div class="muted-note" style="margin:0;font-size:0.74rem;">${cur.appLockHash ? '已开启（PBKDF2 加密）· 启动或离开后台超 15 秒锁屏' : '未开启 · 保护隐私稿件'}</div>
+          <div class="muted-note" style="margin:0;font-size:0.74rem;">${cur.appLockHash ? '已开启 · 离开后台超 15 秒锁定' : '未开启 · 保护隐私稿件'}</div>
         </div>
-        <button type="button" class="${cur.appLockHash ? 'btn-secondary' : 'btn-primary'}" id="optAppLockBtn" style="flex:none;">${cur.appLockHash ? '管理 / 关闭' : '设置密码'}</button>
+        <button type="button" class="${cur.appLockHash ? 'btn-secondary' : 'btn-primary'}" id="optAppLockBtn" style="flex:none;">${cur.appLockHash ? '管理' : '设置密码'}</button>
       </div>
-      ${(cur.appLockHash && canBiometric()) ? `<div class="setting-row"><label for="optBiometric">开启指纹 / 面容快捷解锁</label><input id="optBiometric" type="checkbox" ${cur.useBiometric ? 'checked' : ''} /></div>` : ''}
+      ${(cur.appLockHash && canBiometric()) ? `<div class="setting-row"><label for="optBiometric">指纹 / 面容快捷解锁</label><input id="optBiometric" type="checkbox" ${cur.useBiometric ? 'checked' : ''} /></div>` : ''}
       <div class="setting-row" style="margin-bottom:0.85rem;">
         <div>
-          <div style="font-weight:600;">随机起名器</div>
-          <div class="muted-note" style="margin:0;font-size:0.74rem;">现代 / 古风 / 地名 / 门派 / 欧美名与地名</div>
+          <div style="font-weight:600;">起名器</div>
+          <div class="muted-note" style="margin:0;font-size:0.74rem;">现代、古风、地名、门派与欧美名</div>
         </div>
         <button type="button" class="btn-secondary" id="optNameGenBtn" style="flex:none;">打开</button>
       </div>
 
-      <div class="field-label">字体</div>
+      <div class="field-label">正文字体</div>
       <div class="swatch-grid">
         ${[['sans', '黑体', 'var(--font-sans)'], ['serif', '宋体', 'var(--font-serif)'], ['kai', '楷体', 'var(--font-kai)']].map(([id, label, fam]) => `<button type="button" class="swatch-btn" data-font-pick="${id}" style="font-family:${fam};" aria-pressed="${cur.fontFamily === id}">
           <span class="swatch-sample" style="font-family:${fam};">字体</span><span>${label}</span>
@@ -2667,7 +2249,7 @@ function openAppearanceDialog() {
         ${customFonts.map((f) => {
           const cfam = ui.loadedFontFaces.get(f.id);
           const famCss = cfam ? `'${cfam}', var(--font-sans)` : 'var(--font-sans)';
-          return `<div style="position:relative;display:flex;flex-direction:column;">
+          return `<div style="position:relative;display:flex;flex-direction:column;gap:0.2rem;">
           <button type="button" class="swatch-btn" style="flex:1;font-family:${famCss};" data-font-pick="custom:${escapeHtml(f.id)}" aria-pressed="${cur.fontFamily === `custom:${f.id}`}">
             <span class="swatch-sample" style="font-family:${famCss};">字体</span><span>${escapeHtml(f.name.slice(0, 6))}</span>
           </button>
@@ -2675,23 +2257,24 @@ function openAppearanceDialog() {
         </div>`;
         }).join('')}
       </div>
-      <div class="btn-row" style="margin:0 0 0.8rem;"><button type="button" class="btn-secondary" id="importFontBtn">+ 导入本地字体 (.ttf / .otf / .woff2，如霞鹜文楷)</button></div>
+      <div class="btn-row" style="margin:0 0 0.8rem;"><button type="button" class="btn-secondary" id="importFontBtn">导入本地字体 (.ttf / .otf / .woff2)</button></div>
 
-      <div class="setting-row"><label for="optFontSize">字号（<strong class="mono" id="optFontSizeVal">${Math.round((cur.fontSizeRem || 1.0625) * 16)}px</strong>）</label><input id="optFontSize" type="range" min="15" max="26" step="1" value="${Math.round((cur.fontSizeRem || 1.0625) * 16)}" /></div>
-      <div class="setting-row"><label for="optLineHeight">行距（<strong class="mono" id="optLhVal">${cur.lineHeight || 1.9}</strong>）</label><input id="optLineHeight" type="range" min="1.5" max="2.4" step="0.05" value="${cur.lineHeight || 1.9}" /></div>
-      <div class="setting-row"><label for="optAutoIndent">回车自动首行缩进（　　）</label><input id="optAutoIndent" type="checkbox" ${cur.autoIndent ? 'checked' : ''} /></div>
-      <div class="setting-row"><label for="optTypewriter">打字机居中模式</label><input id="optTypewriter" type="checkbox" ${cur.typewriterMode ? 'checked' : ''} /></div>
-      <div class="setting-row"><label for="optParaFocus">段落聚焦（暗化其他段落）</label><input id="optParaFocus" type="checkbox" ${cur.paraFocus ? 'checked' : ''} /></div>
-      <div class="setting-row"><label for="optHaptics">按键轻震动触感（APK / 手机）</label><input id="optHaptics" type="checkbox" ${cur.haptics !== false ? 'checked' : ''} /></div>
-      <div class="setting-row"><label for="optPunctBar">键盘上方标点工具栏</label><input id="optPunctBar" type="checkbox" ${cur.showPunctBar ? 'checked' : ''} /></div>
+      <div class="setting-row"><label for="optFontSize">字号 <strong id="optFontSizeVal" style="font-variant-numeric:tabular-nums;">${Math.round((cur.fontSizeRem || 1.0625) * 16)}px</strong></label><input id="optFontSize" type="range" min="15" max="26" step="1" value="${Math.round((cur.fontSizeRem || 1.0625) * 16)}" /></div>
+      <div class="setting-row"><label for="optLineHeight">行距 <strong id="optLhVal" style="font-variant-numeric:tabular-nums;">${cur.lineHeight || 1.92}</strong></label><input id="optLineHeight" type="range" min="1.5" max="2.4" step="0.05" value="${cur.lineHeight || 1.92}" /></div>
+      <div class="setting-row"><label for="optAutoIndent">回车自动首行缩进</label><input id="optAutoIndent" type="checkbox" ${cur.autoIndent ? 'checked' : ''} /></div>
+      <div class="setting-row"><label for="optTypewriter">打字机居中</label><input id="optTypewriter" type="checkbox" ${cur.typewriterMode ? 'checked' : ''} /></div>
+      <div class="setting-row"><label for="optParaFocus">段落聚焦</label><input id="optParaFocus" type="checkbox" ${cur.paraFocus ? 'checked' : ''} /></div>
+      <div class="setting-row"><label for="optHaptics">按键轻震动</label><input id="optHaptics" type="checkbox" ${cur.haptics !== false ? 'checked' : ''} /></div>
+      <div class="setting-row"><label for="optMilestone">满千字里程碑轻提示</label><input id="optMilestone" type="checkbox" ${cur.milestoneToast !== false ? 'checked' : ''} /></div>
+      <div class="setting-row"><label for="optPunctBar">标点工具栏</label><input id="optPunctBar" type="checkbox" ${cur.showPunctBar ? 'checked' : ''} /></div>
       <div class="setting-row"><label for="optQuoteStyle">默认引号</label><select id="optQuoteStyle"><option value="cn" ${cur.punctPreset === 'cn' ? 'selected' : ''}>“”</option><option value="corner" ${cur.punctPreset === 'corner' ? 'selected' : ''}>「」</option></select></div>
-      <div class="setting-row"><label for="optWidth">电脑版心</label><select id="optWidth"><option value="narrow" ${cur.focusWidth === 'narrow' ? 'selected' : ''}>窄版</option><option value="normal" ${cur.focusWidth === 'normal' ? 'selected' : ''}>新书标准</option><option value="wide" ${cur.focusWidth === 'wide' ? 'selected' : ''}>宽幅</option></select></div>
-      <div class="setting-row"><label for="optShowChTarget">显示单章字数目标提示</label><input id="optShowChTarget" type="checkbox" ${cur.showChapterTarget !== false ? 'checked' : ''} /></div>
+      <div class="setting-row"><label for="optWidth">电脑版心宽度</label><select id="optWidth"><option value="narrow" ${cur.focusWidth === 'narrow' ? 'selected' : ''}>窄版</option><option value="normal" ${cur.focusWidth === 'normal' ? 'selected' : ''}>标准</option><option value="wide" ${cur.focusWidth === 'wide' ? 'selected' : ''}>宽幅</option></select></div>
+      <div class="setting-row"><label for="optShowChTarget">显示单章字数提示</label><input id="optShowChTarget" type="checkbox" ${cur.showChapterTarget !== false ? 'checked' : ''} /></div>
       <div class="setting-row" style="border-bottom:0;${cur.showChapterTarget === false ? 'opacity:0.45;' : ''}">
-        <label for="optChMin">单章目标区间（下限 – 上限）</label>
+        <label for="optChMin">单章目标区间</label>
         <span style="display:flex;gap:0.3rem;align-items:center;">
-          <input id="optChMin" type="number" min="100" step="100" class="mono" style="width:74px;padding:0.2rem 0.3rem;" value="${cur.chapterTargetMin || 2000}" />–
-          <input id="optChMax" type="number" min="100" step="100" class="mono" style="width:74px;padding:0.2rem 0.3rem;" value="${cur.chapterTargetMax || 4000}" />
+          <input id="optChMin" type="number" min="100" step="100" style="width:74px;padding:0.24rem 0.4rem;" value="${cur.chapterTargetMin || 2000}" />–
+          <input id="optChMax" type="number" min="100" step="100" style="width:74px;padding:0.24rem 0.4rem;" value="${cur.chapterTargetMax || 4000}" />
         </span>
       </div>
     `;
@@ -2704,6 +2287,16 @@ function openAppearanceDialog() {
       if (activeEl) activeEl.scrollIntoView({ behavior: 'auto', inline: 'center', block: 'nearest' });
     }
 
+    $$('[data-uimode-pick]', box).forEach((b) => b.addEventListener('click', () => {
+      tap('light');
+      const sl = carousel ? carousel.scrollLeft : 0;
+      const modeId = b.dataset.uimodePick;
+      store.updateSettings({ uiMode: modeId });
+      applySettings();
+      const label = UI_MODES.find((m) => m.id === modeId)?.label || modeId;
+      toast(`已切换：${label}`);
+      render(sl);
+    }));
     $$('[data-tfilter]', box).forEach((b) => b.addEventListener('click', () => {
       ui.themeFilter = b.dataset.tfilter;
       render(0);
@@ -2730,6 +2323,7 @@ function openAppearanceDialog() {
     $('#optTypewriter', box)?.addEventListener('change', (e) => store.updateSettings({ typewriterMode: e.target.checked }));
     $('#optParaFocus', box)?.addEventListener('change', (e) => { store.updateSettings({ paraFocus: e.target.checked }); applyParagraphFocus(); });
     $('#optHaptics', box)?.addEventListener('change', (e) => store.updateSettings({ haptics: e.target.checked }));
+    $('#optMilestone', box)?.addEventListener('change', (e) => store.updateSettings({ milestoneToast: e.target.checked }));
     $('#optPunctBar', box)?.addEventListener('change', (e) => { store.updateSettings({ showPunctBar: e.target.checked }); applySettings(); });
     $('#optQuoteStyle', box)?.addEventListener('change', (e) => { store.updateSettings({ punctPreset: e.target.value }); applySettings(); });
     $('#optWidth', box)?.addEventListener('change', (e) => { store.updateSettings({ focusWidth: e.target.value }); applySettings(); });
@@ -2764,7 +2358,7 @@ function openAppLockSetupDialog() {
     title: hasLock ? '管理密码锁' : '设置密码锁',
     bodyHtml: hasLock
       ? `<p class="muted-note" style="color:var(--ink);">当前已开启 PBKDF2 加密密码锁。应用启动或离开后台超过 15 秒切回时需输入密码解锁，连错 5 次冷却 30 秒。</p>`
-      : `<label for="newLockPin" class="field-label mono">4–8 DIGIT PIN</label><input id="newLockPin" type="password" inputmode="numeric" maxlength="8" class="full-input mono" placeholder="输入 4–8 位数字密码" autofocus /><p class="muted-note">采用随机盐 PBKDF2 加密保存，无法找回，请务必牢记；连续输错 5 次将冷却 30 秒。</p>`,
+      : `<label for="newLockPin" class="field-label">4–8 位数字密码</label><input id="newLockPin" type="password" inputmode="numeric" maxlength="8" class="full-input mono" placeholder="输入 4–8 位数字密码" autofocus /><p class="muted-note">采用随机盐加密保存，无法找回，请务必牢记；连续输错 5 次冷却 30 秒。</p>`,
     footerHtml: hasLock
       ? `<button type="button" class="btn-danger" id="disableLockBtn" style="margin-inline-end:auto;">关闭密码锁</button><button type="button" class="btn-secondary" id="lockNowBtn">立即锁定</button><button type="submit" value="cancel" class="btn-primary">完成</button>`
       : `<button type="submit" value="cancel" class="btn-secondary">取消</button><button type="submit" value="ok" class="btn-primary">启用密码锁</button>`,
@@ -2864,7 +2458,7 @@ async function openBookSnapshotsModal(bookId) {
     title: `整书快照 · ${book.title}`,
     bodyHtml: `<p class="muted-note">可一键将整本书的卷与章节回滚至某个历史时刻（回滚前会自动留档当前状态，最多保留 12 份）。</p>
       <div class="btn-row" style="margin:0 0 0.7rem;"><button type="button" class="btn-primary" id="saveBookSnapNowBtn">+ 立即存整书快照</button></div>
-      <div style="max-height:42dvh;overflow-y:auto;border:1px solid var(--rule);">
+      <div style="max-height:42dvh;overflow-y:auto;background:var(--surface);border-radius:12px;padding:0.2rem 0.65rem;">
         ${snaps.length ? snaps.map((s) => `<div class="setting-row" style="padding:0.5rem 0.6rem;">
           <div><strong>${escapeHtml(s.label || '快照')}</strong><div class="muted-note mono" style="margin:0;font-size:0.72rem;">${formatRelativeTime(s.createdAt)} · ${s.chapterCount} 章 · ${formatNumber(s.wordCount)} 字</div></div>
           <button type="button" class="mini-btn" data-restore-bsnap="${escapeHtml(s.id)}">回滚</button>
@@ -2920,12 +2514,180 @@ function openBookDialog(editBookId = null) {
   });
 }
 
+function openBookActionSheet(bookId) {
+  const book = store.state.books[bookId];
+  const dlg = $('#bookActionDialog');
+  const box = $('#bookActionContent');
+  if (!book || book.deletedAt || !dlg || !box) return;
+  const wc = store.bookWordCount(bookId);
+  const chCount = store.listEntries({ bookId, kind: 'chapter' }).length;
+  $('#bookActionTitle').textContent = book.title || '作品';
+  $('#bookActionMeta').textContent = `${formatNumber(wc)} 字 · ${chCount} 章`;
+  box.innerHTML = `<div class="action-sheet-list">
+    <button type="button" class="action-sheet-btn" data-ba="open">打开目录</button>
+    <button type="button" class="action-sheet-btn" data-ba="new-ch">新建一章</button>
+    <hr class="action-sheet-sep" />
+    <button type="button" class="action-sheet-btn" data-ba="export">导出作品</button>
+    <button type="button" class="action-sheet-btn" data-ba="snapshots">整书快照</button>
+    <button type="button" class="action-sheet-btn" data-ba="edit">编辑书名、简介与目标</button>
+    <hr class="action-sheet-sep" />
+    <button type="button" class="action-sheet-btn danger" data-ba="delete">移入回收站</button>
+  </div>`;
+  $$('[data-ba]', box).forEach((b) => b.addEventListener('click', async () => {
+    const act = b.dataset.ba;
+    dlg.close();
+    if (act === 'open') { if (checkBookUnlocked(bookId)) navigate('book', { bookId, bookTab: 'chapter' }); }
+    else if (act === 'new-ch') createAndOpenEntry(bookId, null, 'chapter');
+    else if (act === 'export') openExportBookModal(bookId);
+    else if (act === 'snapshots') openBookSnapshotsModal(bookId);
+    else if (act === 'edit') openBookDialog(bookId);
+    else if (act === 'delete') {
+      if (await confirmModal('删除作品', `确定将《${book.title}》移入回收站吗？`, '删除', true)) {
+        store.deleteBook(bookId); await store.flush(); sync.scheduleSync(300); toast('已移入回收站'); renderCurrentView(); renderSidebarTree();
+      }
+    }
+  }));
+  dlg.showModal();
+}
+
 function openNewVolumeDialog(bookId, kind) {
   openModal({
     title: `新建${KIND_LABELS[kind] || ''}分卷`,
     bodyHtml: `<label for="nvT" class="field-label">卷名</label><input id="nvT" type="text" class="full-input" autofocus required />`,
     onSubmit: (form) => { const t = $('#nvT', form).value.trim(); if (!t) return false; store.createVolume({ bookId, title: t, kind }); sync.scheduleSync(300); renderBookView(); },
   });
+}
+
+async function openDeleteVolumeDialog(volId) {
+  const v = store.state.volumes[volId];
+  if (!v || v.deletedAt) return;
+  const inside = store.listEntries({ bookId: v.bookId, volumeId: volId });
+  if (!inside.length) {
+    if (await confirmModal('删除分卷', `确定删除空分卷「${v.title}」吗？`, '删除', true)) {
+      store.deleteVolume(volId); await store.flush(); sync.scheduleSync(300); toast('已删除分卷'); renderBookView();
+    }
+    return;
+  }
+  const otherVols = store.listVolumes(v.bookId, v.kind).filter((x) => x.id !== volId);
+  openModal({
+    title: `删除分卷 · ${v.title}`,
+    bodyHtml: `<p class="muted-note" style="color:var(--ink);">此卷内有 <strong>${inside.length}</strong> 篇内容，请选择处理方式：</p>
+      ${otherVols.length ? `<label for="dvTarget" class="field-label">仅删分卷，将内容移至</label><select id="dvTarget" class="full-input">${otherVols.map((o) => `<option value="${escapeHtml(o.id)}">${escapeHtml(o.title)}</option>`).join('')}</select>` : `<p class="muted-note">没有其他同类型分卷；选择「保留内容并删卷」会把这些章节留在「未分卷」中。</p>`}`,
+    footerHtml: `<button type="button" class="btn-danger" id="dvTrashAllBtn" style="margin-inline-end:auto;">连同 ${inside.length} 篇移入回收站</button>
+      <button type="submit" value="cancel" class="btn-secondary">取消</button>
+      <button type="submit" value="ok" class="btn-primary">保留内容并删卷</button>`,
+    onMount: (form, dlg) => {
+      $('#dvTrashAllBtn', form)?.addEventListener('click', async () => {
+        store.deleteVolume(volId, { mode: 'trash' });
+        await store.flush(); sync.scheduleSync(300); dlg.close();
+        toast(`已删卷并移入回收站 ${inside.length} 篇`); renderBookView(); renderSidebarTree();
+      });
+    },
+    onSubmit: async (form) => {
+      const targetId = $('#dvTarget', form)?.value || null;
+      store.deleteVolume(volId, { mode: 'keep', targetVolumeId: targetId });
+      await store.flush(); sync.scheduleSync(300);
+      toast(targetId ? `已删卷，${inside.length} 篇已移入目标卷` : `已删卷，${inside.length} 篇已设为未分卷`);
+      renderBookView(); renderSidebarTree();
+    },
+  });
+}
+
+function openRenameEntryDialog(entryId) {
+  const entry = store.state.entries[entryId];
+  if (!entry) return;
+  openModal({
+    title: '重命名',
+    bodyHtml: `<label for="reTitleI" class="field-label">标题</label><input id="reTitleI" type="text" class="full-input" value="${escapeHtml(entry.title || '')}" autofocus required />`,
+    onSubmit: async (form) => {
+      const next = $('#reTitleI', form).value.trim();
+      if (!next) return false;
+      store.updateEntry(entryId, { title: next });
+      await store.flush(); sync.scheduleSync(300); toast('已重命名'); renderCurrentView(); renderSidebarTree();
+    },
+  });
+}
+
+function openEntryActionSheet(entryId) {
+  const entry = store.state.entries[entryId];
+  const dlg = $('#entryActionDialog');
+  const box = $('#entryActionContent');
+  if (!entry || entry.deletedAt || entry.purged || !dlg || !box) return;
+  const siblings = store.listEntries({ bookId: entry.bookId, volumeId: entry.volumeId, kind: entry.kind });
+  const idx = siblings.findIndex((x) => x.id === entryId);
+  const isCh = entry.kind === 'chapter';
+  $('#entryActionTitle').textContent = entry.title || '无题';
+  $('#entryActionMeta').textContent = `${entry.wordCount || 0} 字 · ${STATUS_CODES[entry.status] || '草稿'} · ${formatRelativeTime(entry.updatedAt)}`;
+
+  box.innerHTML = `
+    <div class="action-sheet-status" role="group" aria-label="写作状态">
+      ${[['draft', '草稿'], ['wip', '写作中'], ['done', '已完成']].map(([st, lbl]) =>
+        `<button type="button" data-ea-status="${st}" aria-pressed="${(entry.status || 'draft') === st}">${lbl}</button>`
+      ).join('')}
+    </div>
+    <div class="action-sheet-list">
+      <button type="button" class="action-sheet-btn" data-ea="open">打开编辑</button>
+      <button type="button" class="action-sheet-btn" data-ea="rename">重命名标题</button>
+      ${isCh ? `<button type="button" class="action-sheet-btn" data-ea="meta">摘要、视角与故事时间</button>` : ''}
+      <hr class="action-sheet-sep" />
+      <button type="button" class="action-sheet-btn" data-ea="insert-before">在上方新建</button>
+      <button type="button" class="action-sheet-btn" data-ea="insert-after">在下方新建</button>
+      <button type="button" class="action-sheet-btn" data-ea="duplicate">复制一份副本</button>
+      <button type="button" class="action-sheet-btn" data-ea="move">移动到其他分卷或作品</button>
+      <hr class="action-sheet-sep" />
+      <button type="button" class="action-sheet-btn" data-ea="copy">复制纯文本</button>
+      <button type="button" class="action-sheet-btn" data-ea="export">导出本章 (.txt)</button>
+      <button type="button" class="action-sheet-btn" data-ea="up" ${idx <= 0 ? 'disabled' : ''}>上移一位</button>
+      <button type="button" class="action-sheet-btn" data-ea="down" ${idx < 0 || idx >= siblings.length - 1 ? 'disabled' : ''}>下移一位</button>
+      <hr class="action-sheet-sep" />
+      <button type="button" class="action-sheet-btn danger" data-ea="delete">移入回收站</button>
+    </div>
+  `;
+
+  $$('[data-ea-status]', box).forEach((b) => b.addEventListener('click', () => {
+    const st = b.dataset.eaStatus;
+    store.updateEntry(entryId, { status: st });
+    tap('light'); sync.scheduleSync(300);
+    toast(`已设为${STATUS_LABELS[st]}`);
+    dlg.close(); renderCurrentView();
+  }));
+
+  $$('[data-ea]', box).forEach((b) => b.addEventListener('click', async () => {
+    const act = b.dataset.ea;
+    dlg.close();
+    if (act === 'open') return navigate('editor', { entryId });
+    if (act === 'rename') return openRenameEntryDialog(entryId);
+    if (act === 'meta') return openChapterMetaDialog(entryId);
+    if (act === 'insert-before' || act === 'insert-after') {
+      const created = store.insertEntryRelative(entryId, act === 'insert-before' ? 'before' : 'after');
+      if (created) { sync.scheduleSync(300); navigate('editor', { bookId: created.bookId, entryId: created.id }); setTimeout(() => { const ti = $('#editorTitleInput'); ti?.focus(); ti?.select?.(); }, 50); }
+      return;
+    }
+    if (act === 'duplicate') {
+      const copy = store.duplicateEntry(entryId);
+      if (copy) { await store.flush(); sync.scheduleSync(300); toast('已生成副本'); renderCurrentView(); renderSidebarTree(); }
+      return;
+    }
+    if (act === 'move') return openMoveEntryDialog(entryId);
+    if (act === 'copy') { toast((await copyText(`${entry.title ? `${entry.title}\n\n` : ''}${entry.content || ''}`)) ? '已复制纯文本' : '复制失败'); return; }
+    if (act === 'export') {
+      const fname = `${String(entry.title || '章节').replace(/[\\/:*?"<>|]/g, '_')}.txt`;
+      downloadTextFile(fname, `${entry.title ? `${entry.title}\n\n` : ''}${entry.content || ''}`, 'text/plain;charset=utf-8');
+      toast('已导出 .txt');
+      return;
+    }
+    if (act === 'up' || act === 'down') {
+      if (store.moveEntryOrder(entryId, act === 'up' ? -1 : 1)) { tap('light'); sync.scheduleSync(300); renderCurrentView(); }
+      return;
+    }
+    if (act === 'delete') {
+      if (await confirmModal('移入回收站', `确定删除《${entry.title || '无题'}》？`, '删除', true)) {
+        store.softDeleteEntry(entryId); await store.flush(); sync.scheduleSync(300); toast('已移入回收站'); renderCurrentView(); renderSidebarTree();
+      }
+    }
+  }));
+
+  dlg.showModal();
 }
 
 function openMoveEntryDialog(entryId) {
@@ -2971,7 +2733,7 @@ function openChapterTargetDialog() {
 function openGoalDialog() {
   openModal({
     title: '每日目标字数',
-    bodyHtml: `<label for="goalI" class="field-label mono">TARGET</label><input id="goalI" type="number" class="full-input mono" min="100" step="100" value="${store.settings.dailyGoal || 2000}" autofocus />`,
+    bodyHtml: `<label for="goalI" class="field-label">每日目标（字）</label><input id="goalI" type="number" class="full-input mono" min="100" step="100" value="${store.settings.dailyGoal || 2000}" autofocus />`,
     onSubmit: (form) => { store.updateSettings({ dailyGoal: Math.max(100, Number($('#goalI', form).value) || 2000) }); renderShelf(); },
   });
 }
@@ -2980,7 +2742,7 @@ function openDeviceDialog() {
   openModal({
     title: '设备与同步服务器',
     bodyHtml: `<label for="dnI" class="field-label">设备名</label><input id="dnI" type="text" class="full-input" value="${escapeHtml(store.settings.deviceName || '')}" />
-      <label for="suI" class="field-label mono">SERVER URL</label><input id="suI" type="text" class="full-input mono" value="${escapeHtml(store.settings.syncServerUrl || '')}" placeholder="http://192.168.1.100:3780" />`,
+      <label for="suI" class="field-label">同步地址</label><input id="suI" type="text" class="full-input mono" value="${escapeHtml(store.settings.syncServerUrl || '')}" placeholder="http://192.168.1.100:3780" />`,
     onSubmit: async (form) => { store.updateSettings({ deviceName: $('#dnI', form).value.trim() || '设备', syncServerUrl: $('#suI', form).value.trim() }); await store.flush(); sync.syncNow({ manual: true }); renderSyncView(); },
   });
 }
@@ -2989,8 +2751,8 @@ function openGlobalTrashModal() {
   const deletedBooks = store.listTrashBooks();
   const deleted = store.listTrash();
   const totalCount = deletedBooks.length + deleted.length;
-  const booksHtml = deletedBooks.map((b) => `<div class="snap-card"><div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;"><strong>[作品] ${escapeHtml(b.title || '未命名作品')}</strong><span class="btn-row" style="margin:0;"><button type="button" class="mini-btn" data-restore-book="${escapeHtml(b.id)}">恢复</button><button type="button" class="mini-btn" style="color:var(--accent);" data-purge-book="${escapeHtml(b.id)}">彻底删除</button></span></div><div class="muted-note mono">删除于 ${formatRelativeTime(b.deletedAt)}</div></div>`).join('');
-  const entriesHtml = deleted.map((e) => `<div class="snap-card"><div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;"><strong>${escapeHtml(e.title || '无题')}</strong><span class="btn-row" style="margin:0;"><button type="button" class="mini-btn" data-restore-modal="${escapeHtml(e.id)}">恢复</button><button type="button" class="mini-btn" style="color:var(--accent);" data-purge-modal="${escapeHtml(e.id)}">彻底删除</button></span></div><div class="muted-note mono">${e.wordCount || 0}W · ${formatRelativeTime(e.deletedAt)}</div></div>`).join('');
+  const booksHtml = deletedBooks.map((b) => `<div class="snap-card"><div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;"><strong>${escapeHtml(b.title || '未命名作品')}</strong><span class="btn-row" style="margin:0;"><button type="button" class="mini-btn" data-restore-book="${escapeHtml(b.id)}">恢复</button><button type="button" class="mini-btn" style="color:var(--accent);" data-purge-book="${escapeHtml(b.id)}">彻底删除</button></span></div><div class="muted-note">删除于 ${formatRelativeTime(b.deletedAt)}</div></div>`).join('');
+  const entriesHtml = deleted.map((e) => `<div class="snap-card"><div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;"><strong>${escapeHtml(e.title || '无题')}</strong><span class="btn-row" style="margin:0;"><button type="button" class="mini-btn" data-restore-modal="${escapeHtml(e.id)}">恢复</button><button type="button" class="mini-btn" style="color:var(--accent);" data-purge-modal="${escapeHtml(e.id)}">彻底删除</button></span></div><div class="muted-note">${e.wordCount || 0} 字 · ${formatRelativeTime(e.deletedAt)}</div></div>`).join('');
   openModal({
     title: `回收站 (${totalCount})`,
     bodyHtml: totalCount ? `${booksHtml}${entriesHtml}` : `<p class="muted-note">回收站为空。</p>`,
@@ -3117,6 +2879,12 @@ function bindGlobalEvents() {
       openModal({ title: '重命名分卷', bodyHtml: `<label for="rvT" class="field-label">卷名</label><input id="rvT" type="text" class="full-input" value="${escapeHtml(v.title)}" autofocus required />`, onSubmit: (form) => { const s = $('#rvT', form).value.trim(); if (!s) return false; store.updateVolume(v.id, { title: s }); sync.scheduleSync(300); renderBookView(); } });
       return;
     }
+    const dv = t.closest('[data-delete-vol]');
+    if (dv) { e.preventDefault(); e.stopPropagation(); return openDeleteVolumeDialog(dv.dataset.deleteVol); }
+    const em = t.closest('[data-entry-menu]');
+    if (em) { e.preventDefault(); e.stopPropagation(); return openEntryActionSheet(em.dataset.entryMenu); }
+    const bm = t.closest('[data-book-menu]');
+    if (bm) { e.preventDefault(); e.stopPropagation(); return openBookActionSheet(bm.dataset.bookMenu); }
     const oe = t.closest('[data-open-entry]'); if (oe) return navigate('editor', { entryId: oe.dataset.openEntry });
     const me = t.closest('[data-move-entry]'); if (me) { if (store.moveEntryOrder(me.dataset.moveEntry, Number(me.dataset.delta))) { tap('light'); sync.scheduleSync(300); renderBookView(); } return; }
     const ce = t.closest('[data-copy-entry]'); if (ce) { const ent = store.state.entries[ce.dataset.copyEntry]; if (ent) toast((await copyText(`${ent.title ? `${ent.title}\n\n` : ''}${ent.content || ''}`)) ? '已复制' : '复制失败'); return; }
@@ -3146,10 +2914,52 @@ function bindGlobalEvents() {
   $('#editorThemeToggle')?.addEventListener('click', toggleDayNight);
   $('#desktopSyncBadge')?.addEventListener('click', () => navigate('sync'));
   $('#desktopAppearanceBtn')?.addEventListener('click', openAppearanceDialog);
+  const toggleDesktopSidebar = () => {
+    ui.sidebarCollapsed = !ui.sidebarCollapsed;
+    $('#app')?.classList.toggle('sidebar-collapsed', ui.sidebarCollapsed);
+  };
+  $('#desktopCollapseBtn')?.addEventListener('click', toggleDesktopSidebar);
+  $('#editorSidebarToggle')?.addEventListener('click', toggleDesktopSidebar);
   $('#editorBackBtn')?.addEventListener('click', () => globalThis.__mojianBack());
-  $('#editorSyncBtn')?.addEventListener('click', async () => { const r = await sync.syncNow({ manual: true }); toast(r.ok ? '已同步' : (r.needsPair ? '需要配对码' : '仅本地')); });
+  $('#editorSyncBtn')?.addEventListener('click', async () => { const r = await sync.syncNow({ manual: true }); toast(r.ok ? '已同步' : (r.needsPair ? '需要配对码' : '本地已存')); });
   $('#editorRefBtn')?.addEventListener('click', openRefDrawer);
+  $('#editorOutlinePeekBtn')?.addEventListener('click', () => {
+    ui.showBoundOutline = !ui.showBoundOutline;
+    renderBoundOutlineStrip(store.state.entries[ui.activeEntryId]);
+  });
   $('#editorTargetFlag')?.addEventListener('click', openChapterTargetDialog);
+  $('#edPrevChBtn')?.addEventListener('click', () => stepChapter(-1));
+  $('#edNextChBtn')?.addEventListener('click', () => stepChapter(1));
+  const selBar = $('#selActionBar');
+  selBar?.addEventListener('pointerdown', (e) => { if (e.target.closest('button')) e.preventDefault(); });
+  selBar?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-sel-act]');
+    const taEl = $('#editorTextarea');
+    if (!btn || !taEl) return;
+    const s = taEl.selectionStart ?? 0, en = taEl.selectionEnd ?? 0;
+    const quote = taEl.value.slice(s, en).trim();
+    if (!quote) return;
+    const act = btn.dataset.selAct;
+    selBar.hidden = true;
+    tap('light');
+    if (act === 'idea') {
+      store.createEntry({ bookId: null, volumeId: null, title: quote.split('\n')[0].slice(0, 22) || '断片', content: quote, kind: 'idea', status: 'draft' });
+      sync.scheduleSync(300); toast('已存为断片');
+    } else if (act === 'clue') {
+      const cur = store.state.entries[ui.activeEntryId];
+      if (!cur?.bookId) { toast('当前不是作品章节'); return; }
+      const volId = store.listVolumes(cur.bookId, 'world')[0]?.id || store.createVolume({ bookId: cur.bookId, title: '设定与伏笔', kind: 'world' }).id;
+      store.createEntry({ bookId: cur.bookId, volumeId: volId, title: `伏笔 · ${quote.split('\n')[0].slice(0, 14)}`, content: quote, kind: 'world', status: 'wip', clueStatus: 'planted', clueChapter: cur.title || '' });
+      sync.scheduleSync(300); toast('已记入设定/伏笔');
+    } else if (act === 'anno') {
+      openQuickAnnoDialog(quote);
+    } else if (act === 'find') {
+      $('#findBar').hidden = false;
+      $('#findInput').value = quote.slice(0, 40);
+      runChapterFind();
+      $('#findInput').focus();
+    }
+  });
   $('#editorProofBtn')?.addEventListener('click', openProofreadModal);
   $('#editorTtsBtn')?.addEventListener('click', () => {
     const bar = $('#ttsBar'); if (!bar) return;
@@ -3164,7 +2974,7 @@ function bindGlobalEvents() {
 
   $('#editorTitleInput')?.addEventListener('input', () => commitEditorChange({ trackWords: false }));
   $('#editorTitleInput')?.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !isImeComposing(e)) { e.preventDefault(); $('#editorTextarea').focus(); } });
-  $('#editorStatusSelect')?.addEventListener('change', (e) => { const entry = store.state.entries[ui.activeEntryId]; if (!entry) return; store.updateEntry(entry.id, { status: e.target.value }); sync.scheduleSync(400); toast(`[${STATUS_CODES[e.target.value]}] ${STATUS_LABELS[e.target.value]}`); });
+  $('#editorStatusSelect')?.addEventListener('change', (e) => { const entry = store.state.entries[ui.activeEntryId]; if (!entry) return; store.updateEntry(entry.id, { status: e.target.value }); sync.scheduleSync(400); toast(`已设为${STATUS_LABELS[e.target.value]}`); });
 
   const ta = $('#editorTextarea');
   ta?.addEventListener('compositionstart', () => { ui.isComposing = true; });
@@ -3179,8 +2989,11 @@ function bindGlobalEvents() {
     if (bd) { bd.scrollTop = ta.scrollTop; bd.scrollLeft = ta.scrollLeft; }
     if (store.settings.paraFocus) applyParagraphFocus();
   });
-  ta?.addEventListener('click', () => { if (store.settings.paraFocus) applyParagraphFocus(); });
-  ta?.addEventListener('keyup', () => { if (store.settings.paraFocus) applyParagraphFocus(); });
+  ta?.addEventListener('click', () => { if (store.settings.paraFocus) applyParagraphFocus(); updateSelectionActionBar(); });
+  ta?.addEventListener('keyup', () => { if (store.settings.paraFocus) applyParagraphFocus(); updateSelectionActionBar(); });
+  ta?.addEventListener('select', updateSelectionActionBar);
+  ta?.addEventListener('pointerup', () => setTimeout(updateSelectionActionBar, 40));
+  ta?.addEventListener('blur', () => setTimeout(() => { const bar = $('#selActionBar'); if (bar && !bar.matches(':hover')) bar.hidden = true; }, 120));
   ta?.addEventListener('input', () => {
     if ($('#editorBackdrop')?.innerHTML) clearEditorBackdrop();
     if (!ui.isComposing) {
@@ -3193,6 +3006,15 @@ function bindGlobalEvents() {
     }
   });
   ta?.addEventListener('keydown', (e) => {
+    if (!isImeComposing(e) && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const pairMap = { '“': '”', '「': '」', '『': '』', '（': '）', '《': '》', '【': '】', '‘': '’' };
+      const closeChar = pairMap[e.key];
+      if (closeChar && (ta.selectionEnd ?? 0) > (ta.selectionStart ?? 0)) {
+        e.preventDefault();
+        insertIntoEditor(e.key, closeChar);
+        return;
+      }
+    }
     if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey && store.settings.autoIndent) {
       if (isImeComposing(e)) return;
       e.preventDefault(); insertIntoEditor('\n　　');
@@ -3214,7 +3036,15 @@ function bindGlobalEvents() {
     if (btn.dataset.pAction) applyEditorAction(btn.dataset.pAction);
     else if (btn.dataset.pOpen) { tap('light'); insertIntoEditor(btn.dataset.pOpen, btn.dataset.pClose || ''); }
   });
-  $('#hideKeyboardBtn')?.addEventListener('click', () => { ta?.blur(); $('#editorTitleInput')?.blur(); });
+  $('#hideKeyboardBtn')?.addEventListener('click', () => {
+    tap('light');
+    ta?.blur();
+    $('#editorTitleInput')?.blur();
+    document.activeElement?.blur?.();
+    if (globalThis.AndroidBridge?.hideKeyboard) {
+      try { globalThis.AndroidBridge.hideKeyboard(); } catch { /* ignore */ }
+    }
+  });
 
   $('#findInput')?.addEventListener('input', runChapterFind);
   $('#findInput')?.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !isImeComposing(e)) { e.preventDefault(); jumpToFindMatch(e.shiftKey ? -1 : 1); } });
@@ -3279,8 +3109,8 @@ function bindGlobalEvents() {
           openModal({
             title: `智能切章预览 · 识别到 ${chapters.length} 章`,
             bodyHtml: `<p class="muted-note">将新建作品《${escapeHtml(baseName)}》并自动切分为 <strong>${chapters.length}</strong> 章。</p>
-              <div style="max-height:36dvh;overflow-y:auto;border:1px solid var(--rule);padding:0.4rem 0.6rem;">
-                ${chapters.slice(0, 40).map((c, i) => `<div class="muted-note mono" style="margin:0.15rem 0;">${pad3(i)} ${escapeHtml(c.title)} (${countNovelWords(c.content)}W)</div>`).join('')}
+              <div style="max-height:36dvh;overflow-y:auto;background:var(--surface);border-radius:12px;padding:0.5rem 0.75rem;">
+                ${chapters.slice(0, 40).map((c, i) => `<div class="muted-note" style="margin:0.18rem 0;font-variant-numeric:tabular-nums;">${pad3(i)} ${escapeHtml(c.title)} · ${countNovelWords(c.content)} 字</div>`).join('')}
                 ${chapters.length > 40 ? `<div class="muted-note">… 等共 ${chapters.length} 章</div>` : ''}
               </div>`,
             footerHtml: `<button type="button" class="btn-secondary" id="importSingleBtn" style="margin-inline-end:auto;">存为单章</button><button type="submit" value="cancel" class="btn-secondary">取消</button><button type="submit" value="ok" class="btn-primary">按 ${chapters.length} 章导入</button>`,
@@ -3323,14 +3153,37 @@ function bindGlobalEvents() {
     try { await sync.pairWithPin($('#pairPinInput').value.trim()); $('#pairDialog').close(); toast('配对成功'); renderCurrentView(); renderSidebarTree(); }
     catch (err) { errEl.textContent = err.message; errEl.hidden = false; }
   });
-  $('#pairOfflineBtn')?.addEventListener('click', () => { $('#pairDialog').close(); toast('LOCAL MODE'); });
+  $('#pairOfflineBtn')?.addEventListener('click', () => { $('#pairDialog').close(); toast('已进入离线模式'); });
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && ui.focusMode) { e.preventDefault(); applyEditorAction('focus'); return; }
+    if ((e.key === 'F11' || ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f')) && ui.view === 'editor') {
+      e.preventDefault(); applyEditorAction('focus'); return;
+    }
+    if (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight') && ui.view === 'editor') {
+      e.preventDefault(); stepChapter(e.key === 'ArrowLeft' ? -1 : 1); return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b' && isDesktop()) {
+      e.preventDefault();
+      ui.sidebarCollapsed = !ui.sidebarCollapsed;
+      $('#app')?.classList.toggle('sidebar-collapsed', ui.sidebarCollapsed);
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key === '\\' && isDesktop() && ui.view === 'editor') {
+      e.preventDefault(); openRefDrawer(); return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'c' && ui.view === 'editor') {
+      const entry = store.state.entries[ui.activeEntryId];
+      if (entry) {
+        e.preventDefault();
+        copyText(`${entry.title ? `${entry.title}\n\n` : ''}${entry.content || ''}`).then((ok) => toast(ok ? '已复制本章纯文本' : '复制失败'));
+      }
+      return;
+    }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
       e.preventDefault();
       if (ui.view === 'editor') { commitEditorChange({ trackWords: false }); const cur = store.state.entries[ui.activeEntryId]; if (cur) store.saveSnapshot(cur, 'manual'); }
-      store.flush(); sync.syncNow({ manual: true }).then((r) => toast(r.ok ? 'SAVED + SYNCED' : 'SAVED LOCAL')); return;
+      store.flush(); sync.syncNow({ manual: true }).then((r) => toast(r.ok ? '已保存并同步' : '已保存到本地')); return;
     }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); navigate('search'); setTimeout(() => $('#globalSearchInput')?.focus(), 50); return; }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f' && ui.view === 'editor') { e.preventDefault(); $('#findBar').hidden = false; $('#findInput')?.focus(); runChapterFind(); }
@@ -3360,7 +3213,8 @@ function bindGlobalEvents() {
 }
 
 function seedOfflineIfEmpty() {
-  if (store.listBooks().length > 0 || Object.keys(store.state.entries).length > 0) return;
+  if (store.settings.demoSeeded || store.state.books['book-demo-fogport'] || store.listBooks().length > 0 || Object.keys(store.state.entries).length > 0) return;
+  store.updateSettings({ demoSeeded: true });
   const now = Date.now();
   const bookId = 'book-demo-fogport';
   store.state.books[bookId] = { id: bookId, title: '示例 · 雾港手记', subtitle: '悬疑 / 志怪 · 可直接改写或删除', genre: '悬疑', targetWords: 100000, order: 0, createdAt: now, updatedAt: now, deletedAt: null, purged: false, rev: 1, serverSeq: 0, baseSeq: 0 };
@@ -3439,7 +3293,14 @@ async function bootstrap() {
     renderCurrentView(); renderSidebarTree();
   }
 
-  // Handle pending deep link or Android share text
+  // Handle pending deep link or Android share text or desktop tray ?open=latest
+  if (location.search.includes('open=latest')) {
+    const latest = Object.values(store.state.entries)
+      .filter((e) => !e.deletedAt && !e.purged && e.kind === 'chapter')
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
+    if (latest) navigate('editor', { bookId: latest.bookId, entryId: latest.id });
+    try { history.replaceState(null, '', location.pathname + (location.search.includes('desktop=1') ? '?desktop=1' : '')); } catch { /* ignore */ }
+  }
   if (globalThis.__pendingMojianDeepLink) {
     const dl = globalThis.__pendingMojianDeepLink;
     globalThis.__pendingMojianDeepLink = null;

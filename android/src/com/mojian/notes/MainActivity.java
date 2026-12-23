@@ -28,6 +28,7 @@ import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
+import android.view.inputmethod.InputMethodManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -48,11 +49,15 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import javax.crypto.Cipher;
@@ -87,7 +92,7 @@ public class MainActivity extends Activity {
 
         int uiNight = getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
         int initBg = uiNight == android.content.res.Configuration.UI_MODE_NIGHT_YES
-                ? Color.parseColor("#0D0E10") : Color.parseColor("#F4F0E7");
+                ? Color.parseColor("#181817") : Color.parseColor("#F7F5F0");
         rootLayout = new FrameLayout(this);
         rootLayout.setBackgroundColor(initBg);
         webView = new WebView(this);
@@ -701,6 +706,28 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public void hideKeyboard() {
+            runOnUiThread(() -> {
+                InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+                View target = getCurrentFocus();
+                if (target == null) target = webView;
+                if (target == null) target = rootLayout;
+                if (webView != null) {
+                    webView.evaluateJavascript(
+                        "(function(){var a=document.activeElement;if(a&&a.blur)a.blur();})();",
+                        null
+                    );
+                }
+                if (imm != null && target != null) {
+                    imm.hideSoftInputFromWindow(target.getWindowToken(), 0);
+                }
+                if (imm != null && rootLayout != null) {
+                    imm.hideSoftInputFromWindow(rootLayout.getWindowToken(), 0);
+                }
+            });
+        }
+
+        @JavascriptInterface
         public void saveAndShare(String filename, String content, String mimeType) {
             byte[] bytes = (content == null ? "" : content).getBytes(StandardCharsets.UTF_8);
             runOnUiThread(() -> saveBytesToDownloads(filename, bytes, mimeType, content));
@@ -837,6 +864,56 @@ public class MainActivity extends Activity {
         public void secureDelete(String key) {
             if (key == null || key.isEmpty()) return;
             getSharedPreferences("mojian_secure", Context.MODE_PRIVATE).edit().remove(key).apply();
+        }
+
+        // Zero-config UDP LAN auto-discovery (finds PC running 墨笺桌面版 / server.mjs on same Wi-Fi)
+        @JavascriptInterface
+        public void discoverLanServers(String reqId) {
+            new Thread(() -> {
+                Map<String, String> found = new LinkedHashMap<>();
+                DatagramSocket socket = null;
+                try {
+                    socket = new DatagramSocket();
+                    socket.setBroadcast(true);
+                    socket.setSoTimeout(350);
+                    byte[] probe = "MOJIAN_DISCOVER_V1".getBytes(StandardCharsets.UTF_8);
+                    DatagramPacket out = new DatagramPacket(
+                            probe, probe.length, InetAddress.getByName("255.255.255.255"), 3781);
+                    socket.send(out);
+                    long deadline = System.currentTimeMillis() + 1200;
+                    byte[] buf = new byte[2048];
+                    while (System.currentTimeMillis() < deadline) {
+                        try {
+                            DatagramPacket in = new DatagramPacket(buf, buf.length);
+                            socket.receive(in);
+                            String text = new String(in.getData(), in.getOffset(), in.getLength(), StandardCharsets.UTF_8).trim();
+                            if (text.contains("\"mojian\"")) {
+                                String ip = in.getAddress().getHostAddress();
+                                found.put(ip, text);
+                            }
+                        } catch (java.net.SocketTimeoutException ignored) {
+                            // continue until deadline
+                        }
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    if (socket != null) socket.close();
+                }
+                StringBuilder sb = new StringBuilder("[");
+                boolean first = true;
+                for (String item : found.values()) {
+                    if (!first) sb.append(',');
+                    sb.append(item);
+                    first = false;
+                }
+                sb.append(']');
+                String jsonArr = sb.toString();
+                runOnUiThread(() -> {
+                    if (webView == null) return;
+                    evalJs("(function(){var cb=window.__mojianDiscoverCb&&window.__mojianDiscoverCb["
+                            + jsQuote(reqId) + "];if(cb)cb(" + jsQuote(jsonArr) + ");})()");
+                });
+            }).start();
         }
 
         // Direct native HTTP WebDAV client — works on 5G with zero CORS & zero PC needed!

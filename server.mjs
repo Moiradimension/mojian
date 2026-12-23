@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
+import dgram from 'node:dgram';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -47,7 +49,15 @@ function clearPairFailure(ip) {
 }
 
 const PORT = Number(process.env.PORT || 3780);
+const DISCOVER_PORT = Number(process.env.MOJIAN_DISCOVER_PORT || 3781);
 const HOST = process.env.HOST || '0.0.0.0';
+const APP_VERSION = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version || '1.4.0';
+  } catch {
+    return '1.4.0';
+  }
+})();
 const MAX_BODY_BYTES = 25 * 1024 * 1024; // 25 MB safety cap
 
 const MIME = {
@@ -434,13 +444,16 @@ function syncMirrorToDisk() {
 
     for (const entry of entries) {
       let relPath;
-      if (entry.bookId && store.books[entry.bookId] && !store.books[entry.bookId].deletedAt) {
-        const bookTitle = sanitizeFilename(store.books[entry.bookId].title, '未命名作品');
+      if (entry.bookId) {
+        const book = store.books[entry.bookId];
+        // Never dump chapters/settings belonging to a deleted or purged book into 灵感速记/!
+        if (!book || book.deletedAt || book.purged) continue;
+        const bookTitle = sanitizeFilename(book.title, '未命名作品');
         const vol = entry.volumeId ? store.volumes[entry.volumeId] : null;
-        const volTitle = vol && !vol.deletedAt
+        const volTitle = vol && !vol.deletedAt && !vol.purged
           ? sanitizeFilename(vol.title, kindFolderName[entry.kind] || '未分卷')
           : kindFolderName[entry.kind] || '未分卷';
-        const groupKey = `${entry.bookId}::${vol ? vol.id : entry.kind}`;
+        const groupKey = `${entry.bookId}::${vol && !vol.deletedAt && !vol.purged ? vol.id : entry.kind}`;
         const idx = (volCounters.get(groupKey) || 0) + 1;
         volCounters.set(groupKey, idx);
         const fname = `${pad3(idx)}_${sanitizeFilename(entry.title, '无标题')}.txt`;
@@ -479,6 +492,23 @@ function syncMirrorToDisk() {
         }
       }
     }
+
+    // Prune empty leftover directories inside MIRROR_DIR (e.g. deleted books)
+    const pruneEmptyDirs = (dir) => {
+      if (!fs.existsSync(dir)) return;
+      for (const name of fs.readdirSync(dir)) {
+        const full = path.join(dir, name);
+        let st;
+        try { st = fs.statSync(full); } catch { continue; }
+        if (st.isDirectory()) {
+          pruneEmptyDirs(full);
+          try {
+            if (fs.readdirSync(full).length === 0) fs.rmdirSync(full);
+          } catch { /* ignore */ }
+        }
+      }
+    };
+    pruneEmptyDirs(MIRROR_DIR);
 
     mirrorMap = nextMap;
     atomicWrite(MIRROR_MAP_PATH, JSON.stringify(mirrorMap, null, 2));
@@ -536,6 +566,17 @@ function isLoopback(req) {
   return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
 }
 
+// Strict loopback also checks Host header to guard against DNS rebinding attacks
+function isStrictLoopback(req) {
+  if (!isLoopback(req)) return false;
+  const rawHost = String(req.headers?.host || '').trim().toLowerCase();
+  if (!rawHost) return true;
+  const hostNoPort = rawHost.startsWith('[')
+    ? rawHost.slice(0, rawHost.indexOf(']') + 1)
+    : rawHost.split(':')[0];
+  return hostNoPort === 'localhost' || hostNoPort === '127.0.0.1' || hostNoPort === '[::1]';
+}
+
 function extractToken(req, urlObj) {
   const auth = req.headers.authorization || '';
   if (auth.startsWith('Bearer ')) return auth.slice(7).trim();
@@ -556,11 +597,35 @@ function isAuthorized(req, urlObj) {
   return crypto.timingSafeEqual(a, b);
 }
 
-function sendJson(res, status, data) {
+const ALLOWED_CORS_ORIGINS = new Set([
+  'https://appassets.androidplatform.net',
+  'http://appassets.androidplatform.net',
+  'capacitor://localhost',
+  'http://localhost',
+  'https://localhost',
+]);
+
+function getCorsHeaders(req) {
+  const origin = String(req?.headers?.origin || '').trim();
+  if (!origin) return {};
+  const isLoopOrigin = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin);
+  if (!ALLOWED_CORS_ORIGINS.has(origin) && !isLoopOrigin) return {};
+  return {
+    'Access-Control-Allow-Origin': origin,
+    'Vary': 'Origin',
+    'Access-Control-Allow-Methods': 'GET, POST, HEAD, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Mojian-Token',
+    'Access-Control-Allow-Private-Network': 'true',
+    'Access-Control-Max-Age': '86400',
+  };
+}
+
+function sendJson(res, status, data, req = null) {
   const body = JSON.stringify(data);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    ...getCorsHeaders(req),
   });
   res.end(body);
 }
@@ -658,13 +723,20 @@ function mergeEntityCollection(collectionName, incomingList, deviceId, deviceLab
       continue;
     }
 
-    // Explicit permanent delete (purge) wins when based on latest rev
-    if (cleaned.purged && baseSeq >= (cur.serverSeq || 0)) {
+    // Explicit permanent delete (purge) wins when based on latest rev, already in trash, parent book dead, or non-entry with valid baseSeq
+    // Note: intentionally omits raw timestamp fallback on entries so offline trash purge can never overwrite a newer edit ("edit beats delete").
+    const parentBookDead = collectionName === 'entries' && cur.bookId && (!store.books[cur.bookId] || store.books[cur.bookId].purged || store.books[cur.bookId].deletedAt);
+    if (cleaned.purged && (baseSeq >= (cur.serverSeq || 0) || cur.deletedAt || parentBookDead)) {
       const seq = ++store.globalSeq;
-      const tombstone = { id: cur.id, purged: true, deletedAt: cleaned.deletedAt || Date.now(), updatedAt: Date.now(), serverSeq: seq, rev: (cur.rev || 1) + 1 };
+      const tombstone = { id: cur.id, purged: true, deletedAt: cleaned.deletedAt || cur.deletedAt || Date.now(), updatedAt: Date.now(), serverSeq: seq, rev: (cur.rev || 1) + 1 };
       col[cur.id] = tombstone;
       applied.push({ id: cur.id, serverSeq: seq, rev: tombstone.rev, entity: tombstone });
       changed = true;
+      continue;
+    }
+    // Never resurrect an already-purged tombstone from stale metadata/text
+    if (cur.purged && !cleaned.purged && baseSeq < (cur.serverSeq || 0)) {
+      applied.push({ id: cur.id, serverSeq: cur.serverSeq, rev: cur.rev || 1, entity: cur });
       continue;
     }
 
@@ -857,6 +929,33 @@ function mergeBookDailyStats(incoming) {
   return changed;
 }
 
+function cascadePurgedBooks() {
+  let changed = false;
+  const now = Date.now();
+  const deadBookIds = new Set(
+    Object.values(store.books || {}).filter((b) => b && b.purged).map((b) => b.id)
+  );
+  if (!deadBookIds.size) return false;
+  for (const colName of ['volumes', 'entries']) {
+    const col = store[colName] || {};
+    for (const item of Object.values(col)) {
+      if (item && !item.purged && item.bookId && deadBookIds.has(item.bookId)) {
+        const seq = ++store.globalSeq;
+        col[item.id] = {
+          id: item.id,
+          purged: true,
+          deletedAt: item.deletedAt || now,
+          updatedAt: now,
+          serverSeq: seq,
+          rev: (item.rev || 1) + 1,
+        };
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
 function handleSync(payload) {
   const deviceId = String(payload.deviceId || 'unknown').slice(0, 64);
   const deviceLabel = String(payload.deviceLabel || '设备').slice(0, 40);
@@ -874,6 +973,7 @@ function handleSync(payload) {
     applied[colName] = res.applied;
     if (res.changed) anyChanged = true;
   }
+  if (cascadePurgedBooks()) anyChanged = true;
 
   if (mergeDailyStats(payload.dailyStats)) {
     anyChanged = true;
@@ -1067,10 +1167,26 @@ function serveStatic(req, res, pathname) {
 // HTTP Router
 // ---------------------------------------------------------------------------
 seedIfEmpty();
+if (cascadePurgedBooks()) {
+  persistStoreImmediate();
+  syncMirrorToDisk();
+} else {
+  syncMirrorToDisk();
+}
 
 const server = http.createServer(async (req, res) => {
   const urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
   const pathname = urlObj.pathname;
+
+  // Handle CORS + Private Network Access preflight for Android APK (https://appassets.androidplatform.net -> LAN HTTP)
+  if (req.method === 'OPTIONS' && pathname.startsWith('/api/')) {
+    const cors = getCorsHeaders(req);
+    res.writeHead(204, { ...cors, 'Cache-Control': 'no-store' });
+    res.end();
+    return;
+  }
+
+  const json = (status, data) => sendJson(res, status, data, req);
 
   // Direct LAN APK download (supports both GET and HEAD)
   if (pathname === '/download/mojian.apk' && (req.method === 'GET' || req.method === 'HEAD')) {
@@ -1095,13 +1211,34 @@ const server = http.createServer(async (req, res) => {
   // Health / discovery (no sensitive secrets)
   if (pathname === '/api/ping' && req.method === 'GET') {
     const authed = isAuthorized(req, urlObj);
-    return sendJson(res, 200, {
+    return json(200, {
       ok: true,
       app: 'mojian',
       authed,
       isLocal: isLoopback(req),
       globalSeq: store.globalSeq,
       serverTime: Date.now(),
+    });
+  }
+
+  // Loopback-only lightweight desktop tray status (incoming phone beams + latest chapter)
+  if (pathname === '/api/desktop-status' && req.method === 'GET') {
+    if (!isStrictLoopback(req)) return json(403, { ok: false, error: '仅限本机访问' });
+    const latestBeam = Object.values(store.beams || {})
+      .filter((b) => !b.deletedAt && !b.purged)
+      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))[0] || null;
+    const latestEntry = Object.values(store.entries || {})
+      .filter((e) => !e.deletedAt && !e.purged && e.kind === 'chapter')
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0] || null;
+    return json(200, {
+      ok: true,
+      latestBeamId: latestBeam?.id || '',
+      latestBeamDevice: latestBeam?.deviceLabel || '',
+      latestBeamDeviceId: latestBeam?.deviceId || '',
+      latestBeamText: latestBeam ? String(latestBeam.text || '').slice(0, 80) : '',
+      latestBeamAt: latestBeam?.createdAt || 0,
+      lastEntryId: latestEntry?.id || '',
+      lastEntryTitle: latestEntry?.title || '',
     });
   }
 
@@ -1112,7 +1249,7 @@ const server = http.createServer(async (req, res) => {
       if (!isLoopback(req)) {
         const lim = checkPairRateLimit(clientIp);
         if (!lim.ok) {
-          return sendJson(res, 429, { ok: false, error: `输错次数过多，请在 ${lim.retrySec} 秒后再试` });
+          return json(429, { ok: false, error: `输错次数过多，请在 ${lim.retrySec} 秒后再试` });
         }
       }
       const body = await readBody(req);
@@ -1120,30 +1257,33 @@ const server = http.createServer(async (req, res) => {
       const token = String(body.token || '').trim();
       if (isLoopback(req) || (pin && pin === config.pairPin) || (token && token === config.pairToken)) {
         clearPairFailure(clientIp);
-        return sendJson(res, 200, { ok: true, token: config.pairToken });
+        return json(200, { ok: true, token: config.pairToken });
       }
       recordPairFailure(clientIp);
-      return sendJson(res, 401, { ok: false, error: '配对码不正确，请对照电脑端“04 交信”显示的 4 位数字' });
+      return json(401, { ok: false, error: '配对码不正确，请对照电脑端「同步」显示的 4 位数字' });
     } catch (err) {
-      return sendJson(res, 400, { ok: false, error: err.message });
+      return json(400, { ok: false, error: err.message });
     }
   }
 
   // Protected API routes
   if (pathname.startsWith('/api/')) {
     if (!isAuthorized(req, urlObj)) {
-      return sendJson(res, 401, { ok: false, error: '需要配对授权', needsPair: true });
+      return json(401, { ok: false, error: '需要配对授权', needsPair: true });
     }
 
     if (pathname === '/api/info' && req.method === 'GET') {
       const lanUrls = getLanUrls();
-      return sendJson(res, 200, {
+      return json(200, {
         ok: true,
+        version: APP_VERSION,
+        hostname: os.hostname(),
         port: PORT,
+        discoverPort: DISCOVER_PORT,
         lanUrls,
         // Expose pairing secrets only to authorized loopback or already-paired user
-        pairPin: isLoopback(req) ? config.pairPin : undefined,
-        pairToken: isLoopback(req) ? config.pairToken : undefined,
+        pairPin: isStrictLoopback(req) ? config.pairPin : undefined,
+        pairToken: isStrictLoopback(req) ? config.pairToken : undefined,
         mirrorDir: MIRROR_DIR,
         dataDir: DATA_DIR,
         globalSeq: store.globalSeq,
@@ -1165,19 +1305,19 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === '/api/reset-pair' && req.method === 'POST') {
-      if (!isLoopback(req)) return sendJson(res, 403, { ok: false, error: '仅可在电脑本机重置配对码' });
+      if (!isStrictLoopback(req)) return json(403, { ok: false, error: '仅可在电脑本机重置配对码' });
       config.pairPin = randomPin();
       config.pairToken = randomToken();
       atomicWrite(CONFIG_PATH, JSON.stringify(config, null, 2));
-      return sendJson(res, 200, { ok: true, pairPin: config.pairPin, pairToken: config.pairToken, lanUrls: getLanUrls() });
+      return json(200, { ok: true, pairPin: config.pairPin, pairToken: config.pairToken, lanUrls: getLanUrls() });
     }
 
     if (pathname === '/api/sync' && req.method === 'POST') {
       try {
         const body = await readBody(req);
-        return sendJson(res, 200, handleSync(body));
+        return json(200, handleSync(body));
       } catch (err) {
-        return sendJson(res, 400, { ok: false, error: err.message });
+        return json(400, { ok: false, error: err.message });
       }
     }
 
@@ -1186,7 +1326,7 @@ const server = http.createServer(async (req, res) => {
       const list = entryId
         ? readEntrySnapshots(entryId).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)).slice(0, 40)
         : [];
-      return sendJson(res, 200, { ok: true, snapshots: list });
+      return json(200, { ok: true, snapshots: list });
     }
 
     if (pathname === '/api/events' && req.method === 'GET') {
@@ -1195,6 +1335,7 @@ const server = http.createServer(async (req, res) => {
         'Cache-Control': 'no-cache',
         Connection: 'keep-alive',
         'X-Accel-Buffering': 'no',
+        ...getCorsHeaders(req),
       });
       res.write(`event: hello\ndata: ${JSON.stringify({ globalSeq: store.globalSeq })}\n\n`);
       sseClients.add(res);
@@ -1204,11 +1345,62 @@ const server = http.createServer(async (req, res) => {
 
     if (pathname === '/api/mirror' && req.method === 'POST') {
       syncMirrorToDisk();
-      return sendJson(res, 200, { ok: true, mirrorDir: MIRROR_DIR, fileCount: Object.keys(mirrorMap).length });
+      return json(200, { ok: true, mirrorDir: MIRROR_DIR, fileCount: Object.keys(mirrorMap).length });
+    }
+
+    if (pathname === '/api/open-mirror' && req.method === 'POST') {
+      if (!isStrictLoopback(req)) return json(403, { ok: false, error: '仅可在电脑本机打开文件夹' });
+      try {
+        ensureDir(MIRROR_DIR);
+        if (process.platform === 'win32') {
+          spawn('explorer.exe', [MIRROR_DIR], { detached: true, stdio: 'ignore' }).unref();
+        } else if (process.platform === 'darwin') {
+          spawn('open', [MIRROR_DIR], { detached: true, stdio: 'ignore' }).unref();
+        } else {
+          spawn('xdg-open', [MIRROR_DIR], { detached: true, stdio: 'ignore' }).unref();
+        }
+        return json(200, { ok: true, mirrorDir: MIRROR_DIR });
+      } catch (err) {
+        return json(500, { ok: false, error: err.message });
+      }
+    }
+
+    if (pathname === '/api/beam' && req.method === 'POST') {
+      try {
+        const body = await readBody(req);
+        const text = String(body.text || '').trim();
+        if (!text) return json(400, { ok: false, error: '快传内容不能为空' });
+        const now = Date.now();
+        const id = `beam-${randomId().slice(0, 12)}`;
+        const beam = {
+          id,
+          text: text.slice(0, 20000),
+          deviceLabel: String(body.deviceLabel || `${os.hostname()} · 电脑`).slice(0, 40),
+          createdAt: now,
+          updatedAt: now,
+          deletedAt: null,
+          purged: false,
+          rev: 1,
+          serverSeq: ++store.globalSeq,
+          deviceId: String(body.deviceId || 'desktop-tray'),
+        };
+        store.beams[id] = beam;
+        scheduleSave();
+        broadcastEvent('sync-update', {
+          globalSeq: store.globalSeq,
+          fromDeviceId: beam.deviceId,
+          fromDeviceLabel: beam.deviceLabel,
+          conflictCount: 0,
+          ts: now,
+        });
+        return json(200, { ok: true, beam });
+      } catch (err) {
+        return json(400, { ok: false, error: err.message });
+      }
     }
 
     if (pathname === '/api/webdav/config' && req.method === 'POST') {
-      if (!isLoopback(req)) return sendJson(res, 403, { ok: false, error: '仅可在电脑本机修改云同步设置' });
+      if (!isStrictLoopback(req)) return json(403, { ok: false, error: '仅可在电脑本机修改云同步设置' });
       try {
         const body = await readBody(req);
         config.webdav.url = String(body.url || '').trim();
@@ -1216,23 +1408,24 @@ const server = http.createServer(async (req, res) => {
         if (body.password) config.webdav.password = String(body.password);
         config.webdav.remotePath = String(body.remotePath || 'mojian/mojian-sync.json').trim();
         atomicWrite(CONFIG_PATH, JSON.stringify(config, null, 2));
-        return sendJson(res, 200, { ok: true, hasPassword: Boolean(config.webdav.password) });
+        return json(200, { ok: true, hasPassword: Boolean(config.webdav.password) });
       } catch (err) {
-        return sendJson(res, 400, { ok: false, error: err.message });
+        return json(400, { ok: false, error: err.message });
       }
     }
 
     if (pathname === '/api/webdav/action' && req.method === 'POST') {
+      if (!isStrictLoopback(req)) return json(403, { ok: false, error: '仅可在电脑本机执行电脑端 WebDAV 同步' });
       try {
         const body = await readBody(req);
         const result = await webdavRequest(body.action, body.config);
-        return sendJson(res, 200, result);
+        return json(200, result);
       } catch (err) {
-        return sendJson(res, 400, { ok: false, error: err.message });
+        return json(400, { ok: false, error: err.message });
       }
     }
 
-    return sendJson(res, 404, { ok: false, error: '未知接口' });
+    return json(404, { ok: false, error: '未知接口' });
   }
 
   return serveStatic(req, res, pathname);
@@ -1251,8 +1444,34 @@ server.listen(PORT, HOST, () => {
   }
   console.log(`  配对码:    ${config.pairPin}`);
   console.log(`  文稿镜像:  ${MIRROR_DIR}`);
+  console.log(`  局域网发现: UDP ${DISCOVER_PORT}`);
   console.log('');
+  startDiscoveryResponder();
 });
+
+// Zero-config LAN UDP auto-discovery so phones never have to type IP addresses
+function startDiscoveryResponder() {
+  try {
+    const udp = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    udp.on('error', () => { /* non-fatal if port blocked */ });
+    udp.on('message', (msg, rinfo) => {
+      const s = msg.toString('utf8').trim();
+      if (!s.startsWith('MOJIAN_DISCOVER_V1')) return;
+      const lan = getLanUrls();
+      const payload = JSON.stringify({
+        app: 'mojian',
+        version: APP_VERSION,
+        hostname: os.hostname(),
+        port: PORT,
+        url: lan[0]?.url || '',
+        urls: lan.map((x) => x.url),
+      });
+      const buf = Buffer.from(payload, 'utf8');
+      udp.send(buf, 0, buf.length, rinfo.port, rinfo.address, () => {});
+    });
+    udp.bind(DISCOVER_PORT, '0.0.0.0');
+  } catch { /* non-fatal */ }
+}
 
 process.on('SIGINT', () => {
   try {

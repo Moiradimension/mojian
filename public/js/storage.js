@@ -22,7 +22,8 @@ const ENTITY_STORES = {
 };
 
 const DEFAULT_SETTINGS = {
-  paper: 'pure',          // pure | chiffon | shinsho | acetate | night
+  paper: 'pure',          // warm ivory default ('pure') + 14 tinted/dark themes
+  uiMode: 'hybrid',       // 'hybrid' (看用A · 写用B) | 'journal' (A) | 'native' (B)
   fontFamily: 'sans',     // sans | serif | kai | custom:<fontId>
   fontSizeRem: 1.0625,
   lineHeight: 1.9,
@@ -40,6 +41,10 @@ const DEFAULT_SETTINGS = {
   chapterTargetMax: 4000,
   autoSync: true,
   haptics: true,
+  milestoneToast: true,
+  searchHistory: [],
+  ignoreWords: [],
+  demoSeeded: false,
   appLockHash: '',        // PBKDF2-SHA256 hash when App Lock enabled
   useBiometric: false,    // Native Android BiometricPrompt unlock
   lockFailCount: 0,
@@ -552,6 +557,84 @@ export class LocalStore {
     return v;
   }
 
+  deleteVolume(id, { mode = 'keep', targetVolumeId = null } = {}) {
+    const v = this.state.volumes[id];
+    if (!v || v.purged) return { moved: 0, trashed: 0 };
+    const now = Date.now();
+    const inside = this.listEntries({ bookId: v.bookId, volumeId: id });
+    let moved = 0;
+    let trashed = 0;
+    for (const e of inside) {
+      if (mode === 'trash') {
+        e.deletedAt = now;
+        e.updatedAt = now;
+        e.rev = (e.rev || 1) + 1;
+        trashed++;
+      } else {
+        e.volumeId = targetVolumeId || null;
+        e.updatedAt = now;
+        e.rev = (e.rev || 1) + 1;
+        moved++;
+      }
+      this.markDirty('entries', e.id);
+    }
+    v.deletedAt = now;
+    v.updatedAt = now;
+    v.rev = (v.rev || 1) + 1;
+    this.markDirty('volumes', id);
+    return { moved, trashed };
+  }
+
+  duplicateEntry(id) {
+    const src = this.state.entries[id];
+    if (!src || src.purged || src.deletedAt) return null;
+    const copy = this.createEntry({
+      bookId: src.bookId,
+      volumeId: src.volumeId,
+      title: `${src.title || '无题'}（副本）`,
+      content: src.content || '',
+      kind: src.kind,
+      status: src.status || 'draft',
+      tags: Array.isArray(src.tags) ? [...src.tags] : [],
+      clueStatus: src.clueStatus || '',
+      clueChapter: src.clueChapter || '',
+      boundOutlineId: src.boundOutlineId || '',
+      synopsis: src.synopsis || '',
+      pov: src.pov || '',
+      storyTime: src.storyTime || '',
+      targetWords: src.targetWords || 0,
+    });
+    const siblings = this.listEntries({ bookId: src.bookId, volumeId: src.volumeId, kind: src.kind })
+      .filter((x) => x.id !== copy.id);
+    const idx = siblings.findIndex((x) => x.id === src.id);
+    if (idx >= 0) siblings.splice(idx + 1, 0, copy);
+    else siblings.push(copy);
+    this.applySiblingOrder(siblings);
+    return copy;
+  }
+
+  insertEntryRelative(refId, position = 'after') {
+    const ref = this.state.entries[refId];
+    if (!ref || ref.purged || ref.deletedAt) return null;
+    const title = ref.kind === 'chapter' ? '新章节' : ref.kind === 'character' ? '新人物' : ref.kind === 'outline' ? '新大纲' : '新伏笔';
+    const created = this.createEntry({
+      bookId: ref.bookId,
+      volumeId: ref.volumeId,
+      title,
+      content: ref.kind === 'chapter' && this.settings.autoIndent ? '　　' : '',
+      kind: ref.kind,
+      status: 'wip',
+      clueStatus: ref.kind === 'world' ? 'planted' : '',
+    });
+    const siblings = this.listEntries({ bookId: ref.bookId, volumeId: ref.volumeId, kind: ref.kind })
+      .filter((x) => x.id !== created.id);
+    const idx = siblings.findIndex((x) => x.id === ref.id);
+    if (idx >= 0) siblings.splice(position === 'before' ? idx : idx + 1, 0, created);
+    else siblings.push(created);
+    this.applySiblingOrder(siblings);
+    return created;
+  }
+
   // --- Entries ---
   listEntries({ bookId = undefined, volumeId = undefined, kind = undefined, includeDeleted = false } = {}) {
     return Object.values(this.state.entries)
@@ -574,7 +657,15 @@ export class LocalStore {
 
   listTrash() {
     return Object.values(this.state.entries)
-      .filter((e) => Boolean(e.deletedAt) && !e.purged)
+      .filter((e) => {
+        if (!e || !e.deletedAt || e.purged) return false;
+        // Defensive: hide orphaned entries whose parent book is already purged or missing
+        if (e.bookId) {
+          const b = this.state.books[e.bookId];
+          if (!b || b.purged) return false;
+        }
+        return true;
+      })
       .sort((a, b) => (b.deletedAt ?? 0) - (a.deletedAt ?? 0));
   }
 
@@ -637,9 +728,18 @@ export class LocalStore {
     }
   }
 
+  isEntryVisible(e) {
+    if (!e || e.purged || e.deletedAt) return false;
+    if (e.bookId) {
+      const b = this.state.books[e.bookId];
+      if (!b || b.deletedAt || b.purged) return false;
+    }
+    return true;
+  }
+
   listRecentEntries(limit = 8) {
     return Object.values(this.state.entries)
-      .filter((e) => !e.deletedAt && !e.purged)
+      .filter((e) => this.isEntryVisible(e))
       .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
       .slice(0, limit);
   }
@@ -711,7 +811,8 @@ export class LocalStore {
   }
 
   emptyTrash(bookId = null) {
-    const targets = this.listTrash().filter((e) => !bookId || !e.bookId || e.bookId === bookId);
+    // Strictly isolate per-book trash clearing so global ideas (!e.bookId) are never destroyed!
+    const targets = this.listTrash().filter((e) => (!bookId ? true : e.bookId === bookId));
     targets.forEach((e) => this.purgeEntry(e.id));
     let bookCount = 0;
     if (!bookId) {
@@ -757,14 +858,44 @@ export class LocalStore {
   reorderEntryTo(dragId, targetId) {
     const a = this.state.entries[dragId];
     const b = this.state.entries[targetId];
-    if (!a || !b || a.id === b.id || a.volumeId !== b.volumeId || a.kind !== b.kind) return false;
-    const siblings = this.listEntries({ bookId: a.bookId, volumeId: a.volumeId, kind: a.kind });
-    const from = siblings.findIndex((x) => x.id === dragId);
-    const to = siblings.findIndex((x) => x.id === targetId);
-    if (from < 0 || to < 0) return false;
-    const [moved] = siblings.splice(from, 1);
-    siblings.splice(to, 0, moved);
-    this.applySiblingOrder(siblings);
+    if (!a || !b || a.id === b.id || a.bookId !== b.bookId || a.kind !== b.kind) return false;
+    if (a.volumeId === b.volumeId) {
+      const siblings = this.listEntries({ bookId: a.bookId, volumeId: a.volumeId, kind: a.kind });
+      const from = siblings.findIndex((x) => x.id === dragId);
+      const to = siblings.findIndex((x) => x.id === targetId);
+      if (from < 0 || to < 0) return false;
+      const [moved] = siblings.splice(from, 1);
+      siblings.splice(to, 0, moved);
+      this.applySiblingOrder(siblings);
+      return true;
+    }
+    // Cross-volume drag within same book & kind
+    const oldSibs = this.listEntries({ bookId: a.bookId, volumeId: a.volumeId, kind: a.kind }).filter((x) => x.id !== dragId);
+    const newSibs = this.listEntries({ bookId: b.bookId, volumeId: b.volumeId, kind: b.kind });
+    const to = newSibs.findIndex((x) => x.id === targetId);
+    a.volumeId = b.volumeId;
+    a.updatedAt = Date.now();
+    a.rev = (a.rev || 1) + 1;
+    this.markDirty('entries', a.id);
+    if (to >= 0) newSibs.splice(to, 0, a);
+    else newSibs.push(a);
+    this.applySiblingOrder(oldSibs);
+    this.applySiblingOrder(newSibs);
+    return true;
+  }
+
+  moveEntryToVolume(dragId, targetVolumeId) {
+    const a = this.state.entries[dragId];
+    if (!a || a.purged || a.deletedAt || a.volumeId === targetVolumeId) return false;
+    const oldSibs = this.listEntries({ bookId: a.bookId, volumeId: a.volumeId, kind: a.kind }).filter((x) => x.id !== dragId);
+    const newSibs = this.listEntries({ bookId: a.bookId, volumeId: targetVolumeId, kind: a.kind });
+    a.volumeId = targetVolumeId;
+    a.updatedAt = Date.now();
+    a.rev = (a.rev || 1) + 1;
+    this.markDirty('entries', a.id);
+    newSibs.push(a);
+    this.applySiblingOrder(oldSibs);
+    this.applySiblingOrder(newSibs);
     return true;
   }
 
@@ -986,29 +1117,34 @@ export class LocalStore {
     const now = Date.now();
     const { book, volumes, entries } = snap.payload;
     await this.saveBookSnapshot(book.id, '回滚前自动留档');
-    this.state.books[book.id] = { ...book, deletedAt: null, purged: false, updatedAt: now, rev: (this.state.books[book.id]?.rev || 1) + 1 };
+    const curBook = this.state.books[book.id];
+    const bookSeq = curBook?.serverSeq || 0;
+    this.state.books[book.id] = { ...book, deletedAt: null, purged: false, updatedAt: now, rev: (curBook?.rev || 1) + 1, serverSeq: bookSeq, baseSeq: bookSeq };
     this.markDirty('books', book.id);
     for (const v of volumes || []) {
-      const curRev = this.state.volumes[v.id]?.rev || 1;
-      this.state.volumes[v.id] = { ...v, updatedAt: now, rev: curRev + 1 };
+      const curV = this.state.volumes[v.id];
+      const vSeq = curV?.serverSeq || 0;
+      this.state.volumes[v.id] = { ...v, deletedAt: null, purged: false, updatedAt: now, rev: (curV?.rev || 1) + 1, serverSeq: vSeq, baseSeq: vSeq };
       this.markDirty('volumes', v.id);
     }
     for (const e of entries || []) {
-      const curRev = this.state.entries[e.id]?.rev || 1;
-      this.state.entries[e.id] = { ...e, wordCount: countNovelWords(e.content), updatedAt: now, rev: curRev + 1 };
+      const curE = this.state.entries[e.id];
+      const eSeq = curE?.serverSeq || 0;
+      this.state.entries[e.id] = { ...e, deletedAt: null, purged: false, wordCount: countNovelWords(e.content), updatedAt: now, rev: (curE?.rev || 1) + 1, serverSeq: eSeq, baseSeq: eSeq };
       this.markDirty('entries', e.id);
     }
     await this.flush();
     return { chapters: snap.chapterCount, words: snap.wordCount };
   }
 
-  // --- Full Backup Export / Smart Merge Import ---
+  // --- Full Backup Export / Smart Merge Import (tombstone-safe, zero secrets leaked) ---
   exportBackupObject() {
     this.state.lastBackupAt = Date.now();
     this.queuePersist('meta');
+    const s = this.state.settings;
     return {
       app: 'mojian',
-      schemaVersion: 2,
+      schemaVersion: 3,
       exportedAt: Date.now(),
       books: Object.values(this.state.books),
       volumes: Object.values(this.state.volumes),
@@ -1017,6 +1153,15 @@ export class LocalStore {
       dailyStats: this.state.dailyStats,
       hourlyStats: this.state.hourlyStats,
       bookDailyStats: this.state.bookDailyStats,
+      settings: {
+        ignoreWords: Array.isArray(s.ignoreWords) ? s.ignoreWords : [],
+        dailyGoal: s.dailyGoal,
+        showChapterTarget: s.showChapterTarget,
+        chapterTargetMin: s.chapterTargetMin,
+        chapterTargetMax: s.chapterTargetMax,
+        punctPreset: s.punctPreset,
+        milestoneToast: s.milestoneToast,
+      },
     };
   }
 
@@ -1028,8 +1173,18 @@ export class LocalStore {
 
     for (const colName of ['books', 'volumes', 'beams']) {
       for (const item of data[colName] || []) {
-        if (!item?.id || item.purged) continue;
+        if (!item?.id) continue;
         const cur = this.state[colName][item.id];
+        if (item.purged) {
+          if (!cur) {
+            this.state[colName][item.id] = { id: item.id, purged: true, deletedAt: item.deletedAt || Date.now(), updatedAt: item.updatedAt || Date.now(), rev: item.rev || 1, baseSeq: 0, serverSeq: 0 };
+          } else if (!cur.purged && ((item.updatedAt || 0) >= (cur.updatedAt || 0) || cur.deletedAt)) {
+            this.state[colName][item.id] = { id: item.id, purged: true, deletedAt: item.deletedAt || cur.deletedAt || Date.now(), updatedAt: item.updatedAt || Date.now(), rev: (cur.rev || 1) + 1, baseSeq: cur.serverSeq || 0, serverSeq: cur.serverSeq || 0 };
+            this.markDirty(colName, item.id); merged++;
+          }
+          continue;
+        }
+        if (cur?.purged) continue; // never resurrect purged tombstone via stale backup
         if (!cur) {
           this.state[colName][item.id] = { ...item, baseSeq: 0, serverSeq: 0 };
           this.markDirty(colName, item.id); added++;
@@ -1041,14 +1196,26 @@ export class LocalStore {
     }
 
     for (const item of data.entries || []) {
-      if (!item?.id || item.purged) continue;
+      if (!item?.id) continue;
       const cur = this.state.entries[item.id];
+      if (item.purged) {
+        if (!cur) {
+          this.state.entries[item.id] = { id: item.id, purged: true, deletedAt: item.deletedAt || Date.now(), updatedAt: item.updatedAt || Date.now(), rev: item.rev || 1, baseSeq: 0, serverSeq: 0 };
+        } else if (!cur.purged && (cur.deletedAt || (item.updatedAt || 0) >= (cur.updatedAt || 0))) {
+          this.state.entries[item.id] = { id: item.id, purged: true, deletedAt: item.deletedAt || cur.deletedAt || Date.now(), updatedAt: item.updatedAt || Date.now(), rev: (cur.rev || 1) + 1, baseSeq: cur.serverSeq || 0, serverSeq: cur.serverSeq || 0 };
+          this.markDirty('entries', item.id); merged++;
+        }
+        continue;
+      }
+      if (cur?.purged) continue; // never resurrect purged tombstone via stale backup
       if (!cur) {
         this.state.entries[item.id] = { ...item, baseSeq: 0, serverSeq: 0, wordCount: countNovelWords(item.content) };
         this.markDirty('entries', item.id); added++;
-      } else if (cur.content !== item.content || cur.title !== item.title) {
-        if ((item.updatedAt || 0) > (cur.updatedAt || 0)) {
-          if (cur.content && item.content && cur.content !== item.content) {
+      } else {
+        const textDiff = cur.content !== item.content || cur.title !== item.title;
+        const metaDiff = Boolean(cur.deletedAt) !== Boolean(item.deletedAt) || cur.volumeId !== item.volumeId || cur.bookId !== item.bookId || cur.status !== item.status || cur.clueStatus !== item.clueStatus;
+        if ((textDiff || metaDiff) && (item.updatedAt || 0) > (cur.updatedAt || 0)) {
+          if (textDiff && cur.content && item.content && cur.content !== item.content) {
             const copyId = uid('conflict');
             this.state.entries[copyId] = { ...cur, id: copyId, title: `${cur.title || '无题'} [导入前保留]`, conflictOf: cur.id, deletedAt: null, baseSeq: 0, serverSeq: 0 };
             this.markDirty('entries', copyId); conflicts++;
@@ -1056,6 +1223,27 @@ export class LocalStore {
           this.state.entries[item.id] = { ...cur, ...item, wordCount: countNovelWords(item.content), baseSeq: cur.serverSeq || 0 };
           this.markDirty('entries', item.id); merged++;
         }
+      }
+    }
+
+    // Cascade purged books so imported backups can't leave orphaned ghost entries
+    const deadBooks = new Set(Object.values(this.state.books).filter((b) => b && b.purged).map((b) => b.id));
+    if (deadBooks.size) {
+      for (const colName of ['volumes', 'entries']) {
+        for (const item of Object.values(this.state[colName])) {
+          if (item && !item.purged && item.bookId && deadBooks.has(item.bookId)) {
+            this.state[colName][item.id] = { id: item.id, purged: true, deletedAt: item.deletedAt || Date.now(), updatedAt: Date.now(), rev: (item.rev || 1) + 1, baseSeq: item.serverSeq || 0, serverSeq: item.serverSeq || 0 };
+            this.markDirty(colName, item.id);
+          }
+        }
+      }
+    }
+
+    if (data.settings && typeof data.settings === 'object') {
+      if (Array.isArray(data.settings.ignoreWords) && data.settings.ignoreWords.length) {
+        const curIw = Array.isArray(this.state.settings.ignoreWords) ? this.state.settings.ignoreWords : [];
+        this.state.settings.ignoreWords = Array.from(new Set([...curIw, ...data.settings.ignoreWords]));
+        this.queuePersist('meta');
       }
     }
 

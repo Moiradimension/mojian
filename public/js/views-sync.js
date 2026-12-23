@@ -1,0 +1,479 @@
+// View 5: Sync, Direct APK WebDAV, App Lock, Beam, Export & Integrity Check
+import { renderQrSvg } from './qr.js';
+import { buildEpubBytes, buildDocxBytes, buildWordDocHtml, PLATFORM_PRESETS, formatForPlatform } from './epub.js';
+import { verifyLibraryIntegrity } from './proofread.js';
+import {
+  formatRelativeTime,
+  formatNumber,
+  escapeHtml,
+  copyText,
+  downloadTextFile,
+  downloadBinaryFile,
+  encryptE2eePayload,
+  formatBookAsTxt,
+  formatBookAsMarkdown,
+} from './utils.js';
+import { $, $$, isApkMode, syncStatusCode, openModal, confirmModal } from './modals.js';
+
+export function renderSyncView(ctx) {
+  const {
+    store, getSync, ui, isNightMode, tap, toast,
+    renderSidebarTree, openDeviceDialog, openAppearanceDialog,
+    openAppLockSetupDialog, openGlobalTrashModal, openExportBookModal,
+  } = ctx;
+  const sync = getSync();
+  const rerender = () => renderSyncView(ctx);
+
+  const container = $('#viewSync');
+  const info = sync.serverInfo;
+  const isLocalServer = sync.isLocal && Boolean(info?.pairPin);
+  const apk = isApkMode();
+  const lanList = info?.lanUrls || [];
+  const selectedLan = lanList[Math.min(ui.selectedLanIdx, Math.max(0, lanList.length - 1))];
+  let qrSvg = '';
+  const qrValue = ui.qrMode === 'apk' ? selectedLan?.apkDeepLink : selectedLan?.pairUrl;
+  if (isLocalServer && qrValue) {
+    try { qrSvg = renderQrSvg(qrValue, { sizePx: 196, margin: 3 }); } catch { qrSvg = ''; }
+  }
+  const beams = store.listBeams();
+  const s = store.settings;
+  const wdLocal = s.webdavLocal || {};
+
+  container.innerHTML = `
+    <header class="page-header">
+      <div class="page-title-wrap"><h1 class="page-title">同步</h1></div>
+      <button type="button" class="icon-btn mono-icon-btn mobile-only" data-theme-toggle aria-label="切换昼夜模式"><span class="theme-glyph">${isNightMode() ? '昼' : '夜'}</span></button>
+      <button type="button" class="btn-primary pill-add" id="syncNowBtn">立即同步</button>
+    </header>
+    <div class="page-inner">
+      <section class="sync-block">
+        <h2><span class="led-dot" data-status="${escapeHtml(sync.status)}"></span> 同步状态 · ${escapeHtml(syncStatusCode(sync.status))}</h2>
+        <p class="muted-note">
+          设备：<strong>${escapeHtml(s.deviceName || '本机')}</strong> · 待传：<span class="mono">${store.dirtyCount()}</span>
+          · 上次同步：${store.state.lastSyncAt ? formatRelativeTime(store.state.lastSyncAt) : '未同步'}
+          ${apk ? ' · Android 端' : ''}
+        </p>
+        ${sync.lastError ? `<p class="error-note">${escapeHtml(sync.lastError)}</p>` : ''}
+        <div class="btn-row">
+          <button type="button" class="btn-secondary" id="editDeviceBtn">设备与服务器</button>
+          <button type="button" class="btn-secondary" id="syncAppearanceBtn">主题 · 设置</button>
+          <button type="button" class="btn-secondary" id="appLockBtn">${s.appLockHash ? '密码锁：已开' : '密码锁：未开'}</button>
+          <button type="button" class="btn-secondary" id="syncTrashBtn">回收站 (${store.listTrash().length + store.listTrashBooks().length})</button>
+        </div>
+        <div class="setting-row" style="border-bottom:0;padding-bottom:0;">
+          <label for="autoSyncToggle">停笔自动双向同步</label>
+          <input type="checkbox" id="autoSyncToggle" ${s.autoSync ? 'checked' : ''} />
+        </div>
+      </section>
+
+      ${!isLocalServer ? `
+        <section class="sync-block">
+          <h2>连接电脑局域网同步</h2>
+          <p class="muted-note">同一 Wi-Fi 下点「自动发现」即可秒连运行中的电脑版「墨笺」，也可手动填写地址与 4 位 PIN。</p>
+          ${apk ? `<div class="btn-row" style="margin:0.35rem 0 0.7rem;">
+            <button type="button" class="btn-primary" id="autoDiscoverBtn">自动发现同 Wi-Fi 电脑</button>
+          </div>
+          <div id="discoverResults" class="device-list" hidden></div>` : ''}
+          <form id="apkPairForm">
+            <label for="apkServerInput" class="field-label">服务器地址</label>
+            <input type="text" id="apkServerInput" class="full-input mono" value="${escapeHtml(s.syncServerUrl || '')}" placeholder="http://192.168.1.100:3780" />
+            <label for="apkPinInput" class="field-label">4 位配对码 (PIN)</label>
+            <input type="text" id="apkPinInput" class="full-input mono" inputmode="numeric" maxlength="6" placeholder="例如 4820" />
+            <div class="btn-row">
+              <button type="submit" class="btn-primary">连接并同步</button>
+              <button type="button" class="btn-secondary" id="pastePairLinkBtn">粘贴配对链接</button>
+            </div>
+          </form>
+        </section>
+      ` : `
+        <section class="sync-block">
+          <h2>手机扫码或自动发现直连</h2>
+          ${lanList.length ? `
+            <div class="filter-strip">
+              <button type="button" class="mini-btn ${ui.qrMode === 'web' ? 'active' : ''}" data-qr-mode="web">浏览器扫码</button>
+              <button type="button" class="mini-btn ${ui.qrMode === 'apk' ? 'active' : ''}" data-qr-mode="apk">APK 直连扫码</button>
+            </div>
+            <div class="qr-grid">
+              <div class="qr-plate">${qrSvg}</div>
+              <div>
+                <p class="muted-note" style="color:var(--ink);">${ui.qrMode === 'apk' ? '手机 App「同步」可点「自动发现电脑」免输 IP，或扫码直接绑定。' : '手机浏览器扫码直接打开并自动配对；也可点下方下载 APK 局域网直装。'}</p>
+                ${lanList.length > 1 ? `<select id="lanSelect" class="full-input">${lanList.map((it, idx) => `<option value="${idx}" ${idx === ui.selectedLanIdx ? 'selected' : ''}>${escapeHtml(it.name)} — ${escapeHtml(it.url)}</option>`).join('')}</select>` : ''}
+                <div class="url-box">${escapeHtml(selectedLan.url)}</div>
+                <div style="display:flex;align-items:center;gap:0.75rem;margin-top:0.5rem;flex-wrap:wrap;">
+                  <span class="mono muted-note" style="margin:0;">PIN</span>
+                  <span class="pin-display">${escapeHtml(info.pairPin)}</span>
+                </div>
+                <div class="btn-row">
+                  <button type="button" class="btn-secondary" id="copyLanUrlBtn">复制网址</button>
+                  <button type="button" class="btn-secondary" id="copyPairDeepBtn">复制配对码链</button>
+                  <button type="button" class="btn-secondary" id="openMirrorDirBtn">打开 TXT 文件夹</button>
+                  <a class="btn-secondary" href="/download/mojian.apk" download>下载 APK</a>
+                  <button type="button" class="btn-secondary" id="resetPairBtn">重置 PIN</button>
+                </div>
+              </div>
+            </div>
+          ` : `<p class="error-note">未检测到局域网 IPv4，请检查 Wi-Fi。</p>`}
+          ${Array.isArray(info?.devices) && info.devices.length ? `
+            <div class="field-label" style="margin-top:1rem;">已互通设备 (${info.devices.length})</div>
+            <div class="device-list">
+              ${info.devices.map((d) => {
+                const live = (Date.now() - (d.lastSeenAt || 0)) < 2 * 60 * 1000;
+                return `<div class="device-row">
+                  <span class="device-row-main"><span class="online-dot ${live ? 'is-live' : ''}"></span><strong>${escapeHtml(d.label || '设备')}</strong></span>
+                  <span class="muted-note" style="margin:0;font-size:0.75rem;">${live ? '在线 · ' : ''}${formatRelativeTime(d.lastSeenAt)}</span>
+                </div>`;
+              }).join('')}
+            </div>
+          ` : ''}
+          <p class="muted-note" style="margin-top:0.6rem;font-size:0.74rem;">快捷键：<span class="kbd-hint">Ctrl+S</span> 保存同步 · <span class="kbd-hint">Ctrl+K</span> 全局检索 · <span class="kbd-hint">Ctrl+B</span> 收起侧栏 · <span class="kbd-hint">Ctrl+\\</span> 设定/对照 · <span class="kbd-hint">F11</span> 专注</p>
+        </section>
+      `}
+
+      ${apk ? `
+        <details class="details-box" ${wdLocal.url ? 'open' : ''}>
+          <summary><span>手机直连坚果云 WebDAV（无需电脑）</span><span class="mono" style="font-size:0.75rem;">+</span></summary>
+          <p class="muted-note">出门在外用 5G 也能直接把手机文稿备份或合并到坚果云 / Alist / Nextcloud（填写“应用专用密码”）。</p>
+          <form id="apkWebdavForm" style="padding:0.4rem 0 0.7rem;">
+            <label for="awdUrl" class="field-label">服务器地址</label>
+            <input type="url" id="awdUrl" class="full-input" value="${escapeHtml(wdLocal.url || '')}" placeholder="https://dav.jianguoyun.com/dav/" />
+            <label for="awdUser" class="field-label">账号</label>
+            <input type="text" id="awdUser" class="full-input" value="${escapeHtml(wdLocal.username || '')}" />
+            <label for="awdPass" class="field-label">应用专用密码</label>
+            <input type="password" id="awdPass" class="full-input" value="${escapeHtml(wdLocal.password || '')}" placeholder="应用专用密码" />
+            <label for="awdPath" class="field-label">远端路径</label>
+            <input type="text" id="awdPath" class="full-input" value="${escapeHtml(wdLocal.remotePath || 'mojian/mojian-sync.json')}" />
+            <label for="awdE2ee" class="field-label">端到端加密口令（可选 · AES-256-GCM）</label>
+            <input type="password" id="awdE2ee" class="full-input" value="${escapeHtml(wdLocal.e2eeKey || '')}" placeholder="留空不加密；填写后云端仅存密文" />
+            <label class="setting-row" style="border-bottom:0;"><span>停笔自动增量云同步</span><input id="awdAutoChk" type="checkbox" ${wdLocal.autoBackup ? 'checked' : ''} /></label>
+            <div class="btn-row">
+              <button type="submit" class="btn-secondary">保存</button>
+              <button type="button" class="btn-secondary" id="awdTestBtn">测试直连</button>
+              <button type="button" class="btn-primary" id="awdPushBtn">上传云端</button>
+              <button type="button" class="btn-secondary" id="awdPullBtn">拉取合并</button>
+            </div>
+            ${wdLocal.lastSyncAt ? `<p class="muted-note">上次同步：${formatRelativeTime(wdLocal.lastSyncAt)}</p>` : ''}
+          </form>
+        </details>
+      ` : ''}
+
+      <section class="sync-block">
+        <h2>隔空快传板</h2>
+        <form id="beamForm" class="quick-capture-box" style="background:var(--surface);box-shadow:none;margin:0;padding:0.75rem 0.85rem;">
+          <label for="beamInput" class="sr-only">输入快传文字</label>
+          <textarea id="beamInput" placeholder="发一句台词、链接或参考段落到另一端…"></textarea>
+          <div class="quick-capture-foot"><span class="muted-note" style="margin:0;font-size:0.72rem;">双向同步</span><span class="btn-row" style="margin:0;"><button type="button" class="btn-secondary" id="beamPasteBtn">粘贴发送</button><button type="submit" class="btn-primary">发送</button></span></div>
+        </form>
+        <div class="beam-list">
+          ${beams.length ? beams.map((b) => `<div class="beam-item">
+            <div class="beam-text">${escapeHtml(b.text)}</div>
+            <div class="beam-meta">
+              <span>${escapeHtml(b.deviceLabel || '设备')} / ${formatRelativeTime(b.createdAt)}</span>
+              <span class="btn-row" style="margin:0;">
+                <button type="button" class="mini-btn" data-copy-beam="${escapeHtml(b.id)}">复制</button>
+                <button type="button" class="mini-btn" data-beam-to-idea="${escapeHtml(b.id)}">存断片</button>
+                <button type="button" class="mini-btn" data-del-beam="${escapeHtml(b.id)}">删</button>
+              </span>
+            </div>
+          </div>`).join('') : `<p class="muted-note">暂无快传记录。</p>`}
+        </div>
+      </section>
+
+      <section class="sync-block">
+        <h2>导出作品、备份与安全自检</h2>
+        ${(() => {
+          const allBooks = store.listBooks();
+          const ideaList = store.listEntries({ bookId: null, kind: 'idea' });
+          const chosenBookId = (ui.activeBookId && allBooks.some((b) => b.id === ui.activeBookId)) ? ui.activeBookId : (allBooks[0]?.id || '');
+          const curPlat = store.settings.exportPlatform || 'general';
+          if (allBooks.length) {
+            return `<label for="syncExportBookSelect" class="field-label" style="margin-top:0;">选择要导出的作品</label>
+              <select id="syncExportBookSelect" class="full-input">${allBooks.map((b) => `<option value="${escapeHtml(b.id)}" ${b.id === chosenBookId ? 'selected' : ''}>${escapeHtml(b.title)}（${formatNumber(store.bookWordCount(b.id))} 字）</option>`).join('')}</select>
+              <label for="syncExportPlatform" class="field-label">TXT 平台排版规范</label>
+              <select id="syncExportPlatform" class="full-input">${Object.entries(PLATFORM_PRESETS).map(([k, v]) => `<option value="${k}" ${k === curPlat ? 'selected' : ''}>${v.label}</option>`).join('')}</select>
+              <div class="btn-row">
+                <button type="button" class="btn-primary" data-sync-exp="docx">Word (.docx)</button>
+                <button type="button" class="btn-secondary" data-sync-exp="epub">电子书 (.epub)</button>
+                <button type="button" class="btn-secondary" data-sync-exp="txt">纯文本 (.txt)</button>
+                <button type="button" class="btn-secondary" data-sync-exp="md">Markdown (.md)</button>
+                <button type="button" class="btn-secondary" id="syncOpenExportModalBtn">按卷导出…</button>
+              </div>`;
+          }
+          if (ideaList.length) {
+            return `<p class="muted-note">当前暂无作品，可直接导出全部断片（${ideaList.length} 条）。</p>
+              <div class="btn-row">
+                <button type="button" class="btn-primary" id="syncExportIdeasTxtBtn">导出断片 (.txt)</button>
+                <button type="button" class="btn-secondary" id="syncExportIdeasMdBtn">导出断片 (.md)</button>
+              </div>`;
+          }
+          return `<p class="muted-note">暂无可导出的作品或断片。</p>`;
+        })()}
+        ${apk ? `<div class="field-label" style="margin-top:1rem;">手机本地防丢目录（卸载 App 稿子不丢）</div>
+          <p class="muted-note">${escapeHtml(globalThis.AndroidBridge?.getBackupDirLabel?.() || '未选择目录，推荐选 Documents/墨笺备份')} ${store.settings.safLastBackupAt ? `· 上次：${formatRelativeTime(store.settings.safLastBackupAt)}` : ''}</p>
+          <div class="btn-row">
+            <button type="button" class="btn-secondary" id="chooseSafDirBtn">选择备份目录</button>
+            <button type="button" class="btn-secondary" id="runSafBackupBtn">立即全量镜像</button>
+            <button type="button" class="btn-secondary" id="clearSafDirBtn">清除</button>
+          </div>` : ''}
+        <div class="field-label" style="margin-top:1rem;">备份、加密归档与导入</div>
+        ${info?.mirrorDir ? `<div class="url-box">${escapeHtml(info.mirrorDir)}</div>` : `<p class="muted-note">支持导入 <code>.docx / .doc / .txt / .md</code>（自动切章）或 <code>.json / .mjenc</code> 加密备份。</p>`}
+        <div class="btn-row">
+          <button type="button" class="btn-secondary" id="exportBackupBtn">导出备份 (.JSON)</button>
+          <button type="button" class="btn-secondary" id="exportEncBackupBtn">加密归档 (.MJENC)</button>
+          <button type="button" class="btn-secondary" id="importBackupBtn">导入文件</button>
+          <button type="button" class="btn-secondary" id="integrityCheckBtn">完整性自检</button>
+          ${info ? `<button type="button" class="btn-secondary" id="refreshMirrorBtn">刷新 TXT 镜像</button>` : ''}
+        </div>
+      </section>
+
+      ${isLocalServer ? `
+        <details class="details-box" ${info?.webdav?.url ? 'open' : ''}>
+          <summary><span>电脑端云同步 (WebDAV)</span><span class="mono" style="font-size:0.75rem;">+</span></summary>
+          <form id="webdavForm" style="padding:0.5rem 0 0.75rem;">
+            <label for="wdUrl" class="field-label">服务器地址</label><input type="url" id="wdUrl" class="full-input" value="${escapeHtml(info?.webdav?.url || '')}" placeholder="https://dav.jianguoyun.com/dav/" />
+            <label for="wdUser" class="field-label">账号</label><input type="text" id="wdUser" class="full-input" value="${escapeHtml(info?.webdav?.username || '')}" />
+            <label for="wdPass" class="field-label">应用专用密码 ${info?.webdav?.hasPassword ? '(已保存)' : ''}</label><input type="password" id="wdPass" class="full-input" placeholder="应用专用密码" />
+            <label for="wdPath" class="field-label">远端路径</label><input type="text" id="wdPath" class="full-input" value="${escapeHtml(info?.webdav?.remotePath || 'mojian/mojian-sync.json')}" />
+            <div class="btn-row">
+              <button type="submit" class="btn-secondary">保存</button>
+              <button type="button" class="btn-secondary" id="wdTestBtn">测试</button>
+              <button type="button" class="btn-primary" id="wdPushBtn">上传</button>
+              <button type="button" class="btn-secondary" id="wdPullBtn">拉取合并</button>
+            </div>
+          </form>
+        </details>
+      ` : ''}
+    </div>
+  `;
+
+  $$('[data-qr-mode]', container).forEach((b) => b.addEventListener('click', () => { ui.qrMode = b.dataset.qrMode; rerender(); }));
+  $('#syncNowBtn')?.addEventListener('click', async () => {
+    tap('light');
+    const res = await sync.syncNow({ manual: true });
+    toast(res.ok ? (res.conflicts?.length ? `已同步，另存 ${res.conflicts.length} 处冲突副本` : '已同步') : (res.needsPair ? '请输入配对码' : '离线 · 本地已存'));
+    if (ui.view === 'sync') rerender();
+  });
+  $('#autoDiscoverBtn')?.addEventListener('click', async () => {
+    const btn = $('#autoDiscoverBtn');
+    const box = $('#discoverResults');
+    if (btn) { btn.disabled = true; btn.textContent = '正在扫描同 Wi-Fi…'; }
+    try {
+      const list = await sync.discoverLanServers();
+      if (!list.length) {
+        toast('未扫描到电脑，请确认电脑版「墨笺」已打开且在同一 Wi-Fi');
+        if (box) box.hidden = true;
+      } else {
+        if (box) {
+          box.hidden = false;
+          box.innerHTML = list.map((it) => `<div class="device-row">
+            <span class="device-row-main"><span class="online-dot is-live"></span><strong>${escapeHtml(it.hostname || '电脑')}</strong><span class="muted-note mono" style="margin:0;font-size:0.72rem;">${escapeHtml(it.url)}</span></span>
+            <button type="button" class="mini-btn active" data-pick-server="${escapeHtml(it.url)}">填入连接</button>
+          </div>`).join('');
+          $$('[data-pick-server]', box).forEach((pb) => pb.addEventListener('click', async () => {
+            const url = pb.dataset.pickServer;
+            $('#apkServerInput').value = url;
+            store.updateSettings({ syncServerUrl: url });
+            const ping = await sync.ping();
+            if (ping.ok && ping.authed) {
+              await sync.fetchInfo();
+              sync.connectEvents();
+              await sync.syncNow({ manual: true });
+              toast('已自动重连并同步完成');
+              rerender(); renderSidebarTree();
+            } else {
+              toast('已填入地址，请输入电脑上显示的 4 位 PIN');
+              $('#apkPinInput')?.focus();
+            }
+          }));
+        }
+        const firstUrl = list[0].url;
+        if (firstUrl) {
+          $('#apkServerInput').value = firstUrl;
+          toast(`发现 ${list.length} 台电脑：${list[0].hostname || firstUrl}`);
+        }
+      }
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '自动发现同 Wi-Fi 电脑'; }
+    }
+  });
+  $('#openMirrorDirBtn')?.addEventListener('click', async () => {
+    try { await sync.openMirrorDir(); toast('已打开文稿镜像文件夹'); } catch (err) { toast(err.message); }
+  });
+  $('#beamPasteBtn')?.addEventListener('click', async () => {
+    try {
+      const txt = (await navigator.clipboard?.readText?.() || '').trim();
+      if (!txt) { toast('剪贴板为空'); return; }
+      tap('light'); store.addBeam(txt); sync.scheduleSync(200); toast('已粘贴并发送快传'); rerender();
+    } catch {
+      toast('请手动粘贴到输入框后点发送');
+    }
+  });
+  $('#apkPairForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try { await sync.pairWithPin($('#apkPinInput').value.trim(), $('#apkServerInput').value.trim()); toast('配对成功'); rerender(); renderSidebarTree(); }
+    catch (err) { toast(`配对失败：${err.message}`); }
+  });
+  $('#pastePairLinkBtn')?.addEventListener('click', async () => {
+    try {
+      const txt = await navigator.clipboard?.readText?.();
+      if (txt && txt.startsWith('mojian://')) { await globalThis.__mojianDeepLink(txt); return; }
+      openModal({
+        title: '粘贴配对链接',
+        bodyHtml: `<label for="pLinkIn" class="field-label">配对链接</label><input id="pLinkIn" type="text" class="full-input mono" placeholder="mojian://pair?..." autofocus />`,
+        onSubmit: async (form) => {
+          const val = $('#pLinkIn', form).value.trim();
+          if (!val) return false;
+          await globalThis.__mojianDeepLink(val);
+        },
+      });
+    } catch { toast('请长按输入框粘贴 mojian:// 链接'); }
+  });
+  $('#autoSyncToggle')?.addEventListener('change', (e) => { store.updateSettings({ autoSync: e.target.checked }); toast(e.target.checked ? '已开启自动同步' : '已切换手动同步'); });
+  $('#editDeviceBtn')?.addEventListener('click', openDeviceDialog);
+  $('#syncAppearanceBtn')?.addEventListener('click', openAppearanceDialog);
+  $('#appLockBtn')?.addEventListener('click', openAppLockSetupDialog);
+  $('#syncTrashBtn')?.addEventListener('click', openGlobalTrashModal);
+  $('#lanSelect')?.addEventListener('change', (e) => { ui.selectedLanIdx = Number(e.target.value) || 0; rerender(); });
+  $('#copyLanUrlBtn')?.addEventListener('click', async () => toast((await copyText(selectedLan?.url || '')) ? '已复制' : '复制失败'));
+  $('#copyPairDeepBtn')?.addEventListener('click', async () => toast((await copyText(selectedLan?.apkDeepLink || '')) ? '已复制配对链接' : '复制失败'));
+  $('#resetPairBtn')?.addEventListener('click', async () => {
+    if (await confirmModal('重置配对码', '重置后已配对设备需重新连接，本地文稿不会丢失。', '重置', true)) {
+      try { await sync.resetPairing(); toast('已重置 PIN'); rerender(); } catch (err) { toast(err.message); }
+    }
+  });
+  $('#beamForm')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const inp = $('#beamInput'); if (!inp.value.trim()) return;
+    tap('light'); store.addBeam(inp.value.trim()); inp.value = ''; sync.scheduleSync(200); toast('已发送快传'); rerender();
+  });
+  $('#exportBackupBtn')?.addEventListener('click', () => {
+    downloadTextFile(`墨笺备份-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(store.exportBackupObject(), null, 2), 'application/json;charset=utf-8');
+    toast('已导出 .JSON');
+  });
+  $('#syncExportPlatform')?.addEventListener('change', (e) => {
+    store.updateSettings({ exportPlatform: e.target.value });
+    toast(`TXT 排版：${PLATFORM_PRESETS[e.target.value]?.label || '通用排版'}`);
+  });
+  $$('[data-sync-exp]', container).forEach((b) => b.addEventListener('click', () => {
+    const bid = $('#syncExportBookSelect', container)?.value;
+    const book = bid ? store.state.books[bid] : null;
+    if (!book) { toast('请先选择作品'); return; }
+    const fmt = b.dataset.syncExp;
+    const vols = store.listVolumes(bid, 'chapter');
+    const chapters = store.listEntries({ bookId: bid, kind: 'chapter' });
+    const baseName = book.title.replace(/[\\/:*?"<>|]/g, '_');
+    const plat = $('#syncExportPlatform', container)?.value || store.settings.exportPlatform || 'general';
+    if (fmt === 'txt') {
+      const formattedChapters = plat === 'general'
+        ? chapters
+        : chapters.map((c) => ({ ...c, content: formatForPlatform(c.content, plat) }));
+      const txtOut = plat === 'general'
+        ? formatBookAsTxt(book, vols, chapters, { indent: store.settings.autoIndent })
+        : formatBookAsTxt(book, vols, formattedChapters, { indent: false });
+      downloadTextFile(`${baseName}.txt`, txtOut);
+    } else if (fmt === 'md') {
+      downloadTextFile(`${baseName}.md`, formatBookAsMarkdown(book, vols, chapters), 'text/markdown;charset=utf-8');
+    } else if (fmt === 'epub') {
+      downloadBinaryFile(`${baseName}.epub`, buildEpubBytes(book, chapters, { volumes: vols, author: book.author || '' }), 'application/epub+zip');
+    } else if (fmt === 'docx') {
+      downloadBinaryFile(`${baseName}.docx`, buildDocxBytes(book, chapters, { volumes: vols, author: book.author || '', fontFamily: store.settings.fontFamily }), 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+    } else if (fmt === 'doc') {
+      downloadTextFile(`${baseName}.doc`, buildWordDocHtml(book, chapters), 'application/msword;charset=utf-8');
+    }
+    toast(`已导出 .${fmt.toUpperCase()}`);
+  }));
+  $('#syncOpenExportModalBtn')?.addEventListener('click', () => {
+    const bid = $('#syncExportBookSelect', container)?.value;
+    if (bid) openExportBookModal(bid);
+  });
+  $('#syncExportIdeasTxtBtn')?.addEventListener('click', () => {
+    const list = store.listEntries({ bookId: null, kind: 'idea' });
+    const body = list.map((it) => `【${it.title || '断片'}】\n${it.content || ''}`).join('\n\n---\n\n');
+    downloadTextFile(`墨笺断片-${new Date().toISOString().slice(0, 10)}.txt`, body);
+    toast('已导出 .TXT');
+  });
+  $('#syncExportIdeasMdBtn')?.addEventListener('click', () => {
+    const list = store.listEntries({ bookId: null, kind: 'idea' });
+    const body = list.map((it) => `## ${it.title || '断片'}\n\n${it.content || ''}`).join('\n\n---\n\n');
+    downloadTextFile(`墨笺断片-${new Date().toISOString().slice(0, 10)}.md`, body, 'text/markdown;charset=utf-8');
+    toast('已导出 .MD');
+  });
+  $('#chooseSafDirBtn')?.addEventListener('click', () => {
+    globalThis.__mojianBackupDirChanged = (label) => {
+      toast(label ? `已绑定防丢目录：${label}` : '已清除目录绑定');
+      if (ui.view === 'sync') rerender();
+    };
+    globalThis.AndroidBridge?.chooseBackupDir?.();
+  });
+  $('#runSafBackupBtn')?.addEventListener('click', async () => {
+    toast('正在全量镜像到手机目录…');
+    const r = await sync.syncSafMirror({ full: true });
+    toast(r.ok ? `已镜像写入 ${r.written} 个文件` : (r.noDir ? '请先选择防丢备份目录' : '写入失败'));
+    rerender();
+  });
+  $('#clearSafDirBtn')?.addEventListener('click', () => {
+    globalThis.__mojianBackupDirChanged = () => {
+      if (ui.view === 'sync') rerender();
+    };
+    globalThis.AndroidBridge?.clearBackupDir?.();
+    toast('已清除防丢备份目录绑定');
+    rerender();
+  });
+  $('#exportEncBackupBtn')?.addEventListener('click', () => {
+    openModal({
+      title: '导出加密归档 (.MJENC)',
+      bodyHtml: `<label for="encPassI" class="field-label">设置加密口令（至少 4 位，AES-256-GCM）</label><input id="encPassI" type="password" class="full-input" autofocus placeholder="请牢记此口令，忘记无法解密" /><p class="muted-note">导出文件为高强度密文，可放心存入网盘或发送给自己归档。</p>`,
+      footerHtml: `<button type="submit" value="cancel" class="btn-secondary">取消</button><button type="submit" value="ok" class="btn-primary">加密并导出</button>`,
+      onSubmit: async (form) => {
+        const pass = $('#encPassI', form).value;
+        try {
+          const encJson = await encryptE2eePayload(JSON.stringify(store.exportBackupObject()), pass);
+          downloadTextFile(`墨笺加密备份-${new Date().toISOString().slice(0, 10)}.mjenc`, encJson, 'application/json;charset=utf-8');
+          toast('已导出 .MJENC 加密归档');
+        } catch (err) {
+          toast(`加密失败：${err.message}`);
+          return false;
+        }
+      },
+    });
+  });
+  $('#integrityCheckBtn')?.addEventListener('click', () => {
+    const r = verifyLibraryIntegrity(store.state);
+    const healthy = r.orphanBook === 0 && r.orphanVol === 0 && r.conflicts === 0;
+    openModal({
+      title: '本地书库完整性自检',
+      bodyHtml: `<div class="stat-ledger" style="margin-top:0;">
+        <div class="stat-cell"><span class="stat-k">在册作品</span><span class="stat-v mono">${r.activeBooks}</span></div>
+        <div class="stat-cell"><span class="stat-k">有效条目</span><span class="stat-v mono">${r.activeEntries}</span></div>
+        <div class="stat-cell"><span class="stat-k">正文总字数</span><span class="stat-v mono">${formatNumber(r.totalWords)}</span></div>
+        <div class="stat-cell"><span class="stat-k">空正文章节</span><span class="stat-v mono">${r.emptyChapters}</span></div>
+      </div>
+      <p class="muted-note" style="color:${healthy ? 'var(--ink)' : 'var(--accent)'};">
+        ${healthy ? '结构完好：无孤立卷、无孤立章节、无未处理冲突副本。' : `发现异常：孤立作品引用 ${r.orphanBook} 条 / 孤立分卷引用 ${r.orphanVol} 条 / 冲突副本 ${r.conflicts} 份。`}
+      </p>`,
+      footerHtml: `<button type="submit" value="cancel" class="btn-primary">完成</button>`,
+    });
+  });
+  $('#importBackupBtn')?.addEventListener('click', () => $('#importFileInput').click());
+  $('#refreshMirrorBtn')?.addEventListener('click', async () => {
+    try { const r = await sync.triggerMirror(); toast(`已镜像 ${r.fileCount} 份 TXT`); } catch (err) { toast(err.message); }
+  });
+
+  const getAwd = () => ({
+    url: $('#awdUrl')?.value.trim() || '',
+    username: $('#awdUser')?.value.trim() || '',
+    password: $('#awdPass')?.value || '',
+    remotePath: $('#awdPath')?.value.trim() || 'mojian/mojian-sync.json',
+    e2eeKey: $('#awdE2ee')?.value || '',
+    autoBackup: Boolean($('#awdAutoChk')?.checked),
+  });
+  $('#apkWebdavForm')?.addEventListener('submit', (e) => { e.preventDefault(); store.updateSettings({ webdavLocal: getAwd() }); store.flush(); toast('已保存直连 WebDAV'); });
+  $('#awdTestBtn')?.addEventListener('click', async () => { try { const r = await sync.runLocalWebdav('test', getAwd()); toast(r.message); } catch (err) { toast(err.message); } });
+  $('#awdPushBtn')?.addEventListener('click', async () => { try { store.updateSettings({ webdavLocal: getAwd() }); const r = await sync.runLocalWebdav('push', getAwd()); toast(r.message); rerender(); } catch (err) { toast(err.message); } });
+  $('#awdPullBtn')?.addEventListener('click', async () => { try { store.updateSettings({ webdavLocal: getAwd() }); const r = await sync.runLocalWebdav('pull', getAwd()); toast(r.message); rerender(); renderSidebarTree(); } catch (err) { toast(err.message); } });
+
+  const getWd = () => ({ url: $('#wdUrl')?.value.trim() || '', username: $('#wdUser')?.value.trim() || '', password: $('#wdPass')?.value || '', remotePath: $('#wdPath')?.value.trim() || 'mojian/mojian-sync.json' });
+  $('#webdavForm')?.addEventListener('submit', async (e) => { e.preventDefault(); try { await sync.saveWebdavConfig(getWd()); toast('已保存 WebDAV'); rerender(); } catch (err) { toast(err.message); } });
+  $('#wdTestBtn')?.addEventListener('click', async () => { try { toast((await sync.runWebdavAction('test', getWd())).message); } catch (err) { toast(err.message); } });
+  $('#wdPushBtn')?.addEventListener('click', async () => { try { await sync.saveWebdavConfig(getWd()); toast((await sync.runWebdavAction('push')).message); rerender(); } catch (err) { toast(err.message); } });
+  $('#wdPullBtn')?.addEventListener('click', async () => { try { await sync.saveWebdavConfig(getWd()); toast((await sync.runWebdavAction('pull')).message); rerender(); } catch (err) { toast(err.message); } });
+}

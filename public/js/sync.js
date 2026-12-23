@@ -137,6 +137,40 @@ export class SyncEngine {
     return data;
   }
 
+  async openMirrorDir() {
+    if (!this.baseUrl) throw new Error('仅在电脑桌面端可用');
+    const resp = await fetch(`${this.baseUrl}/api/open-mirror`, {
+      method: 'POST',
+      headers: this.headers(),
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) throw new Error(data.error || '打开目录失败');
+    return data;
+  }
+
+  discoverLanServers() {
+    return new Promise((resolve) => {
+      if (!globalThis.AndroidBridge?.discoverLanServers) return resolve([]);
+      const reqId = `dsc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      globalThis.__mojianDiscoverCb = globalThis.__mojianDiscoverCb || {};
+      const timer = setTimeout(() => {
+        delete globalThis.__mojianDiscoverCb[reqId];
+        resolve([]);
+      }, 2800);
+      globalThis.__mojianDiscoverCb[reqId] = (jsonStr) => {
+        clearTimeout(timer);
+        delete globalThis.__mojianDiscoverCb[reqId];
+        try {
+          const arr = JSON.parse(jsonStr || '[]');
+          resolve(Array.isArray(arr) ? arr : []);
+        } catch {
+          resolve([]);
+        }
+      };
+      globalThis.AndroidBridge.discoverLanServers(reqId);
+    });
+  }
+
   connectEvents() {
     if (this.eventSource) {
       this.eventSource.close();
@@ -265,12 +299,12 @@ export class SyncEngine {
         }
       }
 
-      // 2) Merge pulled remote updates
+      // 2) Merge pulled remote updates (never clobber locally dirty title/status/content edits!)
       for (const colName of ['books', 'volumes', 'entries', 'beams']) {
         for (const remote of data.pulled?.[colName] || []) {
           const local = this.store.state[colName][remote.id];
           const isLocalDirty = Boolean(this.store.state.dirty[colName]?.[remote.id]);
-          if (isLocalDirty && local && local.content !== remote.content && !remote.purged) {
+          if (isLocalDirty && local && !remote.purged) {
             continue;
           }
           if (!local || (remote.serverSeq || 0) >= (local.serverSeq || 0)) {
@@ -282,6 +316,21 @@ export class SyncEngine {
             delete this.store.state.dirty[colName][remote.id];
             this.store.queuePersist(colName, remote.id);
             pulledChanged = true;
+          }
+        }
+      }
+
+      // 2b) Cascade purge locally for any purged books so zero ghost chapters remain
+      const deadBooks = new Set(Object.values(this.store.state.books).filter((b) => b && b.purged).map((b) => b.id));
+      if (deadBooks.size) {
+        for (const colName of ['volumes', 'entries']) {
+          for (const item of Object.values(this.store.state[colName])) {
+            if (item && !item.purged && item.bookId && deadBooks.has(item.bookId)) {
+              this.store.state[colName][item.id] = { id: item.id, purged: true, deletedAt: item.deletedAt || Date.now(), updatedAt: Date.now(), serverSeq: item.serverSeq || 0, rev: (item.rev || 1) + 1 };
+              delete this.store.state.dirty[colName][item.id];
+              this.store.queuePersist(colName, item.id);
+              pulledChanged = true;
+            }
           }
         }
       }

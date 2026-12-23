@@ -9,8 +9,10 @@ android/*.keystore
 *.keystore
 *.idsig
 
-# Built APK binaries (distributed via GitHub Releases)
+# Built binaries (distributed via GitHub Releases)
 *.apk
+*.exe
+desktop/build/
 
 # Personal manuscripts, pairing tokens & local server backups
 data/
