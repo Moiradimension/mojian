@@ -123,6 +123,14 @@ export function formatForPlatform(text, presetId = 'general') {
   return lines.join(p.blankLine ? '\n\n' : '\n');
 }
 
+function dataUrlToBytes(dataUrl) {
+  const b64 = String(dataUrl || '').split(',')[1] || '';
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
 export function buildEpubBytes(book, chapters, opts = {}) {
   const bookId = `urn:uuid:${book.id || 'mojian-book'}`;
   const title = book.title || '未命名作品';
@@ -130,6 +138,11 @@ export function buildEpubBytes(book, chapters, opts = {}) {
   const vols = Array.isArray(opts.volumes) ? opts.volumes : [];
   const volMap = new Map(vols.map((v) => [v.id, v.title]));
   const list = chapters.length ? chapters : [{ title: '正文', content: '' }];
+
+  const imgMatch = typeof book?.cover?.image === 'string' ? book.cover.image.match(/^data:(image\/(?:jpeg|png|webp));base64,/i) : null;
+  const coverHref = imgMatch ? (imgMatch[1].toLowerCase().includes('png') ? 'cover.png' : 'cover.jpg') : 'cover.svg';
+  const coverMediaType = imgMatch ? imgMatch[1].toLowerCase() : 'image/svg+xml';
+  const coverData = imgMatch ? dataUrlToBytes(book.cover.image) : buildEpubCoverSvg(book, author);
 
   const files = [
     // EPUB spec requires mimetype to be FIRST and UNCOMPRESSED
@@ -152,14 +165,14 @@ p { text-indent: 2em; margin: 0.55em 0; }
 .cover { margin: 0; padding: 0; text-align: center; }
 .cover img { max-width: 100%; height: auto; }`,
     },
-    { name: 'OEBPS/cover.svg', data: buildEpubCoverSvg(book, author) },
+    { name: `OEBPS/${coverHref}`, data: coverData },
     {
       name: 'OEBPS/cover.xhtml',
       data: `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE html>
 <html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN">
 <head><title>封面</title><link rel="stylesheet" type="text/css" href="style.css"/></head>
-<body class="cover"><img src="cover.svg" alt="${xmlEsc(title)}"/></body>
+<body class="cover"><img src="${coverHref}" alt="${xmlEsc(title)}"/></body>
 </html>`,
     },
   ];
@@ -168,7 +181,7 @@ p { text-indent: 2em; margin: 0.55em 0; }
     `<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>`,
     `<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>`,
     `<item id="css" href="style.css" media-type="text/css"/>`,
-    `<item id="cover-img" href="cover.svg" media-type="image/svg+xml" properties="cover-image"/>`,
+    `<item id="cover-img" href="${coverHref}" media-type="${coverMediaType}" properties="cover-image"/>`,
     `<item id="cover" href="cover.xhtml" media-type="application/xhtml+xml"/>`,
   ];
   const spineItems = [`<itemref idref="cover"/>`];

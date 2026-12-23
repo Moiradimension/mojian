@@ -154,6 +154,7 @@
             <button type="button" class="ed-pill-btn mobile-only" id="editorThemeToggle" aria-label="切换昼夜模式">
               <span class="theme-glyph">夜</span>
             </button>
+            <button type="button" class="ed-pill-btn" id="editorReadModeBtn" aria-pressed="false" title="纯阅读预览（防误触键盘）">阅读</button>
             <button type="button" class="ed-pill-btn" id="editorProofBtn" title="校对">校对</button>
             <button type="button" class="ed-pill-btn" id="editorRefBtn" aria-expanded="false" aria-controls="desktopRefPane" title="细纲与设定">设定</button>
             <button type="button" class="ed-pill-btn ed-more-pill" id="editorMoreBtn" aria-label="更多操作" aria-haspopup="menu" aria-expanded="false" popovertarget="editorMoreMenu" title="更多操作">
@@ -237,10 +238,12 @@
               </select>
               <span id="editorSubStats" class="sub-stats"></span>
               <button type="button" id="editorTargetFlag" class="target-flag" hidden title="修改单章目标"></button>
+              <button type="button" id="editorClueBadge" class="target-flag" hidden title="本章命中伏笔">伏笔</button>
               <button type="button" id="editorTtsBtn" class="target-flag" title="朗读本章">听书</button>
               <button type="button" id="editorOutlinePeekBtn" class="target-flag" hidden title="查看本章细纲">细纲</button>
               <button type="button" class="ghost-link" id="editorExitFocusBtn" hidden>退出专注</button>
             </div>
+            <div id="editorReaderView" class="editor-reader-view" hidden aria-label="纯阅读预览"></div>
             <div class="editor-text-stage" id="editorTextStage">
               <div id="editorBackdrop" class="editor-backdrop" aria-hidden="true"></div>
               <div id="focusVeilTop" class="focus-veil" hidden aria-hidden="true"></div>
@@ -260,6 +263,7 @@
 
         <!-- Quiet Selection Quick Actions (appears when text >= 2 chars is selected) -->
         <div id="selActionBar" class="sel-action-bar" hidden role="toolbar" aria-label="选中文字快捷操作">
+          <button type="button" class="mini-btn" data-sel-act="char">查人物</button>
           <button type="button" class="mini-btn" data-sel-act="idea">存断片</button>
           <button type="button" class="mini-btn" data-sel-act="clue">设伏笔</button>
           <button type="button" class="mini-btn" data-sel-act="anno">加批注</button>
@@ -322,6 +326,7 @@
   <!-- Editor Overflow Menu (Clean Chinese, zero fake F1/CK codes) -->
   <div id="editorMoreMenu" popover="auto" class="menu-popover">
     <div focusgroup="menu nomemory" aria-label="章节操作">
+      <button type="button" class="menu-item" data-ed-action="read-mode">阅读预览模式</button>
       <button type="button" class="menu-item" data-ed-action="focus">专注模式</button>
       <button type="button" class="menu-item" data-ed-action="para-focus">段落聚焦</button>
       <button type="button" class="menu-item" data-ed-action="typewriter">打字机居中</button>
@@ -457,6 +462,7 @@
 
   <input type="file" id="importFileInput" accept=".json,.mjenc,.txt,.md,.doc,.docx,application/json,text/plain,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document" hidden />
   <input type="file" id="fontFileInput" accept=".ttf,.otf,.woff,.woff2" hidden />
+  <input type="file" id="coverImageInput" accept="image/jpeg,image/png,image/webp" hidden />
 
   <script type="module" src="/js/app.js"></script>
 </body>

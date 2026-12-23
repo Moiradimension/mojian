@@ -7,10 +7,11 @@ import { extractDocumentText } from './docx.js';
 import { proofreadChapter } from './proofread.js';
 import { checkForUpdate, getCurrentAppVersion, openUpdateDialog } from './updater.js';
 import { PAPER_PRESETS, UI_MODES, KIND_CODES, STATUS_CODES, EMPTY_SVG, NAME_CATEGORIES, renderNameGridHtml } from './constants.js';
-import {
-  COVER_CATEGORIES, COVER_PRESETS, COVER_POSITIONS, getCoverPreset,
-  resolveBookCover, renderBookCoverInnerHtml, renderCoverPresetSwatchHtml, buildCoverStyleAttr,
-} from './covers.js';
+import { getCoverPreset, renderBookCoverInnerHtml, buildCoverStyleAttr } from './covers.js';
+import { buildCoverPayload, coverStateFromBook, renderCoverEditorSection, openBookCoverDialog } from './cover-editor.js';
+import { openPunctCustomizerDialog } from './punct-editor.js';
+import { openStatsDialog } from './stats.js';
+import { recordDiag, openDiagDialog } from './diag.js';
 import { $, $$, isDesktop, isApkMode, pad2, pad3, syncStatusCode, safeShowModal, openModal, confirmModal, createToaster } from './modals.js';
 import { createUndoController } from './undo.js';
 import { renderSyncView as renderSyncViewMod } from './views-sync.js';
@@ -36,6 +37,7 @@ const ui = {
   findMatches: [], findIndex: 0, lastLightPaper: 'pure', lastDarkPaper: 'night', themeFilter: 'all',
   timerEndAt: null, timerInterval: null, nameCat: 'modern', nameList: [],
   dragEntryId: null, timelineSort: 'order', compareEntryId: '', showBoundOutline: false,
+  readingMode: false, shelfFilter: 'all', bookViewMode: 'list', undoCache: new Map(), entryLoadWordCount: 0,
   unlocked: false, unlockedBooks: new Set(), hiddenAt: 0, isComposing: false, ttsActive: false,
   pendingUpdate: null,
   loadedFontFaces: new Map(),
@@ -631,7 +633,15 @@ function bindLongPress(el, { ignoreSelector = '', delayMs = 460, onTrigger }) {
 
 function renderShelf() {
   const container = $('#viewShelf');
-  const books = store.listBooks();
+  const allBooks = store.listBooks();
+  const sf = ui.shelfFilter || 'all';
+  const books = allBooks.filter((b) => {
+    if (sf === 'pinned') return Boolean(b.pinned);
+    if (sf === 'serial') return !b.bookStatus || b.bookStatus === 'serial';
+    if (sf === 'done') return b.bookStatus === 'done';
+    return true;
+  });
+  const bookStatusLabel = { serial: '连载', done: '完结', paused: '搁置' };
   const today = store.getTodayStats();
   const streak = store.getStreakDays();
   const pct = Math.min(100, Math.round((today.words / Math.max(1, today.goal)) * 100));
@@ -671,7 +681,7 @@ function renderShelf() {
           </button>
           <div class="book-card-main">
             <div class="book-card-head">
-              <button type="button" class="book-card-title" data-open-book="${escapeHtml(b.id)}">${b.locked ? '🔒 ' : ''}${escapeHtml(b.title)}</button>
+              <button type="button" class="book-card-title" data-open-book="${escapeHtml(b.id)}">${b.pinned ? '<span class="book-badge-pin">置顶</span>' : ''}${b.locked ? '🔒 ' : ''}${escapeHtml(b.title)}${b.bookStatus && b.bookStatus !== 'serial' ? `<span class="book-badge-status ${b.bookStatus === 'done' ? 'is-done' : ''}">${bookStatusLabel[b.bookStatus] || ''}</span>` : ''}</button>
               <button type="button" class="rect-btn" style="flex:none;" data-new-ch-in-book="${escapeHtml(b.id)}">新章</button>
             </div>
             ${b.subtitle ? `<div class="book-card-sub">${escapeHtml(b.subtitle)}</div>` : ''}
@@ -740,6 +750,7 @@ function renderShelf() {
       <div class="shelf-quick-row">
         ${continueEntry ? `<button type="button" class="btn-secondary" data-open-entry="${escapeHtml(continueEntry.id)}">续写 · ${escapeHtml(stripForPreview(continueEntry.title || '无题', 10))}</button>` : ''}
         <button type="button" class="btn-secondary" id="quickIdeaBtn">记断片</button>
+        <button type="button" class="btn-secondary" id="shelfStatsBtn">统计</button>
         <button type="button" class="btn-secondary" id="shelfNameGenBtn">起名器</button>
         ${trashCount > 0 ? `<button type="button" class="btn-secondary" id="openTrashFromShelfBtn">回收站 · ${trashCount}</button>` : ''}
       </div>
@@ -758,7 +769,14 @@ function renderShelf() {
         <div id="heatmapDetail" class="heatmap-detail" aria-live="polite"></div>
       </details>
 
-      <div class="ledger-section-head"><h2>作品</h2></div>
+      <div class="ledger-section-head">
+        <h2>作品</h2>
+        ${allBooks.length >= 2 ? `<div class="filter-strip" style="margin:0;">
+          ${[['all', '全部'], ['pinned', '置顶'], ['serial', '连载'], ['done', '完结']].map(([id, lbl]) =>
+            `<button type="button" class="mini-btn ${sf === id ? 'active' : ''}" data-shelf-filter="${id}">${lbl}</button>`
+          ).join('')}
+        </div>` : ''}
+      </div>
       <div class="ledger-list">${booksHtml}</div>
 
       ${recentsHtml ? `<div class="ledger-section-head"><h2>最近修改</h2></div><div class="ledger-list">${recentsHtml}</div>` : ''}
@@ -769,7 +787,13 @@ function renderShelf() {
   $('#shelfNewBookBtn')?.addEventListener('click', () => openBookDialog());
   $('#emptyNewBookBtn')?.addEventListener('click', () => openBookDialog());
   $('#quickIdeaBtn')?.addEventListener('click', () => navigate('ideas'));
+  $('#shelfStatsBtn')?.addEventListener('click', () => openStatsDialog({ store, navigate }));
   $('#shelfNameGenBtn')?.addEventListener('click', openNameGeneratorModal);
+  $$('[data-shelf-filter]', container).forEach((btn) => btn.addEventListener('click', () => {
+    ui.shelfFilter = btn.dataset.shelfFilter;
+    tap('light');
+    renderShelf();
+  }));
   $('#editGoalBtn')?.addEventListener('click', openGoalDialog);
   $('#openTrashFromShelfBtn')?.addEventListener('click', () => openGlobalTrashModal());
   $('#shelfUpdateOpenBtn')?.addEventListener('click', () => {
@@ -928,6 +952,12 @@ function renderBookView() {
   } else {
     const vols = store.listVolumes(book.id, tab);
 
+    if (tab === 'chapter' || tab === 'outline') {
+      bodyHtml += `<div class="filter-strip" style="margin:0 0 0.55rem;">
+        <button type="button" class="mini-btn ${ui.bookViewMode !== 'cork' ? 'active' : ''}" id="bookViewListBtn">列表</button>
+        <button type="button" class="mini-btn ${ui.bookViewMode === 'cork' ? 'active' : ''}" id="bookViewCorkBtn">卡片墙</button>
+      </div>`;
+    }
     if (tab === 'world') {
       bodyHtml += `<div class="filter-strip">
         ${[['all', '全部'], ['planted', '已埋待收'], ['resolved', '已回收'], ['pending', '待构思']].map(([id, label]) =>
@@ -988,9 +1018,17 @@ function renderBookView() {
       </article>`;
     };
 
+    const useCork = !batchOn && (tab === 'chapter' || tab === 'outline') && ui.bookViewMode === 'cork';
     bodyHtml += vols.map((vol) => {
       const list = store.listEntries({ bookId: book.id, volumeId: vol.id, kind: tab }).filter(filterClue);
       const vw = list.reduce((s, e) => s + (e.wordCount || 0), 0);
+      const innerList = useCork
+        ? `<div class="corkboard-grid">${list.map((e, i) => `<button type="button" class="cork-card" data-open-entry="${escapeHtml(e.id)}" data-entry-menu-lp="${escapeHtml(e.id)}">
+            <div class="cork-card-head"><span class="index-code">${String(i + 1).padStart(2, '0')}</span><span class="cork-card-title">${escapeHtml(e.title || '无题')}</span></div>
+            <div class="cork-card-body">${escapeHtml(e.synopsis || stripForPreview(e.content, 68) || '暂无摘要或正文')}</div>
+            <div class="cork-card-foot"><span>${STATUS_CODES[e.status] || '草稿'}</span><span>${e.wordCount || 0} 字</span></div>
+          </button>`).join('')}</div>`
+        : list.map((e, i) => rowHtml(e, i, list.length)).join('');
       return `<details class="volume-group" open>
         <summary data-drop-vol="${escapeHtml(vol.id)}">
           <span>${escapeHtml(vol.title)} <span style="font-size:0.74rem;font-weight:400;color:var(--ink-muted);margin-left:0.3rem;font-variant-numeric:tabular-nums;">${list.length} 篇 · ${formatNumber(vw)} 字</span></span>
@@ -1001,7 +1039,7 @@ function renderBookView() {
           </span>
         </summary>
         <div class="volume-body">
-          ${list.length ? list.map((e, i) => rowHtml(e, i, list.length)).join('') : `<p class="muted-note" style="padding:0.45rem 0;">本卷暂无内容（可拖拽章节到卷标题移入）。</p>`}
+          ${list.length ? innerList : `<p class="muted-note" style="padding:0.45rem 0;">本卷暂无内容（可拖拽章节到卷标题移入）。</p>`}
         </div>
       </details>`;
     }).join('');
@@ -1041,6 +1079,11 @@ function renderBookView() {
 
   $('#tlSortOrder')?.addEventListener('click', () => { ui.timelineSort = 'order'; renderBookView(); });
   $('#tlSortStory')?.addEventListener('click', () => { ui.timelineSort = 'story'; renderBookView(); });
+  $('#bookViewListBtn')?.addEventListener('click', () => { ui.bookViewMode = 'list'; tap('light'); renderBookView(); });
+  $('#bookViewCorkBtn')?.addEventListener('click', () => { ui.bookViewMode = 'cork'; tap('light'); renderBookView(); });
+  $$('[data-entry-menu-lp]', container).forEach((card) => {
+    bindLongPress(card, { delayMs: 460, onTrigger: () => { tap('strong'); openEntryActionSheet(card.dataset.entryMenuLp); } });
+  });
   $('#addRelationBtn')?.addEventListener('click', () => openAddRelationDialog(book.id));
   $$('[data-del-rel]', container).forEach((b) => b.addEventListener('click', () => {
     const idx = Number(b.dataset.delRel);
@@ -1262,6 +1305,16 @@ function renderPunctToolbar() {
     { label: '；', insert: '；' },
     { label: '（）', insert: '（', pairClose: '）' },
     qAlt,
+    ...(Array.isArray(store.settings.customPunct) ? store.settings.customPunct.map((cp) => ({
+      label: String(cp.label || cp.insert || ''),
+      insert: String(cp.insert || cp.label || ''),
+      pairClose: String(cp.pairClose || ''),
+    })).filter((cp) => cp.insert) : []),
+    ...(Array.isArray(store.settings.quickWords) ? store.settings.quickWords.map((w) => ({
+      label: String(w || ''),
+      insert: String(w || ''),
+      wide: true,
+    })).filter((w) => w.insert) : []),
     { label: '排版', action: 'beautify', wide: true },
     { label: '查找', action: 'find', wide: true },
     { label: '快照', action: 'save-snap', wide: true },
@@ -1293,12 +1346,119 @@ function renderBoundOutlineStrip(entry) {
   });
 }
 
-function loadEditorEntry(entryId) {
+function updateEditorClueBadge(entry) {
+  const badge = $('#editorClueBadge');
+  if (!badge) return;
+  if (!entry?.bookId) { badge.hidden = true; return; }
+  const text = `${entry.title || ''}\n${entry.content || ''}`;
+  const matched = getMatchedCluesForText(entry.bookId, text);
+  if (!matched.length) { badge.hidden = true; return; }
+  badge.hidden = false;
+  badge.textContent = `伏笔 ${matched.length}`;
+}
+
+function getMatchedCluesForText(bookId, text) {
+  if (!bookId || !text) return [];
+  return store.listEntries({ bookId, kind: 'world' }).filter((c) => {
+    if (c.clueStatus === 'resolved') return false;
+    const raw = String(c.title || '').replace(/^伏笔\s*[·・:：\-]\s*/, '').replace(/（.*）|\(.*\)/g, '').trim();
+    if (raw.length < 2) return false;
+    const parts = raw.split(/[\/／、,，\s]+/).map((p) => p.trim()).filter((p) => p.length >= 2);
+    return parts.some((p) => text.includes(p));
+  });
+}
+
+function renderReaderView() {
+  const rv = $('#editorReaderView');
+  const stage = $('#editorTextStage');
+  const taEl = $('#editorTextarea');
+  const pb = $('#punctBar');
+  const btn = $('#editorReadModeBtn');
+  const pane = $('#viewEditor');
+  if (!rv || !stage || !taEl) return;
+  const on = Boolean(ui.readingMode);
+  pane?.classList.toggle('reading-mode', on);
+  if (btn) {
+    btn.setAttribute('aria-pressed', String(on));
+    btn.textContent = on ? '编辑' : '阅读';
+  }
+  rv.hidden = !on;
+  stage.hidden = on;
+  if (pb) pb.hidden = on || !store.settings.showPunctBar || ui.focusMode;
+  if (!on) return;
+  taEl.blur();
+  const lines = String(taEl.value || '').split(/\r?\n/);
+  const paras = lines.filter((l) => l.trim().length > 0);
+  rv.innerHTML = paras.length
+    ? paras.map((p) => `<p>${escapeHtml(p)}</p>`).join('')
+    : `<p class="muted-note">本章暂无正文，轻点屏幕返回编辑。</p>`;
+}
+
+function toggleReadingMode(forceVal = null) {
+  ui.readingMode = forceVal !== null ? Boolean(forceVal) : !ui.readingMode;
+  tap('light');
+  renderReaderView();
+  if (ui.readingMode) toast('已进入阅读预览（左右滑翻章，轻点退出）');
+}
+
+function openClueQuickPreview() {
+  const entry = store.state.entries[ui.activeEntryId];
+  if (!entry?.bookId) return;
+  const matched = getMatchedCluesForText(entry.bookId, `${entry.title || ''}\n${$('#editorTextarea').value || ''}`);
+  if (!matched.length) { toast('本章暂无命中待回收伏笔'); return; }
+  openModal({
+    title: `本章命中伏笔 (${matched.length})`,
+    bodyHtml: matched.map((c) => `<div class="snap-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;">
+        <strong>${escapeHtml(c.title)}</strong>
+        <button type="button" class="mini-btn" data-qres-clue="${escapeHtml(c.id)}">标为已回收</button>
+      </div>
+      <div class="muted-note" style="margin:0.25rem 0 0;white-space:pre-wrap;">${escapeHtml(stripForPreview(c.content, 160))}</div>
+    </div>`).join(''),
+    footerHtml: `<button type="submit" value="cancel" class="btn-primary">完成</button>`,
+    onMount: (form, dlg) => {
+      $$('[data-qres-clue]', form).forEach((b) => b.addEventListener('click', () => {
+        const cid = b.dataset.qresClue;
+        store.updateEntry(cid, { clueStatus: 'resolved' });
+        sync.scheduleSync(300);
+        updateEditorClueBadge(entry);
+        toast('已标为已回收');
+        dlg.close();
+      }));
+    },
+  });
+}
+
+function openCharQuickPreview(rawName) {
+  const entry = store.state.entries[ui.activeEntryId];
+  const q = String(rawName || '').trim();
+  if (!entry?.bookId || !q) return;
+  const chars = store.listEntries({ bookId: entry.bookId, kind: 'character' });
+  const hit = chars.find((c) => {
+    const clean = String(c.title || '').replace(/（.*）|\(.*\)/g, '');
+    return clean.split(/[\/／、,，\s]+/).some((alias) => alias && (alias.includes(q) || q.includes(alias)));
+  });
+  if (!hit) {
+    toast(`暂无「${q.slice(0, 8)}」对应人物卡`);
+    return;
+  }
+  openModal({
+    title: `人物卡 · ${hit.title}`,
+    bodyHtml: `<div style="white-space:pre-wrap;line-height:1.7;font-size:0.9rem;color:var(--ink-2);">${escapeHtml(hit.content || '（暂无详情）')}</div>`,
+    footerHtml: `<button type="button" class="btn-secondary" id="qcOpenCharBtn" style="margin-inline-end:auto;">打开编辑</button><button type="submit" value="cancel" class="btn-primary">关闭</button>`,
+    onMount: (form, dlg) => {
+      $('#qcOpenCharBtn', form)?.addEventListener('click', () => { dlg.close(); navigate('editor', { entryId: hit.id }); });
+    },
+  });
+}
+
+function loadEditorEntry(entryId, { preserveReadingMode = false } = {}) {
   const entry = store.state.entries[entryId];
   if (!entry || entry.deletedAt || entry.purged) { navigate('shelf'); return; }
   ui.activeEntryId = entry.id;
   ui.activeBookId = entry.bookId || ui.activeBookId;
   ui.showBoundOutline = false;
+  if (!preserveReadingMode) ui.readingMode = false;
   store.state.lastEntryId = entry.id;
   store.queuePersist('meta');
 
@@ -1325,15 +1485,28 @@ function loadEditorEntry(entryId) {
 
   renderBoundOutlineStrip(entry);
   updateChapterNavStrip(entry);
+  updateEditorClueBadge(entry);
   const selBar = $('#selActionBar');
   if (selBar) selBar.hidden = true;
-  resetUndo(entry.content || '');
-  ui.lastMilestoneWords = countNovelWords(entry.content || '');
+  const cachedUndo = ui.undoCache.get(entry.id);
+  if (cachedUndo && cachedUndo.lastSnapText === (entry.content || '')) {
+    ui.undoBase = entry.content || '';
+    ui.undoOps = cachedUndo.undoOps;
+    ui.redoOps = cachedUndo.redoOps;
+    ui.lastSnapText = cachedUndo.lastSnapText;
+    $('#btnUndo')?.setAttribute('aria-disabled', String(ui.undoOps.length === 0));
+    $('#btnRedo')?.setAttribute('aria-disabled', String(ui.redoOps.length === 0));
+  } else {
+    resetUndo(entry.content || '');
+  }
+  ui.entryLoadWordCount = countNovelWords(entry.content || '');
+  ui.lastMilestoneWords = ui.entryLoadWordCount;
   ui.lastAutoSnapHash = `${entry.title}\n${entry.content}`;
   $('#findBar').hidden = true;
   clearEditorBackdrop();
   updateEditorWordCount();
   updateDesktopRefVisibility();
+  renderReaderView();
 
   // Auto-jump & highlight if opened from a search hit
   if (ui.pendingSearchJump && ui.pendingSearchJump.entryId === entry.id && ui.pendingSearchJump.query) {
@@ -1364,12 +1537,34 @@ function loadEditorEntry(entryId) {
   }, 4 * 60 * 1000);
 }
 
-function leaveEditor() {
+function leaveEditor({ keepReadingMode = false } = {}) {
   stopTtsRead();
   clearEditorBackdrop();
   if (ui.autoSnapTimer) { clearInterval(ui.autoSnapTimer); ui.autoSnapTimer = null; }
   const cur = store.state.entries[ui.activeEntryId];
-  if (cur && !cur.deletedAt && !cur.purged && (cur.content || '').trim().length > 0) store.saveSnapshot(cur, 'auto');
+  if (cur && !cur.deletedAt && !cur.purged) {
+    // Preserve undo/redo stack for the last 5 visited chapters
+    if (ui.undoCache.has(cur.id)) ui.undoCache.delete(cur.id);
+    ui.undoCache.set(cur.id, {
+      undoOps: [...ui.undoOps],
+      redoOps: [...ui.redoOps],
+      lastSnapText: $('#editorTextarea')?.value ?? cur.content ?? '',
+    });
+    while (ui.undoCache.size > 5) {
+      const oldest = ui.undoCache.keys().next().value;
+      ui.undoCache.delete(oldest);
+    }
+    const curWords = countNovelWords(cur.content || '');
+    if (ui.entryLoadWordCount - curWords >= 80) {
+      store.saveSnapshot(cur, 'pre-leave');
+    } else if ((cur.content || '').trim().length > 0) {
+      store.saveSnapshot(cur, 'auto');
+    }
+  }
+  if (!keepReadingMode) {
+    ui.readingMode = false;
+    $('#viewEditor')?.classList.remove('reading-mode');
+  }
   store.flush();
   syncWidget();
   const wdBoot = store.settings.webdavLocal;
@@ -1443,8 +1638,9 @@ function stepChapter(delta) {
   const target = list[idx + delta];
   if (!target) { toast(delta < 0 ? '已是第一篇' : '已是最后一篇'); return; }
   tap('light');
-  leaveEditor();
-  loadEditorEntry(target.id);
+  const keepRead = ui.readingMode;
+  leaveEditor({ keepReadingMode: keepRead });
+  loadEditorEntry(target.id, { preserveReadingMode: keepRead });
   renderSidebarTree();
 }
 
@@ -1752,6 +1948,7 @@ function applyEditorAction(action) {
   const ta = $('#editorTextarea'), entry = store.state.entries[ui.activeEntryId];
   if (!entry) return;
   switch (action) {
+    case 'read-mode': toggleReadingMode(); break;
     case 'indent': tap('light'); insertIntoEditor('　　'); break;
     case 'undo': tap('light'); performUndo(); break;
     case 'redo': tap('light'); performRedo(); break;
@@ -2105,7 +2302,7 @@ async function openSnapshotsDialog(entryId) {
       if (seen.has(k)) return false; seen.add(k); return true;
     });
   if (!merged.length) { box.innerHTML = `<div class="empty-box">${EMPTY_SVG}暂无快照。</div>`; return; }
-  const rLabel = { auto: 'AUTO', manual: 'MANUAL', 'pre-sync': 'PRE-SYNC', restore: 'BACKUP' };
+  const rLabel = { auto: 'AUTO', manual: 'MANUAL', 'pre-sync': 'PRE-SYNC', 'pre-leave': '防误删', restore: 'BACKUP' };
   box.innerHTML = merged.map((s, i) => `<div class="snap-card">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;">
       <strong class="mono">${formatRelativeTime(s.createdAt)} · ${s.wordCount || 0}W</strong>
@@ -2334,7 +2531,15 @@ function openAppearanceDialog() {
       <div class="setting-row"><label for="optHaptics">按键轻震动</label><input id="optHaptics" type="checkbox" ${cur.haptics !== false ? 'checked' : ''} /></div>
       <div class="setting-row"><label for="optMilestone">满千字里程碑轻提示</label><input id="optMilestone" type="checkbox" ${cur.milestoneToast !== false ? 'checked' : ''} /></div>
       <div class="setting-row"><label for="optPunctBar">标点工具栏</label><input id="optPunctBar" type="checkbox" ${cur.showPunctBar ? 'checked' : ''} /></div>
+      <div class="setting-row">
+        <div>
+          <div style="font-weight:600;">自定义标点与常用词</div>
+          <div class="muted-note" style="margin:0;font-size:0.74rem;">已设 ${(cur.customPunct || []).length} 个标点 / ${(cur.quickWords || []).length} 个常用词</div>
+        </div>
+        <button type="button" class="btn-secondary" id="optPunctCustomBtn" style="flex:none;">管理</button>
+      </div>
       <div class="setting-row"><label for="optQuoteStyle">默认引号</label><select id="optQuoteStyle"><option value="cn" ${cur.punctPreset === 'cn' ? 'selected' : ''}>“”</option><option value="corner" ${cur.punctPreset === 'corner' ? 'selected' : ''}>「」</option></select></div>
+      <div class="setting-row"><label for="optDefaultAuthor">默认作者笔名</label><input id="optDefaultAuthor" type="text" style="width:150px;padding:0.28rem 0.45rem;" value="${escapeHtml(cur.defaultAuthor || '')}" placeholder="新建作品自动带入" /></div>
       <div class="setting-row"><label for="optWidth">电脑版心宽度</label><select id="optWidth"><option value="narrow" ${cur.focusWidth === 'narrow' ? 'selected' : ''}>窄版</option><option value="normal" ${cur.focusWidth === 'normal' ? 'selected' : ''}>标准</option><option value="wide" ${cur.focusWidth === 'wide' ? 'selected' : ''}>宽幅</option></select></div>
       <div class="setting-row"><label for="optShowChTarget">显示单章字数提示</label><input id="optShowChTarget" type="checkbox" ${cur.showChapterTarget !== false ? 'checked' : ''} /></div>
       <div class="setting-row" style="${cur.showChapterTarget === false ? 'opacity:0.45;' : ''}">
@@ -2344,8 +2549,16 @@ function openAppearanceDialog() {
           <input id="optChMax" type="number" min="100" step="100" style="width:74px;padding:0.24rem 0.4rem;" value="${cur.chapterTargetMax || 4000}" />
         </span>
       </div>
-      <div class="field-label" style="margin-top:0.85rem;">版本与更新</div>
+      <div class="field-label" style="margin-top:0.85rem;">版本、更新与诊断</div>
       <div class="setting-row"><label for="optAutoCheckUpdate">启动时自动检测更新</label><input id="optAutoCheckUpdate" type="checkbox" ${cur.autoCheckUpdate !== false ? 'checked' : ''} /></div>
+      <div class="setting-row" style="flex-direction:column;align-items:stretch;gap:0.3rem;">
+        <label for="optUpdateMirror" style="font-size:0.84rem;">更新加速镜像前缀（可选，仅支持 https://）</label>
+        <input id="optUpdateMirror" type="url" class="full-input mono" style="font-size:0.78rem;padding:0.34rem 0.5rem;" value="${escapeHtml(cur.updateMirrorUrl || '')}" placeholder="留空直连 GitHub / 或填同 Wi-Fi 电脑中转" />
+      </div>
+      <div class="setting-row">
+        <span style="font-size:0.86rem;color:var(--ink-muted);">本机异常日志与设备信息</span>
+        <button type="button" class="btn-secondary" id="optDiagBtn">查看诊断</button>
+      </div>
       <div class="setting-row" style="border-bottom:0;">
         <span style="font-size:0.86rem;color:var(--ink-muted);">当前版本 <strong class="mono" style="color:var(--ink);">v${escapeHtml(getCurrentAppVersion().version)}</strong></span>
         <button type="button" class="btn-secondary" id="optCheckUpdateBtn">检查更新</button>
@@ -2398,7 +2611,28 @@ function openAppearanceDialog() {
     $('#optHaptics', box)?.addEventListener('change', (e) => store.updateSettings({ haptics: e.target.checked }));
     $('#optMilestone', box)?.addEventListener('change', (e) => store.updateSettings({ milestoneToast: e.target.checked }));
     $('#optPunctBar', box)?.addEventListener('change', (e) => { store.updateSettings({ showPunctBar: e.target.checked }); applySettings(); });
+    $('#optPunctCustomBtn', box)?.addEventListener('click', () => {
+      openPunctCustomizerDialog({
+        store,
+        toast,
+        onChanged: () => { renderPunctToolbar(); dlg._rerender?.(); },
+      });
+    });
+    $('#optDefaultAuthor', box)?.addEventListener('change', (e) => {
+      store.updateSettings({ defaultAuthor: e.target.value.trim() });
+      toast('已保存默认笔名');
+    });
     $('#optQuoteStyle', box)?.addEventListener('change', (e) => { store.updateSettings({ punctPreset: e.target.value }); applySettings(); });
+    $('#optUpdateMirror', box)?.addEventListener('change', (e) => {
+      const val = e.target.value.trim();
+      if (val && !/^https:\/\/[a-z0-9.-]+/i.test(val)) {
+        toast('镜像地址须以 https:// 开头');
+        return;
+      }
+      store.updateSettings({ updateMirrorUrl: val });
+      toast(val ? '已设置更新镜像' : '已清除镜像，恢复直连');
+    });
+    $('#optDiagBtn', box)?.addEventListener('click', () => openDiagDialog({ appVersion: getCurrentAppVersion().version, toast }));
     $('#optWidth', box)?.addEventListener('change', (e) => { store.updateSettings({ focusWidth: e.target.value }); applySettings(); });
     $('#optShowChTarget', box)?.addEventListener('change', (e) => {
       const sl = carousel ? carousel.scrollLeft : 0;
@@ -2557,141 +2791,31 @@ async function openBookSnapshotsModal(bookId) {
   });
 }
 
-function renderCoverEditorSection(state, container, onChange, getMeta) {
-  const render = () => {
-    const meta = getMeta ? getMeta() : { title: '未命名', author: '' };
-    const filtered = COVER_PRESETS.filter((p) => state.cat === 'all' || p.genre === state.cat);
-    const mockBook = { title: meta.title || '新书', author: meta.author || '', cover: { preset: state.preset, pos: state.pos, dir: state.dir, showAuthor: state.showAuthor } };
-    container.innerHTML = `
-      <div class="cover-editor-top">
-        <div class="book-cover is-preview" style="${buildCoverStyleAttr(mockBook, 0)}" aria-label="封面实时预览">
-          ${renderBookCoverInnerHtml(mockBook, 0, { isPreview: true })}
-        </div>
-        <div class="cover-controls-col">
-          <div class="field-label" style="margin:0;">文字位置</div>
-          <div class="cover-pos-grid" role="group" aria-label="封面文字位置">
-            ${COVER_POSITIONS.map(([k, lbl]) => `<button type="button" class="cover-pos-btn" data-cv-pos="${k}" aria-pressed="${state.pos === k}">${lbl}</button>`).join('')}
-          </div>
-          <div class="filter-strip" style="margin:0.15rem 0 0;">
-            <button type="button" class="mini-btn ${state.dir === 'vertical' ? 'active' : ''}" data-cv-dir="vertical">竖排</button>
-            <button type="button" class="mini-btn ${state.dir === 'horizontal' ? 'active' : ''}" data-cv-dir="horizontal">横排</button>
-            <label style="display:inline-flex;align-items:center;gap:0.28rem;font-size:0.74rem;color:var(--ink-muted);margin-left:auto;cursor:pointer;">
-              <input type="checkbox" id="cvShowAuthorChk" ${state.showAuthor ? 'checked' : ''} style="width:15px;height:15px;accent-color:var(--accent);" />
-              <span>作者</span>
-            </label>
-          </div>
-        </div>
-      </div>
-      <div class="filter-strip" style="margin:0.1rem 0 0.35rem;" role="group" aria-label="封面题材分类">
-        ${COVER_CATEGORIES.map(([k, lbl]) => `<button type="button" class="mini-btn ${state.cat === k ? 'active' : ''}" data-cv-cat="${k}">${lbl}</button>`).join('')}
-      </div>
-      <div class="cover-preset-grid" role="group" aria-label="封面配色与纹样">
-        ${filtered.map((p) => `<button type="button" class="cover-preset-chip" data-cv-preset="${p.id}" aria-pressed="${state.preset === p.id}">
-          ${renderCoverPresetSwatchHtml(p)}
-          <span>${p.name}</span>
-          <span class="cover-preset-sub">${p.genreLabel}</span>
-        </button>`).join('')}
-      </div>
-    `;
-    $$('[data-cv-pos]', container).forEach((btn) => btn.addEventListener('click', () => {
-      state.pos = btn.dataset.cvPos; tap('light'); render(); onChange?.();
-    }));
-    $$('[data-cv-dir]', container).forEach((btn) => btn.addEventListener('click', () => {
-      state.dir = btn.dataset.cvDir; tap('light'); render(); onChange?.();
-    }));
-    $$('[data-cv-cat]', container).forEach((btn) => btn.addEventListener('click', () => {
-      state.cat = btn.dataset.cvCat; render();
-    }));
-    $$('[data-cv-preset]', container).forEach((btn) => btn.addEventListener('click', () => {
-      const p = getCoverPreset(btn.dataset.cvPreset);
-      state.preset = p.id;
-      tap('light');
-      render();
-      onChange?.();
-    }));
-    $('#cvShowAuthorChk', container)?.addEventListener('change', (e) => {
-      state.showAuthor = e.target.checked;
-      render();
-      onChange?.();
-    });
-  };
-  render();
-  return render;
-}
-
-function openBookCoverDialog(bookId) {
-  const book = store.state.books[bookId];
-  if (!book || book.deletedAt) return;
-  const resolved = resolveBookCover(book, Math.max(0, store.listBooks().findIndex((b) => b.id === bookId)));
-  const state = {
-    cat: 'all',
-    preset: resolved.presetId,
-    pos: resolved.pos,
-    dir: resolved.dir,
-    showAuthor: resolved.showAuthor,
-  };
-  openModal({
-    title: `封面与排版 · ${book.title}`,
-    bodyHtml: `<div id="coverEditorBox"></div>
-      <label for="cvAuthorInput" class="field-label" style="margin-top:0.6rem;">作者署名（可选 · 留空则不显示）</label>
-      <input id="cvAuthorInput" type="text" class="full-input" value="${escapeHtml(book.author || '')}" placeholder="输入作者笔名，勾选「作者」即显示在封面" />
-      <p class="muted-note" style="margin-top:0.5rem;font-size:0.74rem;">保存后书架与导出的 EPUB 3 电子书将同步使用此封面，并随局域网/云端同步。</p>`,
-    footerHtml: `<button type="submit" value="cancel" class="btn-secondary">取消</button><button type="submit" value="ok" class="btn-primary">应用封面</button>`,
-    onMount: (form) => {
-      const rerenderCover = renderCoverEditorSection(
-        state,
-        $('#coverEditorBox', form),
-        null,
-        () => ({ title: book.title, author: $('#cvAuthorInput', form)?.value.trim() || '' })
-      );
-      $('#cvAuthorInput', form)?.addEventListener('input', rerenderCover);
-    },
-    onSubmit: async (form) => {
-      const author = $('#cvAuthorInput', form)?.value.trim() || '';
-      store.updateBook(bookId, {
-        author,
-        cover: { preset: state.preset, pos: state.pos, dir: state.dir, showAuthor: state.showAuthor },
-      });
-      await store.flush();
-      sync.scheduleSync(300);
-      toast('已更新封面');
-      renderCurrentView();
-    },
-  });
-}
-
 function openBookDialog(editBookId = null) {
   const existing = editBookId ? store.state.books[editBookId] : null;
   const bookIdx = existing ? Math.max(0, store.listBooks().findIndex((b) => b.id === editBookId)) : store.listBooks().length;
-  const resolved = resolveBookCover(existing, bookIdx);
-  const coverState = {
-    cat: 'all',
-    preset: resolved.presetId,
-    pos: resolved.pos,
-    dir: resolved.dir,
-    showAuthor: resolved.showAuthor,
-  };
+  const coverState = coverStateFromBook(existing, bookIdx);
+  const initAuthor = existing ? (existing.author || '') : (store.settings.defaultAuthor || '');
   openModal({
     title: existing ? '编辑作品' : '新建作品',
     bodyHtml: `<label for="btI" class="field-label" style="margin-top:0;">书名</label><input id="btI" type="text" class="full-input" autofocus value="${escapeHtml(existing?.title || '')}" placeholder="例如：长夜渡" required />
       <label for="bsI" class="field-label">副题 / 一句话备忘</label><input id="bsI" type="text" class="full-input" value="${escapeHtml(existing?.subtitle || '')}" />
-      <label for="baI" class="field-label">作者署名（用于封面与 EPUB / DOCX 导出）</label><input id="baI" type="text" class="full-input" value="${escapeHtml(existing?.author || '')}" placeholder="例如：笔名" />
+      <label for="baI" class="field-label">作者署名（过长自动分行，也可在封面高级微调用 | 手动换行）</label><input id="baI" type="text" class="full-input" value="${escapeHtml(initAuthor)}" placeholder="例如：笔名" />
       <label for="bwI" class="field-label">目标字数</label><input id="bwI" type="number" class="full-input mono" min="1000" step="1000" value="${existing?.targetWords || 100000}" />
       <details class="details-box" style="margin:0.75rem 0 0.3rem;padding:0.2rem 0.7rem;background:var(--surface);box-shadow:none;" ${existing ? '' : 'open'}>
-        <summary style="min-block-size:38px;font-size:0.82rem;"><span>封面样式与文字位置</span><span class="muted-note" style="margin:0;font-size:0.72rem;" id="coverPickSummary">${escapeHtml(resolved.preset.name)}</span></summary>
+        <summary style="min-block-size:38px;font-size:0.82rem;"><span>封面样式与文字位置</span><span class="muted-note" style="margin:0;font-size:0.72rem;" id="coverPickSummary">${escapeHtml(getCoverPreset(coverState.preset).name)}</span></summary>
         <div id="bookDialogCoverBox" style="padding:0.4rem 0 0.55rem;"></div>
       </details>
       <label class="setting-row" style="border-bottom:0;margin-top:0.2rem;"><span>私密作品加锁（打开时验证应用密码）</span><input id="bLockChk" type="checkbox" ${existing?.locked ? 'checked' : ''} /></label>`,
     footerHtml: `${existing ? `<button type="button" class="btn-danger" id="mDelBookBtn" style="margin-inline-end:auto;">删除</button>` : ''}<button type="submit" value="cancel" class="btn-secondary">取消</button><button type="submit" value="ok" class="btn-primary">${existing ? '保存' : '创建并落笔'}</button>`,
     onMount: (form, dlg) => {
-      const rerenderCover = renderCoverEditorSection(
-        coverState,
-        $('#bookDialogCoverBox', form),
-        () => { const sum = $('#coverPickSummary', form); if (sum) sum.textContent = getCoverPreset(coverState.preset).name; },
-        () => ({ title: $('#btI', form)?.value.trim() || '新书', author: $('#baI', form)?.value.trim() || '' })
-      );
-      $('#btI', form)?.addEventListener('input', rerenderCover);
-      $('#baI', form)?.addEventListener('input', rerenderCover);
+      const updatePrev = renderCoverEditorSection(coverState, $('#bookDialogCoverBox', form), {
+        onChange: () => { const sum = $('#coverPickSummary', form); if (sum) sum.textContent = coverState.image ? '自定义图片' : getCoverPreset(coverState.preset).name; },
+        getMeta: () => ({ title: $('#btI', form)?.value.trim() || '新书', author: $('#baI', form)?.value.trim() || '' }),
+        tap, toast,
+      });
+      $('#btI', form)?.addEventListener('input', updatePrev);
+      $('#baI', form)?.addEventListener('input', updatePrev);
       $('#mDelBookBtn', form)?.addEventListener('click', async () => {
         if (await confirmModal('删除作品', `确定将《${existing.title}》移入回收站吗？`, '删除', true)) {
           store.deleteBook(existing.id); await store.flush();
@@ -2703,7 +2827,7 @@ function openBookDialog(editBookId = null) {
       const title = $('#btI', form).value.trim(); if (!title) return false;
       const author = $('#baI', form).value.trim();
       const locked = Boolean($('#bLockChk', form)?.checked);
-      const cover = { preset: coverState.preset, pos: coverState.pos, dir: coverState.dir, showAuthor: coverState.showAuthor };
+      const cover = buildCoverPayload(coverState);
       if (locked && !store.settings.appLockHash) toast('提示：请先在「设置 → 密码锁」中启用应用密码');
       if (existing) {
         store.updateBook(existing.id, { title, subtitle: $('#bsI', form).value.trim(), author, locked, cover, targetWords: Number($('#bwI', form).value) || 100000 });
@@ -2722,21 +2846,42 @@ function openBookActionSheet(bookId) {
   const dlg = $('#bookActionDialog');
   const box = $('#bookActionContent');
   if (!book || book.deletedAt || !dlg || !box || dlg.open) return;
+  const allBooks = store.listBooks();
+  const idx = allBooks.findIndex((b) => b.id === bookId);
   const wc = store.bookWordCount(bookId);
   const chCount = store.listEntries({ bookId, kind: 'chapter' }).length;
+  const curStatus = book.bookStatus || 'serial';
   $('#bookActionTitle').textContent = book.title || '作品';
   $('#bookActionMeta').textContent = `${formatNumber(wc)} 字 · ${chCount} 章`;
-  box.innerHTML = `<div class="action-sheet-list">
-    <button type="button" class="action-sheet-btn" data-ba="open">打开目录</button>
-    <button type="button" class="action-sheet-btn" data-ba="new-ch">新建一章</button>
-    <hr class="action-sheet-sep" />
-    <button type="button" class="action-sheet-btn" data-ba="cover">封面与排版</button>
-    <button type="button" class="action-sheet-btn" data-ba="export">导出作品</button>
-    <button type="button" class="action-sheet-btn" data-ba="snapshots">整书快照</button>
-    <button type="button" class="action-sheet-btn" data-ba="edit">编辑书名、简介与目标</button>
-    <hr class="action-sheet-sep" />
-    <button type="button" class="action-sheet-btn danger" data-ba="delete">移入回收站</button>
-  </div>`;
+  box.innerHTML = `
+    <div class="action-sheet-status" role="group" aria-label="作品状态">
+      ${[['serial', '连载中'], ['done', '已完结'], ['paused', '搁置']].map(([st, lbl]) =>
+        `<button type="button" data-ba-status="${st}" aria-pressed="${curStatus === st}">${lbl}</button>`
+      ).join('')}
+    </div>
+    <div class="action-sheet-list">
+      <button type="button" class="action-sheet-btn" data-ba="open">打开目录</button>
+      <button type="button" class="action-sheet-btn" data-ba="new-ch">新建一章</button>
+      <hr class="action-sheet-sep" />
+      <button type="button" class="action-sheet-btn" data-ba="pin">${book.pinned ? '取消置顶' : '置顶此书'}</button>
+      <button type="button" class="action-sheet-btn" data-ba="up" ${idx <= 0 ? 'disabled' : ''}>书架上移</button>
+      <button type="button" class="action-sheet-btn" data-ba="down" ${idx < 0 || idx >= allBooks.length - 1 ? 'disabled' : ''}>书架下移</button>
+      <hr class="action-sheet-sep" />
+      <button type="button" class="action-sheet-btn" data-ba="cover">封面与排版</button>
+      <button type="button" class="action-sheet-btn" data-ba="stats">本作统计</button>
+      <button type="button" class="action-sheet-btn" data-ba="export">导出作品</button>
+      <button type="button" class="action-sheet-btn" data-ba="snapshots">整书快照</button>
+      <button type="button" class="action-sheet-btn" data-ba="edit">编辑书名、简介与目标</button>
+      <hr class="action-sheet-sep" />
+      <button type="button" class="action-sheet-btn danger" data-ba="delete">移入回收站</button>
+    </div>`;
+  $$('[data-ba-status]', box).forEach((b) => b.addEventListener('click', () => {
+    const st = b.dataset.baStatus;
+    store.updateBook(bookId, { bookStatus: st });
+    tap('light'); sync.scheduleSync(300);
+    toast(`已设为${st === 'done' ? '已完结' : st === 'paused' ? '搁置' : '连载中'}`);
+    dlg.close(); renderCurrentView();
+  }));
   $$('[data-ba]', box).forEach((b) => b.addEventListener('click', async () => {
     if (!dlg.open) return;
     const act = b.dataset.ba;
@@ -2745,7 +2890,20 @@ function openBookActionSheet(bookId) {
     if (!curBook || curBook.deletedAt) return;
     if (act === 'open') { if (checkBookUnlocked(bookId)) navigate('book', { bookId, bookTab: 'chapter' }); }
     else if (act === 'new-ch') { if (checkBookUnlocked(bookId)) createAndOpenEntry(bookId, null, 'chapter'); }
-    else if (act === 'cover') openBookCoverDialog(bookId);
+    else if (act === 'pin') {
+      store.updateBook(bookId, { pinned: !curBook.pinned });
+      tap('light'); sync.scheduleSync(300);
+      toast(curBook.pinned ? '已取消置顶' : '已置顶');
+      renderCurrentView(); renderSidebarTree();
+    }
+    else if (act === 'up' || act === 'down') {
+      if (store.moveBookOrder(bookId, act === 'up' ? -1 : 1)) {
+        tap('light'); sync.scheduleSync(300);
+        renderCurrentView(); renderSidebarTree();
+      }
+    }
+    else if (act === 'cover') openBookCoverDialog(bookId, { store, sync, tap, toast, renderCurrentView });
+    else if (act === 'stats') openStatsDialog({ store, navigate, initialBookId: bookId });
     else if (act === 'export') { if (checkBookUnlocked(bookId)) openExportBookModal(bookId); }
     else if (act === 'snapshots') { if (checkBookUnlocked(bookId)) openBookSnapshotsModal(bookId); }
     else if (act === 'edit') { if (checkBookUnlocked(bookId)) openBookDialog(bookId); }
@@ -3136,6 +3294,27 @@ function bindGlobalEvents() {
   $('#editorSidebarToggle')?.addEventListener('click', toggleDesktopSidebar);
   $('#editorBackBtn')?.addEventListener('click', () => globalThis.__mojianBack());
   $('#editorSyncBtn')?.addEventListener('click', async () => { const r = await sync.syncNow({ manual: true }); toast(r.ok ? '已同步' : (r.needsPair ? '需要配对码' : '本地已存')); });
+  $('#editorReadModeBtn')?.addEventListener('click', () => toggleReadingMode());
+  $('#editorClueBadge')?.addEventListener('click', openClueQuickPreview);
+  const rv = $('#editorReaderView');
+  if (rv) {
+    let sx = 0, sy = 0, st = 0;
+    rv.addEventListener('touchstart', (ev) => {
+      if (ev.touches.length !== 1) return;
+      sx = ev.touches[0].clientX; sy = ev.touches[0].clientY; st = Date.now();
+    }, { passive: true });
+    rv.addEventListener('touchend', (ev) => {
+      if (!ui.readingMode || !ev.changedTouches.length) return;
+      const dx = ev.changedTouches[0].clientX - sx;
+      const dy = ev.changedTouches[0].clientY - sy;
+      if (Math.abs(dx) > 70 && Math.abs(dy) < 48 && Date.now() - st < 450) {
+        stepChapter(dx < 0 ? 1 : -1);
+      }
+    }, { passive: true });
+    rv.addEventListener('click', () => {
+      if (ui.readingMode && !window.getSelection?.()?.toString?.().trim()) toggleReadingMode(false);
+    });
+  }
   $('#editorRefBtn')?.addEventListener('click', openRefDrawer);
   $('#editorOutlinePeekBtn')?.addEventListener('click', () => {
     ui.showBoundOutline = !ui.showBoundOutline;
@@ -3156,7 +3335,9 @@ function bindGlobalEvents() {
     const act = btn.dataset.selAct;
     selBar.hidden = true;
     tap('light');
-    if (act === 'idea') {
+    if (act === 'char') {
+      openCharQuickPreview(quote);
+    } else if (act === 'idea') {
       store.createEntry({ bookId: null, volumeId: null, title: quote.split('\n')[0].slice(0, 22) || '断片', content: quote, kind: 'idea', status: 'draft' });
       sync.scheduleSync(300); toast('已存为断片');
     } else if (act === 'clue') {
@@ -3455,9 +3636,11 @@ async function bootstrap() {
   window.addEventListener('error', (ev) => {
     const msg = String(ev?.message || '');
     if (msg.includes('ResizeObserver')) return;
+    recordDiag('error', 'window', msg, ev?.error?.stack || `${ev?.filename || ''}:${ev?.lineno || ''}`);
     console.error('[mojian:error]', msg, ev?.error || '');
   });
   window.addEventListener('unhandledrejection', (ev) => {
+    recordDiag('error', 'promise', String(ev?.reason?.message || ev?.reason || ''), ev?.reason?.stack || '');
     console.error('[mojian:rejection]', ev?.reason || '');
   });
 

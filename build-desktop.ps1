@@ -26,6 +26,7 @@ if (!(Test-Path $csc)) { throw "csc.exe not found at $csc" }
   /r:System.dll `
   /r:System.Drawing.dll `
   /r:System.Windows.Forms.dll `
+  /r:System.Web.Extensions.dll `
   $srcCs
 if ($LASTEXITCODE -ne 0) { throw 'csc compilation failed' }
 

@@ -6,7 +6,11 @@ const GITHUB_LATEST_API = 'https://api.github.com/repos/Moiradimension/mojian/re
 const GITHUB_META_URL = 'https://raw.githubusercontent.com/Moiradimension/mojian/main/release.json';
 const GITHUB_RELEASES_URL = 'https://github.com/Moiradimension/mojian/releases/latest';
 const CHECK_INTERVAL_MS = 12 * 3600 * 1000;
-export const FALLBACK_APP_VERSION = '1.5.3';
+export const FALLBACK_APP_VERSION = '1.6.0';
+
+function mirrorActiveHint(store) {
+  return Boolean(String(store?.settings?.updateMirrorUrl || '').trim());
+}
 
 export function compareSemver(a, b) {
   const pa = String(a || '').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
@@ -46,31 +50,38 @@ export async function checkForUpdate({ force = false, store = null, isLocalServe
   }
 
   let data = null;
+  const rawMirror = String(store?.settings?.updateMirrorUrl || '').trim().replace(/\/+$/, '');
+  const mirror = /^https:\/\/[a-z0-9.-]+/i.test(rawMirror) ? rawMirror : '';
+  const wrapMirror = (u) => (mirror && u && u.startsWith('https://')) ? `${mirror}/${u}` : u;
+
   if (isLocalServer && !isApkMode()) {
-    const resp = await fetch(`/api/check-update${force ? '?force=1' : ''}`, { signal: AbortSignal.timeout(9000) });
+    const qs = new URLSearchParams();
+    if (force) qs.set('force', '1');
+    if (mirror) qs.set('mirror', mirror);
+    const resp = await fetch(`/api/check-update${qs.toString() ? `?${qs}` : ''}`, { signal: AbortSignal.timeout(9000) });
     const j = await resp.json().catch(() => ({}));
     if (!resp.ok || !j.ok) throw new Error(j.error || `检查更新失败 (HTTP ${resp.status})`);
     data = j;
   } else {
-    // Prefer zero-rate-limit raw release.json (CORS *), fall back to GitHub Releases API
+    // Prefer zero-rate-limit raw release.json (supports optional mirror prefix), fall back to GitHub API & LAN PC relay
     let loaded = false;
     try {
-      const resp = await fetch(`${GITHUB_META_URL}${force ? `?t=${now}` : ''}`, { signal: AbortSignal.timeout(8000) });
+      const resp = await fetch(wrapMirror(`${GITHUB_META_URL}${force ? `?t=${now}` : ''}`), { signal: AbortSignal.timeout(8000) });
       if (resp.ok) {
         const meta = await resp.json();
         const latestVersion = String(meta.version || '').replace(/^v/i, '').trim();
         if (latestVersion) {
           data = {
             ok: true,
-            source: 'raw-meta',
+            source: mirror ? 'mirror-meta' : 'raw-meta',
             currentVersion: cur,
             latestVersion,
             hasUpdate: compareSemver(cur, latestVersion) < 0,
             htmlUrl: meta.htmlUrl || GITHUB_RELEASES_URL,
             notes: String(meta.notes || '').slice(0, 1200),
             publishedAt: meta.publishedAt || '',
-            apkAsset: meta.apkAsset || null,
-            winAsset: meta.winAsset || null,
+            apkAsset: meta.apkAsset ? { ...meta.apkAsset, url: wrapMirror(meta.apkAsset.url) } : null,
+            winAsset: meta.winAsset ? { ...meta.winAsset, url: wrapMirror(meta.winAsset.url) } : null,
           };
           loaded = true;
         }
@@ -78,28 +89,56 @@ export async function checkForUpdate({ force = false, store = null, isLocalServe
     } catch { /* fallback to GitHub API */ }
 
     if (!loaded) {
-      const resp = await fetch(GITHUB_LATEST_API, {
-        headers: { Accept: 'application/vnd.github+json' },
-        signal: AbortSignal.timeout(9000),
-      });
-      if (!resp.ok) throw new Error(resp.status === 403 ? '检查更新暂时受限，请稍后再试' : `检查更新失败 (HTTP ${resp.status})`);
-      const rel = await resp.json();
-      const latestVersion = String(rel.tag_name || '').replace(/^v/i, '').trim();
-      const assets = Array.isArray(rel.assets) ? rel.assets : [];
-      const apk = assets.find((a) => /\.apk$/i.test(a.name || ''));
-      const win = assets.find((a) => /windows.*\.zip$/i.test(a.name || ''));
-      data = {
-        ok: true,
-        source: 'github-api',
-        currentVersion: cur,
-        latestVersion,
-        hasUpdate: compareSemver(cur, latestVersion) < 0,
-        htmlUrl: rel.html_url || GITHUB_RELEASES_URL,
-        notes: String(rel.body || '').slice(0, 1200),
-        publishedAt: rel.published_at || '',
-        apkAsset: apk ? { name: apk.name, url: apk.browser_download_url, size: Number(apk.size || 0) } : null,
-        winAsset: win ? { name: win.name, url: win.browser_download_url, size: Number(win.size || 0) } : null,
-      };
+      try {
+        const resp = await fetch(wrapMirror(GITHUB_LATEST_API), {
+          headers: { Accept: 'application/vnd.github+json' },
+          signal: AbortSignal.timeout(9000),
+        });
+        if (!resp.ok) throw new Error(resp.status === 403 ? '检查更新暂时受限，请稍后再试' : `检查更新失败 (HTTP ${resp.status})`);
+        const rel = await resp.json();
+        const latestVersion = String(rel.tag_name || '').replace(/^v/i, '').trim();
+        const assets = Array.isArray(rel.assets) ? rel.assets : [];
+        const apk = assets.find((a) => /\.apk$/i.test(a.name || ''));
+        const win = assets.find((a) => /windows.*\.zip$/i.test(a.name || ''));
+        data = {
+          ok: true,
+          source: mirror ? 'mirror-api' : 'github-api',
+          currentVersion: cur,
+          latestVersion,
+          hasUpdate: compareSemver(cur, latestVersion) < 0,
+          htmlUrl: rel.html_url || GITHUB_RELEASES_URL,
+          notes: String(rel.body || '').slice(0, 1200),
+          publishedAt: rel.published_at || '',
+          apkAsset: apk ? { name: apk.name, url: wrapMirror(apk.browser_download_url), size: Number(apk.size || 0) } : null,
+          winAsset: win ? { name: win.name, url: wrapMirror(win.browser_download_url), size: Number(win.size || 0) } : null,
+        };
+        loaded = true;
+      } catch (apiErr) {
+        // LAN PC relay fallback (works in mainland China with zero internet access!)
+        const lanBase = String(store?.settings?.syncServerUrl || '').trim().replace(/\/+$/, '');
+        if (lanBase && isApkMode()) {
+          try {
+            const lr = await fetch(`${lanBase}/api/lan-apk-info`, { signal: AbortSignal.timeout(3500) });
+            const lj = await lr.json().catch(() => null);
+            if (lr.ok && lj?.ok && lj.version) {
+              data = {
+                ok: true,
+                source: 'lan-pc',
+                currentVersion: cur,
+                latestVersion: lj.version,
+                hasUpdate: compareSemver(cur, lj.version) < 0,
+                htmlUrl: GITHUB_RELEASES_URL,
+                notes: '来自同一 Wi-Fi 下的电脑端缓存安装包（免代理极速局域网更新）。',
+                publishedAt: '',
+                apkAsset: { name: `mojian-v${lj.version}.apk`, url: `${lanBase}/download/mojian.apk`, size: Number(lj.size || 0) },
+                winAsset: null,
+              };
+              loaded = true;
+            }
+          } catch { /* ignore LAN miss */ }
+        }
+        if (!loaded) throw apiErr;
+      }
     }
   }
 
@@ -148,6 +187,7 @@ export function openUpdateDialog(info, { store, toast }) {
     const dlUrl = (!apk && info.winAsset?.url) ? info.winAsset.url : (info.apkAsset?.url || info.htmlUrl);
     const dlLbl = (!apk && info.winAsset?.url) ? '下载 Windows 包' : '下载新版 APK';
     footerHtml = `<button type="button" class="btn-secondary" id="updSkipBtn" style="margin-inline-end:auto;">忽略此版</button>
+      ${(!apk && info.apkAsset?.url && (globalThis.location.hostname === '127.0.0.1' || globalThis.location.hostname === 'localhost')) ? `<button type="button" class="btn-secondary" id="updCacheLanBtn">缓存给手机局域网更新</button>` : ''}
       <a class="btn-secondary" href="${escapeHtml(info.htmlUrl || GITHUB_RELEASES_URL)}" target="_blank" rel="noopener">查看说明</a>
       <a class="btn-primary" href="${escapeHtml(dlUrl)}" target="_blank" rel="noopener">${dlLbl}</a>`;
   }
@@ -157,6 +197,24 @@ export function openUpdateDialog(info, { store, toast }) {
     bodyHtml,
     footerHtml,
     onMount: (form, dlg) => {
+      $('#updCacheLanBtn', form)?.addEventListener('click', async (ev) => {
+        const b = ev.currentTarget;
+        b.disabled = true; b.textContent = '缓存中…';
+        try {
+          const r = await fetch('/api/cache-latest-apk', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ url: info.apkAsset.url, version: info.latestVersion, allowMirror: Boolean(mirrorActiveHint(store)) }),
+          });
+          const j = await r.json();
+          if (!r.ok || !j.ok) throw new Error(j.error || '缓存失败');
+          b.textContent = '已缓存到电脑';
+          toast(`已缓存 v${j.version} APK，手机同 Wi-Fi 点检查更新可直连`);
+        } catch (err) {
+          b.disabled = false; b.textContent = '重试缓存';
+          toast(err.message);
+        }
+      });
       $('#updSkipBtn', form)?.addEventListener('click', () => {
         store.updateSettings({ skippedUpdateVersion: info.latestVersion });
         toast(`已忽略 v${info.latestVersion}`);

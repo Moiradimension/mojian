@@ -953,13 +953,35 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public String getDiagnosticInfo() {
+            try {
+                PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+                long code = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P ? pi.getLongVersionCode() : pi.versionCode;
+                String wvInfo = "";
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    PackageInfo wv = WebView.getCurrentWebViewPackage();
+                    if (wv != null) wvInfo = wv.packageName + " " + wv.versionName;
+                }
+                return "{\"versionName\":" + jsQuote(pi.versionName)
+                        + ",\"versionCode\":" + code
+                        + ",\"manufacturer\":" + jsQuote(Build.MANUFACTURER)
+                        + ",\"model\":" + jsQuote(Build.MODEL)
+                        + ",\"release\":" + jsQuote(Build.VERSION.RELEASE)
+                        + ",\"sdk\":" + Build.VERSION.SDK_INT
+                        + ",\"webview\":" + jsQuote(wvInfo) + "}";
+            } catch (Exception e) {
+                return "{}";
+            }
+        }
+
+        @JavascriptInterface
         public String getAppVersion() {
             try {
                 PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
                 long code = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P ? pi.getLongVersionCode() : pi.versionCode;
                 return "{\"version\":" + jsQuote(pi.versionName) + ",\"versionCode\":" + code + "}";
             } catch (Exception e) {
-                return "{\"version\":\"1.5.3\",\"versionCode\":29}";
+                return "{\"version\":\"1.6.0\",\"versionCode\":30}";
             }
         }
 
@@ -996,11 +1018,27 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static boolean isPrivateLanHost(String h) {
+        if (h == null) return false;
+        if ("localhost".equals(h) || "127.0.0.1".equals(h)) return true;
+        if (h.startsWith("192.168.") || h.startsWith("10.")) return true;
+        if (h.startsWith("172.")) {
+            String[] p = h.split("\\.");
+            if (p.length >= 2) {
+                try { int n = Integer.parseInt(p[1]); return n >= 16 && n <= 31; } catch (Exception ignored) {}
+            }
+        }
+        return false;
+    }
+
     private static boolean isAllowedUpdateUrl(String urlStr) {
         try {
             URL u = new URL(urlStr);
-            if (!"https".equalsIgnoreCase(u.getProtocol())) return false;
             String h = u.getHost() == null ? "" : u.getHost().toLowerCase(Locale.US);
+            if ("http".equalsIgnoreCase(u.getProtocol()) && isPrivateLanHost(h) && urlStr.contains("/download/mojian.apk")) {
+                return true;
+            }
+            if (!"https".equalsIgnoreCase(u.getProtocol())) return false;
             return "github.com".equals(h) || "api.github.com".equals(h) || h.endsWith(".githubusercontent.com");
         } catch (Exception e) {
             return false;

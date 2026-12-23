@@ -1,5 +1,5 @@
 // Offline-first app shell Service Worker for 墨笺 MR-001 v3
-const CACHE_NAME = 'mojian-shell-v33';
+const CACHE_NAME = 'mojian-shell-v35';
 const SHELL_FILES = [
   '/',
   '/index.html',
@@ -16,6 +16,10 @@ const SHELL_FILES = [
   '/js/sync.js',
   '/js/constants.js',
   '/js/covers.js',
+  '/js/cover-editor.js',
+  '/js/punct-editor.js',
+  '/js/diag.js',
+  '/js/stats.js',
   '/js/modals.js',
   '/js/undo.js',
   '/js/updater.js',

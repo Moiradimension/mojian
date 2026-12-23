@@ -1,11 +1,12 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Net;
 using System.Text;
-using System.Text.RegularExpressions;
 using System.Threading;
+using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -121,34 +122,45 @@ namespace MoJianDesktop
             }
         }
 
+        private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
+
+        private static string GetDictStr(Dictionary<string, object> d, string key, string fallback = "")
+        {
+            object v;
+            if (d != null && d.TryGetValue(key, out v) && v != null) return Convert.ToString(v);
+            return fallback;
+        }
+
         private static void WatchIncomingBeams()
         {
             while (!_exiting)
             {
                 try
                 {
-                    string json = HttpGet(BaseUrl + "/api/desktop-status", 1500);
-                    if (!string.IsNullOrEmpty(json) && json.Contains("\"ok\":true"))
+                    string raw = HttpGet(BaseUrl + "/api/desktop-status", 1500);
+                    if (!string.IsNullOrEmpty(raw))
                     {
-                        var mId = Regex.Match(json, "\"latestBeamId\"\\s*:\\s*\"([^\"]*)\"");
-                        var mDevId = Regex.Match(json, "\"latestBeamDeviceId\"\\s*:\\s*\"([^\"]*)\"");
-                        var mDev = Regex.Match(json, "\"latestBeamDevice\"\\s*:\\s*\"([^\"]*)\"");
-                        var mTxt = Regex.Match(json, "\"latestBeamText\"\\s*:\\s*\"((?:\\\\.|[^\"])*)\"");
-                        string id = mId.Success ? mId.Groups[1].Value : "";
-                        string devId = mDevId.Success ? mDevId.Groups[1].Value : "";
-                        string dev = mDev.Success ? mDev.Groups[1].Value : "手机";
-                        string txt = mTxt.Success ? UnescapeJson(mTxt.Groups[1].Value) : "";
-                        if (_lastBeamId == null)
+                        var dict = Json.Deserialize<Dictionary<string, object>>(raw);
+                        object okVal;
+                        bool isOk = dict != null && dict.TryGetValue("ok", out okVal) && okVal is bool && (bool)okVal;
+                        if (isOk)
                         {
-                            _lastBeamId = id; // seed initial state without spamming on launch
-                        }
-                        else if (!string.IsNullOrEmpty(id) && id != _lastBeamId)
-                        {
-                            _lastBeamId = id;
-                            if (!string.Equals(devId, "desktop-tray", StringComparison.OrdinalIgnoreCase))
+                            string id = GetDictStr(dict, "latestBeamId");
+                            string devId = GetDictStr(dict, "latestBeamDeviceId");
+                            string dev = GetDictStr(dict, "latestBeamDevice", "手机");
+                            string txt = GetDictStr(dict, "latestBeamText").Replace("\r", "").Replace("\n", " ");
+                            if (_lastBeamId == null)
                             {
-                                string preview = txt.Length > 48 ? txt.Substring(0, 48) + "…" : txt;
-                                ShowTip("收到快传 · " + dev, preview);
+                                _lastBeamId = id; // seed initial state without spamming on launch
+                            }
+                            else if (!string.IsNullOrEmpty(id) && id != _lastBeamId)
+                            {
+                                _lastBeamId = id;
+                                if (!string.Equals(devId, "desktop-tray", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    string preview = txt.Length > 48 ? txt.Substring(0, 48) + "…" : txt;
+                                    ShowTip("收到快传 · " + dev, preview);
+                                }
                             }
                         }
                     }
@@ -156,12 +168,6 @@ namespace MoJianDesktop
                 catch { /* ignore transient offline ticks */ }
                 for (int i = 0; i < 10 && !_exiting; i++) Thread.Sleep(500);
             }
-        }
-
-        private static string UnescapeJson(string s)
-        {
-            if (string.IsNullOrEmpty(s)) return "";
-            return s.Replace("\\n", " ").Replace("\\r", "").Replace("\\t", " ").Replace("\\\"", "\"").Replace("\\\\", "\\");
         }
 
         private static void SetupTray()
@@ -184,6 +190,7 @@ namespace MoJianDesktop
             menu.Items.Add(new ToolStripMenuItem("发送剪贴板到手机快传", null, (s, e) => SendClipboardBeam()));
             menu.Items.Add(new ToolStripMenuItem("复制手机连接地址与 PIN", null, (s, e) => CopyLanConnectInfo()));
             menu.Items.Add(new ToolStripMenuItem("打开文稿镜像目录 (TXT)", null, (s, e) => OpenMirrorFolder()));
+            menu.Items.Add(new ToolStripMenuItem("检查桌面更新", null, (s, e) => CheckDesktopUpdate()));
             menu.Items.Add(new ToolStripSeparator());
             _autostartItem = new ToolStripMenuItem("开机自动静默同步", null, (s, e) => ToggleAutostart());
             _autostartItem.Checked = IsAutostartEnabled();
@@ -244,8 +251,13 @@ namespace MoJianDesktop
                     ShowTip("剪贴板为空", "先在电脑上复制文字或链接，再点「发送剪贴板到手机快传」。");
                     return;
                 }
-                string payload = "{\"text\":" + JsonQuote(text) + ",\"deviceLabel\":" + JsonQuote(Environment.MachineName + " · 电脑托盘") + "}";
-                HttpPostJson(BaseUrl + "/api/beam", payload);
+                var body = new Dictionary<string, object>
+                {
+                    { "text", text },
+                    { "deviceLabel", Environment.MachineName + " · 电脑托盘" },
+                    { "deviceId", "desktop-tray" },
+                };
+                HttpPostJson(BaseUrl + "/api/beam", Json.Serialize(body));
                 string preview = text.Length > 36 ? text.Substring(0, 36) + "…" : text;
                 ShowTip("已发送至手机快传板", preview);
             }
@@ -259,11 +271,21 @@ namespace MoJianDesktop
         {
             try
             {
-                string json = HttpGet(BaseUrl + "/api/info", 2000);
-                var mUrl = Regex.Match(json, "\"url\"\\s*:\\s*\"([^\"]+)\"");
-                var mPin = Regex.Match(json, "\"pairPin\"\\s*:\\s*\"([^\"]+)\"");
-                string url = mUrl.Success ? mUrl.Groups[1].Value : BaseUrl;
-                string pin = mPin.Success ? mPin.Groups[1].Value : "----";
+                string raw = HttpGet(BaseUrl + "/api/info", 2000);
+                var dict = Json.Deserialize<Dictionary<string, object>>(raw);
+                string url = BaseUrl;
+                object lanObj;
+                if (dict != null && dict.TryGetValue("lanUrls", out lanObj))
+                {
+                    var arr = lanObj as System.Collections.ArrayList;
+                    if (arr != null && arr.Count > 0)
+                    {
+                        var first = arr[0] as Dictionary<string, object>;
+                        string u = GetDictStr(first, "url");
+                        if (!string.IsNullOrEmpty(u)) url = u;
+                    }
+                }
+                string pin = GetDictStr(dict, "pairPin", "----");
                 string text = url + "  (PIN: " + pin + ")";
                 Clipboard.SetText(text);
                 ShowTip("已复制手机连接信息", text);
@@ -272,6 +294,36 @@ namespace MoJianDesktop
             {
                 ShowTip("获取连接信息失败", ex.Message);
             }
+        }
+
+        private static void CheckDesktopUpdate()
+        {
+            new Thread(() =>
+            {
+                try
+                {
+                    string raw = HttpGet(BaseUrl + "/api/check-update?force=1", 9000);
+                    var dict = Json.Deserialize<Dictionary<string, object>>(raw);
+                    object huObj;
+                    bool hasUpdate = dict != null && dict.TryGetValue("hasUpdate", out huObj) && huObj is bool && (bool)huObj;
+                    string cur = GetDictStr(dict, "currentVersion", "?");
+                    string latest = GetDictStr(dict, "latestVersion", cur);
+                    string htmlUrl = GetDictStr(dict, "htmlUrl", "https://github.com/Moiradimension/mojian/releases/latest");
+                    if (hasUpdate)
+                    {
+                        ShowTip("发现新版本 v" + latest, "当前 v" + cur + "，正在打开下载页面…");
+                        Process.Start(new ProcessStartInfo(htmlUrl) { UseShellExecute = true });
+                    }
+                    else
+                    {
+                        ShowTip("已是最新版本", "当前桌面端 v" + cur + "。");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    ShowTip("检查更新失败", ex.Message);
+                }
+            }) { IsBackground = true }.Start();
         }
 
         private static void OpenMirrorFolder()
@@ -393,32 +445,6 @@ namespace MoJianDesktop
             req.ContentLength = data.Length;
             using (var os = req.GetRequestStream()) os.Write(data, 0, data.Length);
             using (var resp = (HttpWebResponse)req.GetResponse()) { /* drain */ }
-        }
-
-        private static string JsonQuote(string s)
-        {
-            if (s == null) return "\"\"";
-            var sb = new StringBuilder(s.Length + 4);
-            sb.Append('"');
-            foreach (char c in s)
-            {
-                switch (c)
-                {
-                    case '"': sb.Append("\\\""); break;
-                    case '\\': sb.Append("\\\\"); break;
-                    case '\b': sb.Append("\\b"); break;
-                    case '\f': sb.Append("\\f"); break;
-                    case '\n': sb.Append("\\n"); break;
-                    case '\r': sb.Append("\\r"); break;
-                    case '\t': sb.Append("\\t"); break;
-                    default:
-                        if (c < ' ') sb.AppendFormat("\\u{0:x4}", (int)c);
-                        else sb.Append(c);
-                        break;
-                }
-            }
-            sb.Append('"');
-            return sb.ToString();
         }
 
         private static string FindNodeExe()

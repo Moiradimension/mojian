@@ -49,6 +49,15 @@ export function renderSyncView(ctx) {
     <div class="page-inner">
       <section class="sync-block">
         <h2><span class="led-dot" data-status="${escapeHtml(sync.status)}"></span> 同步状态 · ${escapeHtml(syncStatusCode(sync.status))}</h2>
+        ${(() => {
+          const u = String(s.syncServerUrl || '').trim();
+          const m = u.match(/^http:\/\/([^/:]+)/i);
+          if (!m) return '';
+          const h = m[1];
+          const isPriv = h === 'localhost' || h === '127.0.0.1' || h.startsWith('192.168.') || h.startsWith('10.') || /^172\.(1[6-9]|2\d|3[01])\./.test(h);
+          if (isPriv) return '';
+          return `<div class="inline-banner" style="margin:0.35rem 0 0.55rem;"><span>当前局域网同步地址非私网 IP 且为明文 HTTP；在公共 Wi-Fi 下建议改用 WebDAV 端到端加密。</span></div>`;
+        })()}
         <p class="muted-note">
           设备：<strong>${escapeHtml(s.deviceName || '本机')}</strong> · 待传：<span class="mono">${store.dirtyCount()}</span>
           · 上次同步：${store.state.lastSyncAt ? formatRelativeTime(store.state.lastSyncAt) : '未同步'}
@@ -223,6 +232,7 @@ export function renderSyncView(ctx) {
           <button type="button" class="btn-secondary" id="exportEncBackupBtn">加密归档 (.MJENC)</button>
           <button type="button" class="btn-secondary" id="importBackupBtn">导入文件</button>
           <button type="button" class="btn-secondary" id="integrityCheckBtn">完整性自检</button>
+          ${isLocalServer ? `<button type="button" class="btn-secondary" id="openServerBackupsBtn">历史自动备份</button>` : ''}
           ${info ? `<button type="button" class="btn-secondary" id="refreshMirrorBtn">刷新 TXT 镜像</button>` : ''}
         </div>
       </section>
@@ -457,6 +467,40 @@ export function renderSyncView(ctx) {
     });
   });
   $('#importBackupBtn')?.addEventListener('click', () => $('#importFileInput').click());
+  $('#openServerBackupsBtn')?.addEventListener('click', async () => {
+    try {
+      const r = await fetch('/api/backups');
+      const j = await r.json();
+      if (!r.ok || !j.ok) throw new Error(j.error || '读取失败');
+      const list = j.backups || [];
+      openModal({
+        title: '电脑端历史自动备份',
+        bodyHtml: `<p class="muted-note" style="margin-top:0;">每天自动留档一份（最多保留 30 份）。恢复前会自动额外留存一份当前状态快照。</p>
+          <div style="max-height:42dvh;overflow-y:auto;">
+            ${list.length ? list.map((it) => `<div class="setting-row">
+              <div><strong class="mono" style="font-size:0.8rem;">${escapeHtml(it.name)}</strong><div class="muted-note" style="margin:0;font-size:0.72rem;">${(it.size / 1024).toFixed(1)} KB · ${formatRelativeTime(it.mtime)}</div></div>
+              <button type="button" class="mini-btn" data-restore-srvbk="${escapeHtml(it.name)}">恢复</button>
+            </div>`).join('') : `<p class="muted-note">暂无历史备份文件。</p>`}
+          </div>`,
+        footerHtml: `<button type="submit" value="cancel" class="btn-secondary">关闭</button>`,
+        onMount: (form, dlg) => {
+          $$('[data-restore-srvbk]', form).forEach((btn) => btn.addEventListener('click', async () => {
+            const name = btn.dataset.restoreSrvbk;
+            if (!await confirmModal('恢复历史备份', `确定将电脑端书库恢复到 ${name} 吗？（当前状态会先留档）`, '恢复', true)) return;
+            const rr = await fetch('/api/backups/restore', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ name }),
+            });
+            const rj = await rr.json();
+            if (!rr.ok || !rj.ok) { toast(rj.error || '恢复失败'); return; }
+            await sync.syncNow({ manual: true });
+            toast('已恢复历史备份并同步');
+            dlg.close(); rerender(); renderSidebarTree();
+          }));
+        },
+      });
+    } catch (err) { toast(`无法读取备份：${err.message}`); }
+  });
   $('#refreshMirrorBtn')?.addEventListener('click', async () => {
     try { const r = await sync.triggerMirror(); toast(`已镜像 ${r.fileCount} 份 TXT`); } catch (err) { toast(err.message); }
   });

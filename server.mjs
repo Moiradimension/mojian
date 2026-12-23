@@ -1198,9 +1198,11 @@ const server = http.createServer(async (req, res) => {
 
   const json = (status, data) => sendJson(res, status, data, req);
 
-  // Direct LAN APK download (supports both GET and HEAD)
+  // Direct LAN APK download (supports GET and HEAD, serves local build or cached release APK)
   if (pathname === '/download/mojian.apk' && (req.method === 'GET' || req.method === 'HEAD')) {
-    const apkPath = path.join(__dirname, '墨笺-MR001.apk');
+    const cachedApk = path.join(DATA_DIR, 'cached-latest.apk');
+    const localApk = path.join(__dirname, '墨笺-MR001.apk');
+    const apkPath = fs.existsSync(cachedApk) ? cachedApk : localApk;
     if (!fs.existsSync(apkPath)) {
       res.writeHead(404);
       res.end('APK not built yet');
@@ -1218,6 +1220,95 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // LAN APK relay metadata (no auth secrets, lets same-Wi-Fi phones check PC APK version)
+  if (pathname === '/api/lan-apk-info' && req.method === 'GET') {
+    const cachedMetaPath = path.join(DATA_DIR, 'cached-latest.json');
+    const cachedApk = path.join(DATA_DIR, 'cached-latest.apk');
+    const localApk = path.join(__dirname, '墨笺-MR001.apk');
+    if (fs.existsSync(cachedApk) && fs.existsSync(cachedMetaPath)) {
+      const m = readJson(cachedMetaPath, null);
+      if (m?.version) return json(200, { ok: true, version: m.version, size: fs.statSync(cachedApk).size, source: 'cached-release' });
+    }
+    if (fs.existsSync(localApk)) {
+      return json(200, { ok: true, version: APP_VERSION, size: fs.statSync(localApk).size, source: 'local-build' });
+    }
+    return json(200, { ok: false });
+  }
+
+  // Loopback-only: cache latest GitHub APK on PC so phones on same Wi-Fi can update via LAN
+  if (pathname === '/api/cache-latest-apk' && req.method === 'POST') {
+    if (!isStrictLoopback(req)) return json(403, { ok: false, error: '仅限本机访问' });
+    try {
+      const body = await readBody(req).catch(() => ({}));
+      const urlStr = String(body.url || '').trim();
+      const ver = String(body.version || '').trim();
+      if (!urlStr || !ver) return json(400, { ok: false, error: '缺少下载参数' });
+      const u = new URL(urlStr);
+      const allowedHost = u.protocol === 'https:' && (u.hostname === 'github.com' || u.hostname.endsWith('.githubusercontent.com') || body.allowMirror === true);
+      if (!allowedHost) return json(400, { ok: false, error: '不支持的下载源' });
+      const resp = await fetch(urlStr, { signal: AbortSignal.timeout(90000) });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const buf = Buffer.from(await resp.arrayBuffer());
+      if (buf.length < 100000 || buf[0] !== 0x50 || buf[1] !== 0x4b) throw new Error('安装包校验失败');
+      ensureDir(DATA_DIR);
+      const tmp = path.join(DATA_DIR, 'cached-latest.apk.part');
+      const dst = path.join(DATA_DIR, 'cached-latest.apk');
+      fs.writeFileSync(tmp, buf);
+      fs.renameSync(tmp, dst);
+      atomicWrite(path.join(DATA_DIR, 'cached-latest.json'), JSON.stringify({ version: ver, size: buf.length, at: Date.now() }));
+      return json(200, { ok: true, version: ver, size: buf.length });
+    } catch (err) {
+      return json(502, { ok: false, error: `缓存安装包失败：${err.message}` });
+    }
+  }
+
+  // Loopback-only automatic daily backup list & safe one-click restore
+  if (pathname === '/api/backups' && req.method === 'GET') {
+    if (!isStrictLoopback(req)) return json(403, { ok: false, error: '仅限本机访问' });
+    try {
+      const files = fs.readdirSync(BACKUP_DIR)
+        .filter((f) => /^store-[\w-]+\.json$/.test(f))
+        .sort()
+        .reverse()
+        .map((f) => {
+          const st = fs.statSync(path.join(BACKUP_DIR, f));
+          return { name: f, size: st.size, mtime: st.mtimeMs };
+        });
+      return json(200, { ok: true, backups: files });
+    } catch (err) {
+      return json(500, { ok: false, error: err.message });
+    }
+  }
+
+  if (pathname === '/api/backups/restore' && req.method === 'POST') {
+    if (!isStrictLoopback(req)) return json(403, { ok: false, error: '仅限本机访问' });
+    try {
+      const body = await readBody(req);
+      const name = String(body.name || '').trim();
+      if (!/^store-[\w-]+\.json$/.test(name)) return json(400, { ok: false, error: '非法备份文件名' });
+      const target = path.join(BACKUP_DIR, name);
+      if (!fs.existsSync(target)) return json(404, { ok: false, error: '备份文件不存在' });
+      const backupData = JSON.parse(fs.readFileSync(target, 'utf8'));
+      if (!backupData || !backupData.books || !backupData.entries) return json(400, { ok: false, error: '备份内容损坏' });
+      // Save safety snapshot before overwriting store
+      atomicWrite(path.join(BACKUP_DIR, `store-prerestore-${Date.now()}.json`), JSON.stringify(store));
+      const nextSeq = Math.max(Number(store.globalSeq || 0), Number(backupData.globalSeq || 0)) + 1;
+      store = { ...backupData, globalSeq: nextSeq };
+      persistStoreImmediate();
+      syncMirrorToDisk();
+      broadcastEvent('sync-update', {
+        globalSeq: store.globalSeq,
+        fromDeviceId: 'backup-restore',
+        fromDeviceLabel: '备份恢复',
+        conflictCount: 0,
+        ts: Date.now(),
+      });
+      return json(200, { ok: true, globalSeq: store.globalSeq, books: Object.keys(store.books || {}).length, entries: Object.keys(store.entries || {}).length });
+    } catch (err) {
+      return json(500, { ok: false, error: err.message });
+    }
+  }
+
   // Health / discovery (no sensitive secrets)
   if (pathname === '/api/ping' && req.method === 'GET') {
     const authed = isAuthorized(req, urlObj);
@@ -1231,25 +1322,28 @@ const server = http.createServer(async (req, res) => {
     });
   }
 
-  // Loopback-only GitHub Release update checker (cached 6h; rate-limit-safe fallback chain)
+  // Loopback-only GitHub Release update checker (cached 6h; rate-limit-safe fallback chain + optional HTTPS mirror)
   if (pathname === '/api/check-update' && req.method === 'GET') {
     if (!isStrictLoopback(req)) return json(403, { ok: false, error: '仅限本机访问' });
     const force = urlObj.searchParams.get('force') === '1';
+    const rawMirror = String(urlObj.searchParams.get('mirror') || '').trim().replace(/\/+$/, '');
+    const mirror = /^https:\/\/[a-z0-9.-]+/i.test(rawMirror) ? rawMirror : '';
+    const wrapUrl = (u) => (mirror && u && u.startsWith('https://')) ? `${mirror}/${u}` : u;
     const now = Date.now();
-    if (!force && updateCache.data && now - updateCache.at < 6 * 3600 * 1000) {
+    if (!force && !mirror && updateCache.data && now - updateCache.at < 6 * 3600 * 1000) {
       return json(200, { ...updateCache.data, cached: true });
     }
     const buildPayload = ({ latestVersion, htmlUrl, notes, publishedAt, apkAsset, winAsset, source }) => ({
       ok: true,
-      source,
+      source: mirror ? `mirror:${source}` : source,
       currentVersion: APP_VERSION,
       latestVersion,
       hasUpdate: compareSemverSimple(APP_VERSION, latestVersion) < 0,
       htmlUrl: htmlUrl || 'https://github.com/Moiradimension/mojian/releases/latest',
       notes: String(notes || '').slice(0, 1200),
       publishedAt: publishedAt || '',
-      apkAsset: apkAsset || null,
-      winAsset: winAsset || null,
+      apkAsset: apkAsset ? { ...apkAsset, url: wrapUrl(apkAsset.url) } : null,
+      winAsset: winAsset ? { ...winAsset, url: wrapUrl(winAsset.url) } : null,
     });
     const errors = [];
     // 1) Try GitHub Releases API (richest metadata; may hit 60/hr unauth IP rate limit)
@@ -1276,14 +1370,15 @@ const server = http.createServer(async (req, res) => {
         apkAsset: apk ? { name: apk.name, url: apk.browser_download_url, size: Number(apk.size || 0) } : null,
         winAsset: win ? { name: win.name, url: win.browser_download_url, size: Number(win.size || 0) } : null,
       });
-      updateCache = { at: now, data: payload };
+      if (!mirror) updateCache = { at: now, data: payload };
       return json(200, payload);
     } catch (err) {
       errors.push(`api:${err.message}`);
     }
-    // 2) Fallback: zero-rate-limit raw release.json on main
+    // 2) Fallback: zero-rate-limit raw release.json on main (supports optional mirror prefix)
     try {
-      const resp = await fetch(`https://raw.githubusercontent.com/Moiradimension/mojian/main/release.json${force ? `?t=${now}` : ''}`, {
+      const metaUrl = wrapUrl(`https://raw.githubusercontent.com/Moiradimension/mojian/main/release.json${force ? `?t=${now}` : ''}`);
+      const resp = await fetch(metaUrl, {
         headers: { 'User-Agent': `Mojian-Desktop/${APP_VERSION}` },
         signal: AbortSignal.timeout(6000),
       });
@@ -1300,7 +1395,7 @@ const server = http.createServer(async (req, res) => {
         apkAsset: meta.apkAsset,
         winAsset: meta.winAsset,
       });
-      updateCache = { at: now, data: payload };
+      if (!mirror) updateCache = { at: now, data: payload };
       return json(200, payload);
     } catch (err) {
       errors.push(`meta:${err.message}`);

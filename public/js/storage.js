@@ -39,6 +39,10 @@ const DEFAULT_SETTINGS = {
   showChapterTarget: true,
   chapterTargetMin: 2000,
   chapterTargetMax: 4000,
+  defaultAuthor: '',
+  customPunct: [],        // user-added punctuation items e.g. [{ label:'『』', insert:'『', pairClose:'』' }]
+  quickWords: [],         // user-added quick-insert character names / terms
+  updateMirrorUrl: '',    // optional proxy/mirror URL prefix for mainland China
   autoSync: true,
   haptics: true,
   milestoneToast: true,
@@ -467,10 +471,29 @@ export class LocalStore {
   listBooks() {
     return Object.values(this.state.books)
       .filter((b) => !b.deletedAt && !b.purged)
-      .sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || (a.createdAt ?? 0) - (b.createdAt ?? 0));
+      .sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (a.order ?? 0) - (b.order ?? 0) || (a.createdAt ?? 0) - (b.createdAt ?? 0));
   }
 
-  createBook({ title, subtitle = '', author = '', genre = '通用', targetWords = 100000, locked = false, cover = null }) {
+  moveBookOrder(bookId, delta) {
+    const list = this.listBooks();
+    const idx = list.findIndex((b) => b.id === bookId);
+    const next = idx + delta;
+    if (idx < 0 || next < 0 || next >= list.length) return false;
+    const [item] = list.splice(idx, 1);
+    list.splice(next, 0, item);
+    const now = Date.now();
+    list.forEach((b, i) => {
+      if (b.order !== i) {
+        b.order = i;
+        b.updatedAt = now;
+        b.rev = (b.rev || 1) + 1;
+        this.markDirty('books', b.id);
+      }
+    });
+    return true;
+  }
+
+  createBook({ title, subtitle = '', author = '', genre = '通用', targetWords = 100000, locked = false, cover = null, bookStatus = 'serial', pinned = false }) {
     const now = Date.now();
     const id = uid('book');
     const book = {
@@ -481,6 +504,8 @@ export class LocalStore {
       genre,
       targetWords: Number(targetWords) || 100000,
       locked: Boolean(locked),
+      pinned: Boolean(pinned),
+      bookStatus: ['serial', 'done', 'paused'].includes(bookStatus) ? bookStatus : 'serial',
       cover: cover && typeof cover === 'object' ? { ...cover } : null,
       order: this.listBooks().length,
       createdAt: now,
@@ -1163,12 +1188,16 @@ export class LocalStore {
       bookDailyStats: this.state.bookDailyStats,
       settings: {
         ignoreWords: Array.isArray(s.ignoreWords) ? s.ignoreWords : [],
+        defaultAuthor: s.defaultAuthor || '',
+        customPunct: Array.isArray(s.customPunct) ? s.customPunct : [],
+        quickWords: Array.isArray(s.quickWords) ? s.quickWords : [],
         dailyGoal: s.dailyGoal,
         showChapterTarget: s.showChapterTarget,
         chapterTargetMin: s.chapterTargetMin,
         chapterTargetMax: s.chapterTargetMax,
         punctPreset: s.punctPreset,
         milestoneToast: s.milestoneToast,
+        updateMirrorUrl: /^https:\/\//i.test(String(s.updateMirrorUrl || '')) ? String(s.updateMirrorUrl) : '',
       },
     };
   }
@@ -1251,6 +1280,22 @@ export class LocalStore {
       if (Array.isArray(data.settings.ignoreWords) && data.settings.ignoreWords.length) {
         const curIw = Array.isArray(this.state.settings.ignoreWords) ? this.state.settings.ignoreWords : [];
         this.state.settings.ignoreWords = Array.from(new Set([...curIw, ...data.settings.ignoreWords]));
+        this.queuePersist('meta');
+      }
+      if (!this.state.settings.defaultAuthor && data.settings.defaultAuthor) {
+        this.state.settings.defaultAuthor = String(data.settings.defaultAuthor).slice(0, 32);
+        this.queuePersist('meta');
+      }
+      if ((!this.state.settings.customPunct || !this.state.settings.customPunct.length) && Array.isArray(data.settings.customPunct) && data.settings.customPunct.length) {
+        this.state.settings.customPunct = data.settings.customPunct.slice(0, 12);
+        this.queuePersist('meta');
+      }
+      if ((!this.state.settings.quickWords || !this.state.settings.quickWords.length) && Array.isArray(data.settings.quickWords) && data.settings.quickWords.length) {
+        this.state.settings.quickWords = data.settings.quickWords.slice(0, 12);
+        this.queuePersist('meta');
+      }
+      if (!this.state.settings.updateMirrorUrl && /^https:\/\/[a-z0-9.-]+/i.test(String(data.settings.updateMirrorUrl || ''))) {
+        this.state.settings.updateMirrorUrl = String(data.settings.updateMirrorUrl).trim();
         this.queuePersist('meta');
       }
     }

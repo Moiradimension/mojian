@@ -1,5 +1,5 @@
-// Genre-oriented book cover presets, cohesive title+author lockup, long-title balancing & EPUB 3 SVG
-// Zero external images, zero heavy blur; shared by Shelf cards, Cover Preview & EPUB 3 export.
+// Genre-oriented book cover presets, custom image covers, custom palettes,
+// cohesive title+author lockup, balanced long-title & long-author wrapping, and EPUB 3 cover renderer.
 import { escapeHtml } from './utils.js';
 
 export const COVER_CATEGORIES = [
@@ -91,6 +91,10 @@ export function getCoverPreset(id) {
   return COVER_PRESETS.find((p) => p.id === id) || COVER_PRESETS[0];
 }
 
+function validHex(v) {
+  return typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v.trim()) ? v.trim() : '';
+}
+
 export function resolveBookCover(book, fallbackIndex = 0) {
   const raw = book?.cover && typeof book.cover === 'object' ? book.cover : null;
   const fallbackId = DEFAULT_ROTATION[Math.abs(fallbackIndex) % DEFAULT_ROTATION.length];
@@ -99,16 +103,59 @@ export function resolveBookCover(book, fallbackIndex = 0) {
   const pos = validPos ? raw.pos : (raw ? 'bottom-right' : preset.defaultPos);
   const dir = raw?.dir === 'horizontal' || raw?.dir === 'vertical' ? raw.dir : preset.defaultDir;
   const showAuthor = raw?.showAuthor !== false;
-  return { presetId: preset.id, preset, pos, dir, showAuthor };
+  const showRule = raw?.showRule !== false;
+  const authorSuffix = ['', '著', '编', '绘'].includes(raw?.authorSuffix) ? raw.authorSuffix : '';
+  const customBg = validHex(raw?.customBg);
+  const customFg = validHex(raw?.customFg);
+  const customAccent = validHex(raw?.customAccent);
+  const image = typeof raw?.image === 'string' && /^data:image\/(jpeg|png|webp);base64,/i.test(raw.image) ? raw.image : '';
+  const titleBreak = typeof raw?.titleBreak === 'string' ? raw.titleBreak : '';
+  const authorBreak = typeof raw?.authorBreak === 'string' ? raw.authorBreak : '';
+  const hideOverlayText = Boolean(raw?.hideOverlayText && image);
+
+  return {
+    presetId: preset.id,
+    preset,
+    bg: customBg || preset.bg,
+    fg: customFg || preset.fg,
+    accent: customAccent || preset.accent,
+    lineHex: customBg ? 'rgba(255,255,255,0.28)' : preset.lineHex,
+    customBg,
+    customFg,
+    customAccent,
+    pos,
+    dir,
+    showAuthor,
+    showRule,
+    authorSuffix,
+    image,
+    titleBreak,
+    authorBreak,
+    hideOverlayText,
+  };
 }
 
-// Split long book titles into balanced chunks (prefers spaces / punctuation near midpoint)
+// Supports manual line break via "|" or "\n", otherwise balances near punctuation/midpoint
 export function splitBalancedLines(rawTitle, maxLines = 2, maxCharsPerLine = 7) {
-  const clean = String(rawTitle || '').replace(/\s+/g, ' ').trim();
-  if (!clean) return ['新书'];
-  if (clean.length <= maxCharsPerLine || maxLines <= 1) return [clean];
+  const source = String(rawTitle || '').replace(/\r\n?/g, '\n').trim();
+  if (!source) return ['新书'];
 
-  // Try natural delimiter split first (· / ： / ， / 空格 / —)
+  if (source.includes('|') || source.includes('\n')) {
+    const manual = source
+      .split(/[|\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, maxLines);
+    if (manual.length) {
+      return manual.map((ln) => (ln.length > maxCharsPerLine + 2 ? `${ln.slice(0, maxCharsPerLine + 1)}…` : ln));
+    }
+  }
+
+  const clean = source.replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxCharsPerLine || maxLines <= 1) return [clean];
+  // Never slice a single short-to-medium ASCII/Latin word (e.g. "LinZhou") mid-word!
+  if (/^[A-Za-z0-9_.'-]+$/.test(clean) && clean.length <= maxCharsPerLine + 5) return [clean];
+
   const mid = clean.length / 2;
   let bestIdx = -1;
   let bestDist = Infinity;
@@ -123,7 +170,7 @@ export function splitBalancedLines(rawTitle, maxLines = 2, maxCharsPerLine = 7) 
       }
     }
   }
-  const splitAt = (bestIdx > 0 && bestDist <= Math.max(3, clean.length * 0.3))
+  const splitAt = (bestIdx > 0 && bestDist <= Math.max(3, clean.length * 0.34))
     ? bestIdx
     : Math.ceil(clean.length / 2);
 
@@ -202,35 +249,65 @@ function motifSvgBody(motif, strokeColor, accentColor) {
 }
 
 export function renderBookCoverInnerHtml(book, fallbackIndex = 0, { isPreview = false } = {}) {
-  const { preset, pos, dir, showAuthor } = resolveBookCover(book, fallbackIndex);
-  const rawTitle = String(book?.title || '新书').replace(/^示例\s*[·・]\s*/, '').trim() || '新书';
-  const maxTitleChars = isPreview ? 18 : 14;
-  const displayTitle = rawTitle.length > maxTitleChars ? `${rawTitle.slice(0, maxTitleChars - 1)}…` : rawTitle;
-  const lenCls = getTitleLengthClass(displayTitle.length);
-  const authorText = showAuthor ? String(book?.author || '').trim().slice(0, isPreview ? 10 : 8) : '';
-  const svg = `<svg class="bc-motif" viewBox="0 0 100 140" preserveAspectRatio="none" aria-hidden="true">${motifSvgBody(preset.motif, preset.lineHex, preset.accent)}</svg>`;
+  const cv = resolveBookCover(book, fallbackIndex);
+  const bgHtml = cv.image
+    ? `<img class="bc-img" src="${cv.image}" alt="" aria-hidden="true" />${cv.hideOverlayText ? '' : '<span class="bc-img-scrim" aria-hidden="true"></span>'}`
+    : `<svg class="bc-motif" viewBox="0 0 100 140" preserveAspectRatio="none" aria-hidden="true">${motifSvgBody(cv.preset.motif, cv.lineHex, cv.accent)}</svg>`;
 
-  if (dir === 'vertical') {
-    const maxCols = isPreview ? 2 : 2;
+  if (cv.hideOverlayText) return bgHtml;
+
+  const baseTitle = cv.titleBreak.trim() || String(book?.title || '新书').replace(/^示例\s*[·・]\s*/, '').trim() || '新书';
+  const rawTitleLen = baseTitle.replace(/[|\n\s]+/g, '').length;
+  const maxTitleChars = isPreview ? 20 : 16;
+  const displayTitle = baseTitle.includes('|') || baseTitle.includes('\n')
+    ? baseTitle
+    : (rawTitleLen > maxTitleChars ? `${baseTitle.slice(0, maxTitleChars - 1)}…` : baseTitle);
+  const lenCls = getTitleLengthClass(rawTitleLen);
+
+  const rawAuthorBase = cv.authorBreak.trim() || String(book?.author || '').trim();
+  const fullAuthor = cv.showAuthor && rawAuthorBase
+    ? `${rawAuthorBase}${cv.authorSuffix ? ` ${cv.authorSuffix}` : ''}`
+    : '';
+  const maxAuthorChars = isPreview ? 24 : 16;
+  const authorDisplay = fullAuthor.includes('|') || fullAuthor.includes('\n')
+    ? fullAuthor
+    : (fullAuthor.length > maxAuthorChars ? `${fullAuthor.slice(0, maxAuthorChars - 1)}…` : fullAuthor);
+
+  if (cv.dir === 'vertical') {
     const colMax = isPreview ? 8 : 6;
-    const cols = splitBalancedLines(displayTitle, maxCols, colMax);
-    const leftSide = pos === 'top-left' || pos === 'bottom-left';
+    const cols = splitBalancedLines(displayTitle, 2, colMax);
+    const leftSide = cv.pos === 'top-left' || cv.pos === 'bottom-left';
     const titleHtml = `<span class="bc-vcols">${cols.map((c) => `<span class="bc-vcol">${escapeHtml(c)}</span>`).join('')}</span>`;
-    const authorHtml = authorText ? `<span class="bc-author bc-vauthor">${escapeHtml(authorText)}</span>` : '';
-    return `${svg}<span class="bc-stage pos-${pos}">
+    let authorHtml = '';
+    if (authorDisplay) {
+      const asciiAuthor = /^[\x20-\x7E]+$/.test(authorDisplay.replace(/[|\n]/g, ''));
+      const aColMax = asciiAuthor ? 10 : (isPreview ? 7 : 6);
+      const aCols = splitBalancedLines(authorDisplay, 2, aColMax);
+      const aLong = authorDisplay.replace(/[|\n\s]+/g, '').length >= 7 ? 'is-long-author' : '';
+      authorHtml = `<span class="bc-vauthor-wrap ${aLong}">${aCols.map((c) => `<span class="bc-author bc-vauthor">${escapeHtml(c)}</span>`).join('')}</span>`;
+    }
+    return `${bgHtml}<span class="bc-stage pos-${cv.pos}">
       <span class="bc-lockup dir-vertical ${leftSide ? 'is-left' : ''} ${lenCls}">
         ${authorHtml}${titleHtml}
       </span>
     </span>`;
   }
 
-  // Horizontal cohesive lockup: title -> delicate hairline -> author right underneath!
-  const authorHtml = authorText
-    ? `<span class="bc-rule" aria-hidden="true"></span><span class="bc-author">${escapeHtml(authorText)}</span>`
-    : '';
-  return `${svg}<span class="bc-stage pos-${pos}">
-    <span class="bc-lockup dir-horizontal align-${pos} ${lenCls}">
-      <span class="bc-title">${escapeHtml(displayTitle)}</span>
+  // Horizontal cohesive lockup: title -> optional hairline -> multi-line balanced author right underneath!
+  const titleLines = splitBalancedLines(displayTitle, 3, isPreview ? 9 : 7);
+  const titleHtml = titleLines.length > 1 || displayTitle.includes('|') || displayTitle.includes('\n')
+    ? `<span class="bc-title">${titleLines.map((l) => escapeHtml(l)).join('<br/>')}</span>`
+    : `<span class="bc-title">${escapeHtml(displayTitle)}</span>`;
+
+  let authorHtml = '';
+  if (authorDisplay) {
+    const aLines = splitBalancedLines(authorDisplay, 2, isPreview ? 10 : 8);
+    const aLong = authorDisplay.replace(/[|\n\s]+/g, '').length >= 8 ? 'is-long-author' : '';
+    authorHtml = `${cv.showRule ? '<span class="bc-rule" aria-hidden="true"></span>' : ''}<span class="bc-author bc-hauthor ${aLong}">${aLines.map((l) => escapeHtml(l)).join('<br/>')}</span>`;
+  }
+  return `${bgHtml}<span class="bc-stage pos-${cv.pos}">
+    <span class="bc-lockup dir-horizontal align-${cv.pos} ${lenCls}">
+      ${titleHtml}
       ${authorHtml}
     </span>
   </span>`;
@@ -243,8 +320,50 @@ export function renderCoverPresetSwatchHtml(preset) {
 }
 
 export function buildCoverStyleAttr(book, fallbackIndex = 0) {
-  const { preset } = resolveBookCover(book, fallbackIndex);
-  return `--bc-bg:${preset.bg};--bc-fg:${preset.fg};--bc-accent:${preset.accent};--bc-line:${preset.line};`;
+  const cv = resolveBookCover(book, fallbackIndex);
+  return `--bc-bg:${cv.bg};--bc-fg:${cv.fg};--bc-accent:${cv.accent};--bc-line:${cv.preset.line};`;
+}
+
+// Client-side image compression: crops center to 360×504 JPEG (~25–55 KB) so it syncs & backs up safely
+export function compressCoverImageFile(file) {
+  return new Promise((resolve, reject) => {
+    if (!file || !/^image\//i.test(file.type || '')) return reject(new Error('请选择图片文件 (.jpg / .png / .webp)'));
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('读取图片失败'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('图片格式无法解析'));
+      img.onload = () => {
+        const targetW = 360, targetH = 504;
+        const canvas = document.createElement('canvas');
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext('2d');
+        const srcRatio = img.width / Math.max(1, img.height);
+        const dstRatio = targetW / targetH;
+        let sx = 0, sy = 0, sw = img.width, sh = img.height;
+        if (srcRatio > dstRatio) {
+          sw = img.height * dstRatio;
+          sx = (img.width - sw) / 2;
+        } else {
+          sh = img.width / dstRatio;
+          sy = (img.height - sh) / 2;
+        }
+        ctx.fillStyle = '#222';
+        ctx.fillRect(0, 0, targetW, targetH);
+        ctx.drawImage(img, sx, sy, sw, sh, 0, 0, targetW, targetH);
+        let quality = 0.8;
+        let dataUrl = canvas.toDataURL('image/jpeg', quality);
+        while (dataUrl.length > 120_000 && quality > 0.45) {
+          quality -= 0.1;
+          dataUrl = canvas.toDataURL('image/jpeg', quality);
+        }
+        resolve(dataUrl);
+      };
+      img.src = String(reader.result);
+    };
+    reader.readAsDataURL(file);
+  });
 }
 
 function xmlEsc(s) {
@@ -256,53 +375,69 @@ function xmlEsc(s) {
     .replace(/'/g, '&apos;');
 }
 
-// High-resolution 800×1200 EPUB 3 SVG matching the exact cohesive lockup & balanced long-title wrapping
+// High-resolution 800×1200 EPUB 3 SVG matching cohesive lockup & balanced long title + long author wrapping
 export function buildEpubCoverSvg(book, authorOverride = '') {
-  const { preset, pos, dir, showAuthor } = resolveBookCover(book, 0);
-  const rawTitle = String(book?.title || '未命名作品').trim();
-  const displayTitle = rawTitle.length > 22 ? `${rawTitle.slice(0, 21)}…` : rawTitle;
-  const author = showAuthor ? String(authorOverride || book?.author || '').trim().slice(0, 20) : '';
+  const cv = resolveBookCover(book, 0);
+  const rawTitle = cv.titleBreak.trim() || String(book?.title || '未命名作品').trim();
+  const displayTitle = rawTitle.includes('|') || rawTitle.includes('\n')
+    ? rawTitle
+    : (rawTitle.length > 22 ? `${rawTitle.slice(0, 21)}…` : rawTitle);
+  const rawAuthorBase = cv.authorBreak.trim() || String(authorOverride || book?.author || '').trim();
+  const author = cv.showAuthor && rawAuthorBase
+    ? `${rawAuthorBase}${cv.authorSuffix ? ` ${cv.authorSuffix}` : ''}`.slice(0, 28)
+    : '';
 
   const nodes = [];
-  if (dir === 'vertical') {
+  if (cv.dir === 'vertical') {
     const cols = splitBalancedLines(displayTitle, 3, 8);
-    const fSize = displayTitle.length > 10 ? 54 : displayTitle.length > 5 ? 62 : 70;
+    const fSize = rawTitle.replace(/[|\n]/g, '').length > 10 ? 54 : rawTitle.replace(/[|\n]/g, '').length > 5 ? 62 : 70;
     const colGap = fSize + 18;
-    const startY = pos.startsWith('top') ? 160 : pos === 'center' ? 300 : 460;
-    const baseRightX = pos.endsWith('left') ? (150 + (cols.length - 1) * colGap) : pos.endsWith('right') ? 650 : (400 + ((cols.length - 1) * colGap) / 2);
+    const startY = cv.pos.startsWith('top') ? 160 : cv.pos === 'center' ? 300 : 440;
+    const baseRightX = cv.pos.endsWith('left') ? (150 + (cols.length - 1) * colGap) : cv.pos.endsWith('right') ? 650 : (400 + ((cols.length - 1) * colGap) / 2);
     cols.forEach((col, i) => {
       const cx = baseRightX - i * colGap;
-      nodes.push(`<text x="${cx}" y="${startY}" writing-mode="tb" glyph-orientation-vertical="0" font-family="serif" font-size="${fSize}" font-weight="700" letter-spacing="8" fill="${preset.fg}">${xmlEsc(col)}</text>`);
+      nodes.push(`<text x="${cx}" y="${startY}" writing-mode="tb" font-family="serif" font-size="${fSize}" font-weight="700" letter-spacing="8" fill="${cv.fg}">${xmlEsc(col)}</text>`);
     });
     if (author) {
-      const isLeft = pos.endsWith('left');
-      const ax = isLeft ? (baseRightX + 62) : (baseRightX - (cols.length - 1) * colGap - 62);
-      const ay = startY + Math.max(240, Math.max(...cols.map((c) => c.length)) * (fSize + 8) - 20);
-      nodes.push(`<text x="${ax}" y="${Math.min(1060, ay)}" text-anchor="end" writing-mode="tb" font-family="sans-serif" font-size="28" letter-spacing="6" fill="${preset.fg}" opacity="0.78">${xmlEsc(author)}</text>`);
+      const aCols = splitBalancedLines(author, 2, 8);
+      const isLeft = cv.pos.endsWith('left');
+      const ay = Math.min(1060, startY + Math.max(240, Math.max(...cols.map((c) => c.length)) * (fSize + 8) - 20));
+      aCols.forEach((ac, idx) => {
+        const ax = isLeft ? (baseRightX + 62 + idx * 40) : (baseRightX - (cols.length - 1) * colGap - 62 - idx * 40);
+        nodes.push(`<text x="${ax}" y="${ay}" text-anchor="end" writing-mode="tb" font-family="sans-serif" font-size="26" letter-spacing="5" fill="${cv.fg}" opacity="0.8">${xmlEsc(ac)}</text>`);
+      });
     }
   } else {
     const lines = splitBalancedLines(displayTitle, 3, 9);
-    const fSize = displayTitle.length > 12 ? 48 : displayTitle.length > 6 ? 56 : 68;
+    const aLines = author ? splitBalancedLines(author, 2, 12) : [];
+    const fSize = rawTitle.replace(/[|\n]/g, '').length > 12 ? 48 : rawTitle.replace(/[|\n]/g, '').length > 6 ? 56 : 68;
     const lineH = Math.round(fSize * 1.32);
-    const totalH = lines.length * lineH + (author ? 74 : 0);
-    const anchor = pos.endsWith('left') ? 'start' : pos.endsWith('right') ? 'end' : 'middle';
-    const x = pos.endsWith('left') ? 108 : pos.endsWith('right') ? 692 : 400;
-    let y0 = pos.startsWith('top') ? 190 : pos === 'center' ? Math.round((1200 - totalH) / 2) + fSize : (1060 - totalH + fSize);
+    const totalH = lines.length * lineH + (aLines.length ? (aLines.length * 40 + (cv.showRule ? 36 : 18)) : 0);
+    const anchor = cv.pos.endsWith('left') ? 'start' : cv.pos.endsWith('right') ? 'end' : 'middle';
+    const x = cv.pos.endsWith('left') ? 108 : cv.pos.endsWith('right') ? 692 : 400;
+    const y0 = cv.pos.startsWith('top') ? 190 : cv.pos === 'center' ? Math.round((1200 - totalH) / 2) + fSize : (1060 - totalH + fSize);
     lines.forEach((ln, i) => {
-      nodes.push(`<text x="${x}" y="${y0 + i * lineH}" text-anchor="${anchor}" font-family="serif" font-size="${fSize}" font-weight="700" letter-spacing="4" fill="${preset.fg}">${xmlEsc(ln)}</text>`);
+      nodes.push(`<text x="${x}" y="${y0 + i * lineH}" text-anchor="${anchor}" font-family="serif" font-size="${fSize}" font-weight="700" letter-spacing="4" fill="${cv.fg}">${xmlEsc(ln)}</text>`);
     });
-    if (author) {
-      const ruleY = y0 + (lines.length - 1) * lineH + 34;
-      const rx1 = anchor === 'start' ? x : anchor === 'end' ? x - 76 : x - 38;
-      nodes.push(`<line x1="${rx1}" y1="${ruleY}" x2="${rx1 + 76}" y2="${ruleY}" stroke="${preset.fg}" stroke-width="2" opacity="0.4"/>`);
-      nodes.push(`<text x="${x}" y="${ruleY + 46}" text-anchor="${anchor}" font-family="sans-serif" font-size="28" letter-spacing="5" fill="${preset.fg}" opacity="0.8">${xmlEsc(author)}</text>`);
+    if (aLines.length) {
+      let ay = y0 + (lines.length - 1) * lineH + 34;
+      if (cv.showRule) {
+        const rx1 = anchor === 'start' ? x : anchor === 'end' ? x - 76 : x - 38;
+        nodes.push(`<line x1="${rx1}" y1="${ay}" x2="${rx1 + 76}" y2="${ay}" stroke="${cv.fg}" stroke-width="2" opacity="0.4"/>`);
+        ay += 44;
+      } else {
+        ay += 24;
+      }
+      aLines.forEach((al, idx) => {
+        nodes.push(`<text x="${x}" y="${ay + idx * 40}" text-anchor="${anchor}" font-family="sans-serif" font-size="26" letter-spacing="4" fill="${cv.fg}" opacity="0.82">${xmlEsc(al)}</text>`);
+      });
     }
   }
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 1200" width="800" height="1200">
-  <rect width="800" height="1200" fill="${preset.bg}"/>
-  <g transform="scale(8, 8.5714)">${motifSvgBody(preset.motif, preset.lineHex, preset.accent)}</g>
+  <rect width="800" height="1200" fill="${cv.bg}"/>
+  <g transform="scale(8, 8.5714)">${motifSvgBody(cv.preset.motif, cv.lineHex, cv.accent)}</g>
   ${nodes.join('\n  ')}
 </svg>`;
 }

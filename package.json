@@ -1,11 +1,12 @@
 {
   "name": "mojian-novel-notes",
-  "version": "1.5.3",
+  "version": "1.6.0",
   "private": true,
   "type": "module",
   "description": "墨笺 — 黑字纸感手机写小说笔记与电脑局域网实时同步工具",
   "scripts": {
-    "start": "node server.mjs"
+    "start": "node server.mjs",
+    "test": "node tests/run_all.mjs"
   },
   "engines": {
     "node": ">=18"
