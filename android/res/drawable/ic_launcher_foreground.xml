@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Quiet archival writing baseline -->
+    <path
+        android:fillColor="#131312"
+        android:pathData="M24,72.5 L70.5,72.5 L70.5,75.7 L24,75.7 Z" />
+    <!-- Single vermilion full-stop (落笔于此。) -->
+    <path
+        android:fillColor="#C9283E"
+        android:pathData="M79.5,70 A4.1,4.1 0 1,0 79.5,78.2 A4.1,4.1 0 1,0 79.5,70 Z" />
+    <!-- Poised 42-degree fountain nib: single closed non-overlapping contour -->
+    <group
+        android:translateX="36.5"
+        android:translateY="71.2"
+        android:rotation="42">
+        <path
+            android:fillColor="#131312"
+            android:pathData="M0.9,0 C4.0,-7.5 12,-17.5 12,-28 C12,-33.5 9.5,-37.8 6.6,-42 L-6.6,-42 C-9.5,-37.8 -12,-33.5 -12,-28 C-12,-17.5 -4.0,-7.5 -0.9,0 L-0.9,-22.01 A3.6,3.6 0 1,1 0.9,-22.01 Z" />
+        <path
+            android:fillColor="#131312"
+            android:pathData="M-7.4,-47.8 L7.4,-47.8 L7.4,-44 L-7.4,-44 Z" />
+    </group>
+</vector>

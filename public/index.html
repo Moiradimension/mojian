@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-paper="pure" data-font="sans">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="theme-color" content="#FDFDFB" id="metaThemeColor" />
+  <script>
+    (function () {
+      try {
+        var p = localStorage.getItem('mojian:paper');
+        var bgs = { pure:'#FDFDFB', chiffon:'#FAF6F6', shinsho:'#F3EFE5', acetate:'#ECF3F2', butter:'#FAF5E1', sky:'#EFF4FA', matcha:'#ECF3EA', ash:'#EAEAE7', hifi:'#FBF0A8', night:'#0A0B0E', slate:'#101520', forest:'#0E1612', espresso:'#171310', jingle:'#070707', oled:'#000000' };
+        if (p && bgs[p]) {
+          document.documentElement.setAttribute('data-paper', p);
+          var m = document.getElementById('metaThemeColor');
+          if (m) m.setAttribute('content', bgs[p]);
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="墨笺" />
+  <title>墨笺</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/icon.svg" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Subtle archival paper grain overlay (zero pointer interference) -->
+  <div class="paper-grain" aria-hidden="true"></div>
+
+  <!-- Unified Archival Opening Splash & Password Lock Curtain -->
+  <div id="bootScreen" class="boot-screen" role="dialog" aria-modal="true" aria-label="墨笺启动与解锁">
+    <div class="boot-axis boot-axis-h" aria-hidden="true"></div>
+    <div class="boot-axis boot-axis-v" aria-hidden="true"></div>
+    <div class="boot-stage">
+      <div class="boot-emblem" aria-hidden="true">
+        <svg viewBox="0 0 108 108" width="84" height="84">
+          <rect class="boot-nib-line" x="24" y="72.5" width="46.5" height="3.2" fill="currentColor" />
+          <circle class="boot-nib-dot" cx="79.5" cy="74.1" r="4.1" fill="var(--accent)" />
+          <g class="boot-nib-body">
+            <g transform="translate(36.5, 71.2) rotate(42)">
+              <path fill="currentColor" d="M0.9,0 C4.0,-7.5 12,-17.5 12,-28 C12,-33.5 9.5,-37.8 6.6,-42 L-6.6,-42 C-9.5,-37.8 -12,-33.5 -12,-28 C-12,-17.5 -4.0,-7.5 -0.9,0 L-0.9,-22.01 A3.6,3.6 0 1,1 0.9,-22.01 Z"/>
+              <rect x="-7.4" y="-47.8" width="14.8" height="3.8" fill="currentColor" />
+            </g>
+          </g>
+        </svg>
+      </div>
+      <div class="boot-wordmark-row">
+        <span class="boot-wordmark">墨笺</span>
+      </div>
+      <div class="boot-rule" aria-hidden="true"><i class="boot-rule-fill"></i></div>
+      <div id="bootCaption" class="boot-caption">静心落笔</div>
+
+      <!-- Inline PIN Unlock Form (smoothly unfolds & halts splash when App Lock enabled) -->
+      <form id="lockForm" class="boot-lock-form" hidden>
+        <label for="lockPinInput" class="boot-lock-label">输入密码解锁进入</label>
+        <input id="lockPinInput" type="password" inputmode="numeric" maxlength="8" placeholder="••••" autocomplete="off" />
+        <p id="lockError" class="error-note" hidden></p>
+        <button type="submit" class="btn-primary full-input" style="margin-top:0.65rem;">解锁进入</button>
+        <button type="button" id="bioUnlockBtn" class="btn-secondary full-input" style="margin-top:0.45rem;" hidden>指纹 / 面容解锁</button>
+      </form>
+    </div>
+  </div>
+
+  <div id="app" class="app-shell">
+    <!-- Desktop Left Rail (>= 960px) -->
+    <aside id="desktopSidebar" class="desktop-sidebar" aria-label="主导航">
+      <div class="brand-block">
+        <div class="brand-top">
+          <span class="brand-wordmark">墨笺</span>
+        </div>
+        <div class="brand-sub-row">
+          <button type="button" class="telemetry-btn" id="desktopSyncBadge" aria-label="打开同步中心">
+            <span class="led-dot" aria-hidden="true"></span>
+            <span class="sync-label mono">LOCAL</span>
+          </button>
+          <button type="button" class="mono-toggle-btn" id="desktopThemeToggle" aria-label="切换昼夜模式" title="切换昼/夜模式">
+            <span class="theme-glyph" aria-hidden="true">夜</span>
+          </button>
+        </div>
+      </div>
+
+      <nav class="sidebar-nav" aria-label="视图切换">
+        <button type="button" class="side-nav-btn" data-nav="shelf" aria-current="page">
+          <span class="nav-idx mono">01</span>
+          <span class="nav-txt">书架</span>
+        </button>
+        <button type="button" class="side-nav-btn" data-nav="ideas">
+          <span class="nav-idx mono">02</span>
+          <span class="nav-txt">断片</span>
+        </button>
+        <button type="button" class="side-nav-btn" data-nav="search">
+          <span class="nav-idx mono">03</span>
+          <span class="nav-txt">索引</span>
+        </button>
+        <button type="button" class="side-nav-btn" data-nav="sync">
+          <span class="nav-idx mono">04</span>
+          <span class="nav-txt">交信</span>
+        </button>
+      </nav>
+
+      <div id="sidebarTree" class="sidebar-tree" aria-label="作品目录"></div>
+
+      <div class="sidebar-footer">
+        <button type="button" class="side-foot-btn" id="desktopAppearanceBtn">
+          <span class="mono">Aa</span>
+          <span>主题 · 排版 · 密码锁</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Stage -->
+    <main id="mainStage" class="main-stage">
+      <section id="viewShelf" class="view-pane" aria-label="书架"></section>
+      <section id="viewBook" class="view-pane" aria-label="作品目录" hidden></section>
+      <section id="viewIdeas" class="view-pane" aria-label="断片速记" hidden></section>
+      <section id="viewSearch" class="view-pane" aria-label="全局索引" hidden></section>
+      <section id="viewSync" class="view-pane" aria-label="同步交信" hidden></section>
+
+      <!-- Editor View -->
+      <section id="viewEditor" class="view-pane editor-pane" aria-label="章节编辑" hidden>
+        <header id="editorHeader" class="editor-header">
+          <button type="button" class="icon-btn" id="editorBackBtn" aria-label="返回目录" title="返回">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5 8 12l7 7"/></svg>
+          </button>
+
+          <div class="editor-meta-center">
+            <div class="editor-crumb mono" id="editorCrumb"></div>
+            <div class="editor-stats-line mono">
+              <span id="editorWordCount">0 字</span>
+              <span class="sep-slash" aria-hidden="true">/</span>
+              <button type="button" class="inline-sync-btn mono" id="editorSyncBtn" aria-label="同步状态">
+                <span class="led-dot" aria-hidden="true"></span>
+                <span id="editorSyncText">SAVED</span>
+              </button>
+              <span id="timerChip" class="timer-chip mono" hidden>25:00</span>
+            </div>
+          </div>
+
+          <div class="editor-actions">
+            <button type="button" class="icon-btn mono-icon-btn mobile-only" id="editorThemeToggle" aria-label="切换昼夜模式" title="切换昼/夜模式">
+              <span class="theme-glyph">夜</span>
+            </button>
+            <button type="button" class="rect-btn" id="editorRefBtn" aria-expanded="false" aria-controls="desktopRefPane" title="设定 / 细纲 / 批注 / 人物">
+              <span>设定</span>
+            </button>
+            <button type="button" class="icon-btn" id="editorMoreBtn" aria-label="更多操作" aria-haspopup="menu" aria-expanded="false" popovertarget="editorMoreMenu" title="更多操作">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="10.5" y="4.5" width="3" height="3" fill="currentColor" stroke="none"/><rect x="10.5" y="10.5" width="3" height="3" fill="currentColor" stroke="none"/><rect x="10.5" y="16.5" width="3" height="3" fill="currentColor" stroke="none"/></svg>
+            </button>
+          </div>
+        </header>
+
+        <!-- Inline Find & Replace -->
+        <div id="findBar" class="find-bar" hidden role="region" aria-label="查找与替换">
+          <div class="find-row">
+            <label for="findInput" class="sr-only">查找内容</label>
+            <input type="search" id="findInput" placeholder="本章检索…" autocomplete="off" />
+            <span id="findCount" class="find-count mono">0/0</span>
+            <button type="button" class="mini-btn mono" id="findPrevBtn" aria-label="上一个">↑</button>
+            <button type="button" class="mini-btn mono" id="findNextBtn" aria-label="下一个">↓</button>
+            <button type="button" class="mini-btn mono" id="findCloseBtn" aria-label="关闭查找">×</button>
+          </div>
+          <div class="find-row">
+            <label for="replaceInput" class="sr-only">替换为</label>
+            <input type="text" id="replaceInput" placeholder="替换为…" autocomplete="off" />
+            <button type="button" class="mini-btn" id="replaceOneBtn">替换</button>
+            <button type="button" class="mini-btn" id="replaceAllBtn">全换</button>
+          </div>
+        </div>
+
+        <!-- TTS Read-Aloud Proofreading Bar -->
+        <div id="ttsBar" class="tts-bar" hidden role="region" aria-label="听书审稿">
+          <button type="button" class="mini-btn" id="ttsPlayBtn">从光标朗读</button>
+          <button type="button" class="mini-btn" id="ttsStopBtn">停止</button>
+          <label for="ttsRateSelect" class="sr-only">朗读语速</label>
+          <select id="ttsRateSelect" class="compact-select mono">
+            <option value="0.8">0.8x</option>
+            <option value="1" selected>1.0x</option>
+            <option value="1.25">1.25x</option>
+            <option value="1.5">1.5x</option>
+            <option value="2">2.0x</option>
+          </select>
+          <span id="ttsStatus" class="muted-note" style="margin:0;flex:1;min-inline-size:0;font-size:0.74rem;">就绪</span>
+          <button type="button" class="mini-btn mono" id="ttsCloseBtn" aria-label="关闭朗读栏">×</button>
+        </div>
+
+        <div id="editorConflictBanner" class="inline-banner" hidden role="alert"></div>
+
+        <!-- Pinned Bound Outline Strip (optional quick peek above manuscript) -->
+        <div id="boundOutlineStrip" class="bound-outline-strip" hidden></div>
+
+        <!-- Writing Sheet with Registration Crosshairs -->
+        <div class="editor-body-wrap" id="editorBodyWrap">
+          <div class="paper-column" id="paperColumn">
+            <span class="reg-mark reg-tl" aria-hidden="true">+</span>
+            <span class="reg-mark reg-tr" aria-hidden="true">+</span>
+            <div class="editor-title-row">
+              <label for="editorTitleInput" class="sr-only">章节标题</label>
+              <input
+                type="text"
+                id="editorTitleInput"
+                class="editor-title-input"
+                placeholder="无题"
+                autocomplete="off"
+                autocapitalize="off"
+                enterkeyhint="next"
+              />
+              <div class="title-action-cluster" id="titleActionCluster" role="group" aria-label="编辑快捷操作">
+                <button type="button" class="title-tool-btn" id="btnUndo" data-p-action="undo" aria-label="撤回" title="撤回">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>
+                  <span>撤回</span>
+                </button>
+                <button type="button" class="title-tool-btn" id="btnRedo" data-p-action="redo" aria-label="恢复" title="恢复（取消撤回）">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 14 5-5-5-5"/><path d="M4 20v-7a4 4 0 0 1 4-4h12"/></svg>
+                  <span>恢复</span>
+                </button>
+                <button type="button" class="title-tool-btn" id="btnIndent" data-p-action="indent" aria-label="首行缩进" title="首行缩进（两个全角空格）">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 6H3M21 12H11M21 18H11"/><path d="m4 10 3.5 3L4 16"/></svg>
+                  <span>缩进</span>
+                </button>
+              </div>
+            </div>
+            <div class="editor-status-row" id="editorStatusRow">
+              <label for="editorStatusSelect" class="sr-only">章节状态</label>
+              <select id="editorStatusSelect" class="compact-select">
+                <option value="draft">草稿</option>
+                <option value="wip">写作中</option>
+                <option value="done">已完成</option>
+              </select>
+              <span id="editorSubStats" class="sub-stats mono"></span>
+              <button type="button" id="editorTargetFlag" class="target-flag mono" hidden title="点击修改单章字数上限或隐藏"></button>
+              <button type="button" id="editorProofBtn" class="target-flag" title="检查标点、重字、的/地/得、人名错字">校对</button>
+              <button type="button" id="editorTtsBtn" class="target-flag" title="听书审稿（朗读本章）">听书</button>
+              <button type="button" class="ghost-link" id="editorExitFocusBtn" hidden>退出专注</button>
+            </div>
+            <div class="editor-text-stage" id="editorTextStage">
+              <div id="editorBackdrop" class="editor-backdrop" aria-hidden="true"></div>
+              <div id="focusVeilTop" class="focus-veil" hidden aria-hidden="true"></div>
+              <div id="focusVeilBottom" class="focus-veil" hidden aria-hidden="true"></div>
+              <label for="editorTextarea" class="sr-only">正文内容</label>
+              <textarea
+                id="editorTextarea"
+                class="editor-textarea"
+                placeholder="落笔于此。"
+                spellcheck="false"
+                autocapitalize="off"
+                enterkeyhint="enter"
+              ></textarea>
+            </div>
+          </div>
+        </div>
+
+        <!-- Pocket-Instrument Toolbar: Full-width Common Chinese Punctuation -->
+        <div id="punctBar" class="punct-bar" role="toolbar" focusgroup="toolbar wrap" aria-label="写作快捷标点工具栏" aria-controls="editorTextarea">
+          <div class="punct-scroll" id="punctScroll"></div>
+          <button type="button" class="punct-btn punct-hide-kb" id="hideKeyboardBtn" aria-label="收起键盘" title="收起键盘">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+          </button>
+        </div>
+
+        <button type="button" class="focus-exit-fab mono" id="focusExitFab" hidden aria-label="退出专注模式">
+          <span id="focusTimerBadge"></span>
+          <span id="focusWordBadge">0</span>
+          <span>· 退出</span>
+        </button>
+      </section>
+    </main>
+
+    <!-- Desktop Right Reference Split Pane (with draggable resize handle!) -->
+    <aside id="desktopRefPane" class="desktop-ref-pane" aria-label="设定参考" hidden>
+      <div id="refResizeHandle" class="ref-resize-handle" role="separator" aria-orientation="vertical" aria-label="拖拽调整参考栏宽度" tabindex="0"></div>
+      <div id="desktopRefInner" class="desktop-ref-inner"></div>
+    </aside>
+
+    <!-- Mobile Translucent Acetate Bottom Navigation -->
+    <nav id="mobileNav" class="mobile-nav" aria-label="底部导航">
+      <button type="button" class="mob-nav-btn" data-nav="shelf" aria-current="page">
+        <span class="mob-idx mono">01</span>
+        <span class="mob-lbl">书架</span>
+      </button>
+      <button type="button" class="mob-nav-btn" data-nav="ideas">
+        <span class="mob-idx mono">02</span>
+        <span class="mob-lbl">断片</span>
+      </button>
+      <button type="button" class="mob-nav-btn" data-nav="search">
+        <span class="mob-idx mono">03</span>
+        <span class="mob-lbl">索引</span>
+      </button>
+      <button type="button" class="mob-nav-btn" data-nav="sync">
+        <span class="mob-idx mono">04</span>
+        <span class="mob-lbl">交信</span>
+        <span class="nav-dot" id="mobSyncDot" hidden></span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Editor Overflow Menu -->
+  <div id="editorMoreMenu" popover="auto" class="menu-popover">
+    <div focusgroup="menu nomemory" aria-label="章节操作">
+      <button type="button" class="menu-item" data-ed-action="focus"><span class="menu-code mono">F1</span>专注模式</button>
+      <button type="button" class="menu-item" data-ed-action="para-focus"><span class="menu-code mono">PF</span>段落聚焦（暗化其他段）</button>
+      <button type="button" class="menu-item" data-ed-action="typewriter"><span class="menu-code mono">TW</span>切换打字机居中</button>
+      <button type="button" class="menu-item" data-ed-action="ch-meta"><span class="menu-code mono">MD</span>本章摘要 / 视角 / 故事时间</button>
+      <button type="button" class="menu-item" data-ed-action="timer"><span class="menu-code mono">TM</span>限时拼字番茄钟</button>
+      <button type="button" class="menu-item" data-ed-action="beautify"><span class="menu-code mono">F2</span>一键网文排版</button>
+      <button type="button" class="menu-item" data-ed-action="find"><span class="menu-code mono">F3</span>本章查找替换</button>
+      <button type="button" class="menu-item" data-ed-action="book-find"><span class="menu-code mono">F4</span>全书查找替换</button>
+      <button type="button" class="menu-item" data-ed-action="proofread"><span class="menu-code mono">CK</span>智能校对与伏笔检查</button>
+      <button type="button" class="menu-item" data-ed-action="tts"><span class="menu-code mono">RD</span>听书审稿（朗读）</button>
+      <hr class="menu-sep" />
+      <button type="button" class="menu-item" data-ed-action="snapshots"><span class="menu-code mono">H1</span>历史快照 (Diff)</button>
+      <button type="button" class="menu-item" data-ed-action="save-snap"><span class="menu-code mono">H2</span>手动存快照</button>
+      <button type="button" class="menu-item" data-ed-action="split"><span class="menu-code mono">SP</span>在光标处拆成两章</button>
+      <button type="button" class="menu-item" data-ed-action="merge-next"><span class="menu-code mono">MG</span>与下一章合并</button>
+      <button type="button" class="menu-item" data-ed-action="names"><span class="menu-code mono">NM</span>随机起名器</button>
+      <hr class="menu-sep" />
+      <button type="button" class="menu-item" data-ed-action="copy"><span class="menu-code mono">CP</span>复制纯文本</button>
+      <button type="button" class="menu-item" data-ed-action="export-txt"><span class="menu-code mono">TX</span>导出本章 .txt</button>
+      <button type="button" class="menu-item" data-ed-action="beam"><span class="menu-code mono">BM</span>发送到快传板</button>
+      <button type="button" class="menu-item" data-ed-action="move"><span class="menu-code mono">MV</span>移动分卷 / 作品</button>
+      <hr class="menu-sep" />
+      <button type="button" class="menu-item" data-ed-action="appearance"><span class="menu-code mono">Aa</span>主题 · 字体 · 排版</button>
+      <button type="button" class="menu-item" data-ed-action="new-next"><span class="menu-code mono">++</span>新建下一章</button>
+      <button type="button" class="menu-item menu-danger" data-ed-action="delete"><span class="menu-code mono">RM</span>移入回收站</button>
+    </div>
+  </div>
+
+  <!-- Reference Sheet Dialog (Mobile) -->
+  <dialog id="refSheetDialog" class="sheet-dialog" closedby="any" aria-labelledby="refSheetTitle">
+    <div class="sheet-inner">
+      <div class="sheet-header">
+        <h2 id="refSheetTitle" class="sheet-title">设定 · 细纲 · 批注</h2>
+        <button type="button" class="icon-btn" id="refSheetCloseBtn" aria-label="关闭">×</button>
+      </div>
+      <div id="refSheetContent" class="sheet-content"></div>
+    </div>
+  </dialog>
+
+  <!-- Appearance / Album Themes / Custom Font Import / Security & Tools Dialog -->
+  <dialog id="appearanceDialog" class="sheet-dialog" closedby="any" aria-labelledby="appearanceTitle">
+    <div class="sheet-inner">
+      <div class="sheet-header">
+        <h2 id="appearanceTitle" class="sheet-title">主题 · 排版 · 设置</h2>
+        <button type="button" class="icon-btn" data-close-dialog="appearanceDialog" aria-label="关闭">×</button>
+      </div>
+      <div id="appearanceContent" class="sheet-content"></div>
+    </div>
+  </dialog>
+
+  <!-- Snapshots & Visual Diff Dialog -->
+  <dialog id="snapshotsDialog" class="sheet-dialog sheet-wide" closedby="any" aria-labelledby="snapshotsTitle">
+    <div class="sheet-inner">
+      <div class="sheet-header">
+        <h2 id="snapshotsTitle" class="sheet-title">历史快照与对比</h2>
+        <button type="button" class="icon-btn" data-close-dialog="snapshotsDialog" aria-label="关闭">×</button>
+      </div>
+      <div id="snapshotsContent" class="sheet-content"></div>
+    </div>
+  </dialog>
+
+  <!-- Generic Form / Merge / Export Modal -->
+  <dialog id="modalDialog" class="modal-dialog" closedby="any" aria-labelledby="modalTitle">
+    <form method="dialog" id="modalForm" class="modal-inner">
+      <div class="sheet-header">
+        <h2 id="modalTitle" class="sheet-title">提示</h2>
+        <button type="button" class="icon-btn" data-close-dialog="modalDialog" aria-label="关闭">×</button>
+      </div>
+      <div id="modalBody" class="modal-body"></div>
+      <div id="modalFooter" class="modal-footer"></div>
+    </form>
+  </dialog>
+
+  <!-- Dedicated Confirmation Dialog (never collides with #modalDialog async close events) -->
+  <dialog id="confirmDialog" class="modal-dialog" closedby="any" aria-labelledby="confirmTitle">
+    <form method="dialog" id="confirmForm" class="modal-inner">
+      <div class="sheet-header">
+        <h2 id="confirmTitle" class="sheet-title">确认</h2>
+        <button type="button" class="icon-btn" data-close-dialog="confirmDialog" aria-label="关闭">×</button>
+      </div>
+      <div id="confirmBody" class="modal-body"></div>
+      <div id="confirmFooter" class="modal-footer"></div>
+    </form>
+  </dialog>
+
+  <!-- LAN Pairing Modal -->
+  <dialog id="pairDialog" class="modal-dialog" closedby="none" aria-labelledby="pairTitle">
+    <form id="pairForm" class="modal-inner">
+      <h2 id="pairTitle" class="sheet-title">连接电脑</h2>
+      <p class="muted-note">输入电脑端「墨笺 · 04 交信」显示的 4 位配对码。</p>
+      <label for="pairPinInput" class="field-label mono">PIN</label>
+      <input id="pairPinInput" type="text" inputmode="numeric" maxlength="6" placeholder="0000" autocomplete="one-time-code" autofocus />
+      <p id="pairError" class="error-note" hidden></p>
+      <div class="modal-footer">
+        <button type="button" class="btn-secondary" id="pairOfflineBtn">离线写作</button>
+        <button type="submit" class="btn-primary">配对同步</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Status Toast -->
+  <div id="toastRegion" class="toast-region" role="region" aria-label="通知">
+    <div id="toastLive" class="toast-pill mono" role="status" aria-live="polite" hidden></div>
+  </div>
+
+  <input type="file" id="importFileInput" accept=".json,.mjenc,.txt,.md,.doc,.docx,application/json,text/plain,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document" hidden />
+  <input type="file" id="fontFileInput" accept=".ttf,.otf,.woff,.woff2" hidden />
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

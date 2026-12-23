@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="quick_idea"
+        android:enabled="true"
+        android:shortcutShortLabel="@string/shortcut_idea_short"
+        android:shortcutLongLabel="@string/shortcut_idea_long"
+        android:icon="@mipmap/ic_launcher">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.mojian.notes"
+            android:targetClass="com.mojian.notes.MainActivity"
+            android:data="mojian://open?view=ideas" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="continue_writing"
+        android:enabled="true"
+        android:shortcutShortLabel="@string/shortcut_continue_short"
+        android:shortcutLongLabel="@string/shortcut_continue_long"
+        android:icon="@mipmap/ic_launcher">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.mojian.notes"
+            android:targetClass="com.mojian.notes.MainActivity"
+            android:data="mojian://open?action=continue" />
+    </shortcut>
+</shortcuts>

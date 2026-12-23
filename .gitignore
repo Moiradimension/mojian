@@ -1,0 +1,23 @@
+# Local Android SDK / build caches
+.tools/
+android/build/
+
+# Signing keystores & signatures (NEVER commit!)
+android/*.jks
+android/*.keystore
+*.jks
+*.keystore
+*.idsig
+
+# Built APK binaries (distributed via GitHub Releases)
+*.apk
+
+# Personal manuscripts, pairing tokens & local server backups
+data/
+
+# Node / OS artifacts
+node_modules/
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log

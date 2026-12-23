@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="108" height="108">
+  <rect width="108" height="108" fill="#F4F0E7"/>
+  <!-- Quiet archival baseline -->
+  <rect x="24" y="72.5" width="46.5" height="3.2" fill="#131312"/>
+  <!-- Single vermilion full-stop (落笔于此。) -->
+  <circle cx="79.5" cy="74.1" r="4.1" fill="#C9283E"/>
+  <!-- Poised 42-degree fountain nib: single closed non-overlapping path (no evenOdd stub!) -->
+  <g transform="translate(36.5, 71.2) rotate(42)">
+    <path fill="#131312" d="M0.9,0 C4.0,-7.5 12,-17.5 12,-28 C12,-33.5 9.5,-37.8 6.6,-42 L-6.6,-42 C-9.5,-37.8 -12,-33.5 -12,-28 C-12,-17.5 -4.0,-7.5 -0.9,0 L-0.9,-22.01 A3.6,3.6 0 1,1 0.9,-22.01 Z"/>
+    <rect x="-7.4" y="-47.8" width="14.8" height="3.8" fill="#131312"/>
+  </g>
+</svg>

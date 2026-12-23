@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">墨笺</string>
+    <string name="shortcut_idea_short">记断片</string>
+    <string name="shortcut_idea_long">快速记录一条灵感断片</string>
+    <string name="shortcut_continue_short">继续写作</string>
+    <string name="shortcut_continue_long">继续编辑上一章</string>
+    <string name="widget_desc">显示今日码字字数，一键续写或记录灵感断片</string>
+</resources>

@@ -1,0 +1,19 @@
+{
+  "name": "墨笺 · MR-001",
+  "short_name": "墨笺",
+  "description": "极简黑白纸感与夜空模式的写小说笔记 · 支持手机 APK 与电脑同步",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#F4F0E7",
+  "theme_color": "#F4F0E7",
+  "lang": "zh-CN",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
