@@ -15,12 +15,6 @@ export function renderIdeasView(ctx) {
   };
   const allTags = Array.from(new Set(allIdeas.flatMap(getTags)));
   if (ui.ideaTagFilter !== 'all' && !allTags.includes(ui.ideaTagFilter)) ui.ideaTagFilter = 'all';
-  const q = (ui.ideaSearch || '').trim().toLowerCase();
-  const ideas = allIdeas.filter((e) => {
-    if (ui.ideaTagFilter !== 'all' && !getTags(e).includes(ui.ideaTagFilter)) return false;
-    if (q && !(String(e.title || '').toLowerCase().includes(q) || String(e.content || '').toLowerCase().includes(q))) return false;
-    return true;
-  });
   container.innerHTML = `
     <header class="page-header">
       <div class="page-title-wrap"><h1 class="page-title">断片</h1></div>
@@ -39,29 +33,39 @@ export function renderIdeasView(ctx) {
         <button type="button" class="mini-btn ${ui.ideaTagFilter === 'all' ? 'active' : ''}" data-idea-tag="all">全部 (${allIdeas.length})</button>
         ${allTags.map((tg) => `<button type="button" class="mini-btn ${ui.ideaTagFilter === tg ? 'active' : ''}" data-idea-tag="${escapeHtml(tg)}">#${escapeHtml(tg)}</button>`).join('')}
       </div>` : ''}
-      <div class="ledger-list">
-        ${ideas.length ? ideas.map((e) => {
-          const tags = getTags(e);
-          return `<article class="index-row">
-            <button type="button" class="index-row-btn" data-open-entry="${escapeHtml(e.id)}">
-              <div class="index-row-top">
-                <div class="index-row-title">${e.pinned ? `<span class="index-code conflict">置顶</span>` : ''}${escapeHtml(e.title || '断片')}</div>
-                <span style="font-size:0.74rem;color:var(--ink-muted);font-variant-numeric:tabular-nums;">${e.wordCount || 0} 字</span>
-              </div>
-              <div class="index-row-preview" style="-webkit-line-clamp:4;line-clamp:4;color:var(--ink-2);">${escapeHtml(e.content || '')}</div>
-              <div class="index-row-meta"><span>${formatRelativeTime(e.updatedAt)}</span>${tags.map((tg) => `<span>#${escapeHtml(tg)}</span>`).join('')}</div>
-            </button>
-            <div class="card-action-row">
-              <button type="button" class="mini-btn" data-pin-entry="${escapeHtml(e.id)}">${e.pinned ? '取消置顶' : '置顶'}</button>
-              <button type="button" class="mini-btn" data-move-to-book="${escapeHtml(e.id)}">转入作品</button>
-              <button type="button" class="mini-btn" data-copy-entry="${escapeHtml(e.id)}">复制</button>
-              <button type="button" class="mini-btn" data-del-entry="${escapeHtml(e.id)}">删</button>
-            </div>
-          </article>`;
-        }).join('') : `<div class="empty-box">${EMPTY_SVG}${allIdeas.length ? '当前筛选下无匹配断片。' : '尚无断片记录。'}</div>`}
-      </div>
+      <div id="ideasListWrap" class="ledger-list"></div>
     </div>
   `;
+  const renderListOnly = () => {
+    const wrap = $('#ideasListWrap', container);
+    if (!wrap) return;
+    const qq = (ui.ideaSearch || '').trim().toLowerCase();
+    const filtered = allIdeas.filter((e) => {
+      if (ui.ideaTagFilter !== 'all' && !getTags(e).includes(ui.ideaTagFilter)) return false;
+      if (qq && !(String(e.title || '').toLowerCase().includes(qq) || String(e.content || '').toLowerCase().includes(qq))) return false;
+      return true;
+    });
+    wrap.innerHTML = filtered.length ? filtered.map((e) => {
+      const tags = getTags(e);
+      return `<article class="index-row">
+        <button type="button" class="index-row-btn" data-open-entry="${escapeHtml(e.id)}">
+          <div class="index-row-top">
+            <div class="index-row-title">${e.pinned ? `<span class="index-code conflict">置顶</span>` : ''}${escapeHtml(e.title || '断片')}</div>
+            <span style="font-size:0.74rem;color:var(--ink-muted);font-variant-numeric:tabular-nums;">${e.wordCount || 0} 字</span>
+          </div>
+          <div class="index-row-preview" style="-webkit-line-clamp:4;line-clamp:4;color:var(--ink-2);">${escapeHtml(e.content || '')}</div>
+          <div class="index-row-meta"><span>${formatRelativeTime(e.updatedAt)}</span>${tags.map((tg) => `<span>#${escapeHtml(tg)}</span>`).join('')}</div>
+        </button>
+        <div class="card-action-row">
+          <button type="button" class="mini-btn" data-pin-entry="${escapeHtml(e.id)}">${e.pinned ? '取消置顶' : '置顶'}</button>
+          <button type="button" class="mini-btn" data-move-to-book="${escapeHtml(e.id)}">转入作品</button>
+          <button type="button" class="mini-btn" data-copy-entry="${escapeHtml(e.id)}">复制</button>
+          <button type="button" class="mini-btn" data-del-entry="${escapeHtml(e.id)}">删</button>
+        </div>
+      </article>`;
+    }).join('') : `<div class="empty-box">${EMPTY_SVG}${allIdeas.length ? '当前筛选下无匹配断片。' : '尚无断片记录。'}</div>`;
+  };
+  renderListOnly();
   const form = $('#ideaForm'), input = $('#ideaInput');
   form?.addEventListener('submit', (e) => {
     e.preventDefault();
@@ -71,7 +75,8 @@ export function renderIdeasView(ctx) {
     input.value = ''; getSync()?.scheduleSync(400); toast('已记录'); rerender();
   });
   input?.addEventListener('keydown', (e) => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); form.requestSubmit(); } });
-  $('#ideaFilterInput')?.addEventListener('input', (e) => { ui.ideaSearch = e.target.value; rerender(); const el = $('#ideaFilterInput'); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } });
+  // Update only the list on input so Chinese IME composition is never interrupted
+  $('#ideaFilterInput')?.addEventListener('input', (e) => { ui.ideaSearch = e.target.value; renderListOnly(); });
   $$('[data-idea-tag]', container).forEach((b) => b.addEventListener('click', () => { ui.ideaTagFilter = b.dataset.ideaTag; rerender(); }));
 }
 

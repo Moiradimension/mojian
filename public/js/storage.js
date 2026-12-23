@@ -316,11 +316,13 @@ export class LocalStore {
       touched = true;
     }
     if (!this.state.settings.syncToken) {
-      const lsToken = localStorage.getItem('mojian:syncToken');
-      if (lsToken) {
-        this.state.settings.syncToken = lsToken;
-        touched = true;
-      }
+      try {
+        const lsToken = localStorage.getItem('mojian:syncToken');
+        if (lsToken) {
+          this.state.settings.syncToken = lsToken;
+          touched = true;
+        }
+      } catch { /* ignore */ }
     }
     if (touched) {
       this.pendingWrites.meta = true;
@@ -438,8 +440,10 @@ export class LocalStore {
       Object.assign(this.state.settings, patch);
     }
     if (patch.syncToken !== undefined) {
-      if (patch.syncToken) localStorage.setItem('mojian:syncToken', patch.syncToken);
-      else localStorage.removeItem('mojian:syncToken');
+      try {
+        if (patch.syncToken) localStorage.setItem('mojian:syncToken', patch.syncToken);
+        else localStorage.removeItem('mojian:syncToken');
+      } catch { /* ignore storage restrictions */ }
     }
     this.queuePersist('meta');
   }
@@ -466,7 +470,7 @@ export class LocalStore {
       .sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || (a.createdAt ?? 0) - (b.createdAt ?? 0));
   }
 
-  createBook({ title, subtitle = '', author = '', genre = '通用', targetWords = 100000, locked = false }) {
+  createBook({ title, subtitle = '', author = '', genre = '通用', targetWords = 100000, locked = false, cover = null }) {
     const now = Date.now();
     const id = uid('book');
     const book = {
@@ -477,6 +481,7 @@ export class LocalStore {
       genre,
       targetWords: Number(targetWords) || 100000,
       locked: Boolean(locked),
+      cover: cover && typeof cover === 'object' ? { ...cover } : null,
       order: this.listBooks().length,
       createdAt: now,
       updatedAt: now,

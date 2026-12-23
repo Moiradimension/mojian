@@ -34,31 +34,55 @@ export function createToaster(ui) {
   };
 }
 
+export function safeShowModal(dlg) {
+  if (!dlg) return false;
+  if (dlg.open) return true;
+  try {
+    dlg._openedAt = Date.now();
+    dlg.showModal();
+    return true;
+  } catch (err) {
+    console.warn('[dialog] showModal failed:', err);
+    return false;
+  }
+}
+
 export function openModal({ title, bodyHtml, footerHtml, onMount, onSubmit }) {
   const dlg = $('#modalDialog'), form = $('#modalForm');
+  if (!dlg || !form) return;
   $('#modalTitle').textContent = title || '提示';
   $('#modalBody').innerHTML = bodyHtml || '';
   $('#modalFooter').innerHTML = footerHtml || `<button type="submit" value="ok" class="btn-primary">确定</button>`;
+  for (const cancelBtn of form.querySelectorAll('button[value="cancel"]')) {
+    cancelBtn.setAttribute('formnovalidate', '');
+  }
   form.onsubmit = async (e) => {
     if (e.submitter?.value === 'cancel') return;
     if (onSubmit) {
       e.preventDefault();
-      const res = await onSubmit(form, dlg);
-      if (res !== false) dlg.close('ok');
+      try {
+        const res = await onSubmit(form, dlg);
+        if (res !== false && dlg.open) dlg.close('ok');
+      } catch (err) {
+        console.error('[modal] submit failed:', err);
+      }
     }
   };
   dlg.onclose = () => { dlg.returnValue = ''; form.onsubmit = null; };
-  if (!dlg.open) dlg.showModal();
-  if (onMount) onMount(form, dlg);
+  safeShowModal(dlg);
+  if (onMount) {
+    try { onMount(form, dlg); } catch (err) { console.error('[modal] mount failed:', err); }
+  }
 }
 
 // Dedicated #confirmDialog prevents async `close` events from colliding with #modalDialog
 export function confirmModal(title, message, confirmText = '确定', isDanger = false) {
   return new Promise((resolve) => {
     const dlg = $('#confirmDialog');
+    if (!dlg) return resolve(false);
     $('#confirmTitle').textContent = title || '确认';
     $('#confirmBody').innerHTML = `<p class="muted-note" style="color:var(--ink);font-size:0.9rem;">${escapeHtml(message)}</p>`;
-    $('#confirmFooter').innerHTML = `<button type="submit" value="cancel" class="btn-secondary" autofocus>取消</button><button type="submit" value="ok" class="${isDanger ? 'btn-danger' : 'btn-primary'}">${escapeHtml(confirmText)}</button>`;
+    $('#confirmFooter').innerHTML = `<button type="submit" value="cancel" formnovalidate class="btn-secondary" autofocus>取消</button><button type="submit" value="ok" class="${isDanger ? 'btn-danger' : 'btn-primary'}">${escapeHtml(confirmText)}</button>`;
     dlg.returnValue = '';
     let settled = false;
     const onClose = () => {
@@ -69,6 +93,9 @@ export function confirmModal(title, message, confirmText = '确定', isDanger = 
       resolve(confirmed);
     };
     dlg.addEventListener('close', onClose, { once: true });
-    if (!dlg.open) dlg.showModal();
+    if (!safeShowModal(dlg)) {
+      dlg.removeEventListener('close', onClose);
+      resolve(false);
+    }
   });
 }

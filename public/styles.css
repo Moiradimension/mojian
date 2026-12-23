@@ -643,7 +643,7 @@ input::placeholder, textarea::placeholder { color: var(--ink-muted); opacity: 0.
 .ledger-section-head h2 { font-size: 0.82rem; font-weight: 500; color: var(--ink-muted); letter-spacing: 0.04em; }
 .ledger-list { display: flex; flex-direction: column; }
 
-/* Book Cover Cards (Direction A iconic warm editorial look) */
+/* Book Cover Cards (Multi-genre vector covers + customizable text position) */
 .book-card {
   padding: 0.95rem 1rem;
   background: var(--card);
@@ -651,28 +651,73 @@ input::placeholder, textarea::placeholder { color: var(--ink-muted); opacity: 0.
   box-shadow: var(--shadow-card);
   display: flex; gap: 0.95rem; align-items: flex-start;
   margin-bottom: 0.78rem;
+  -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
 }
 .book-cover {
-  width: 54px; height: 74px; border-radius: 7px; flex: none;
-  background: #2C2B28; color: #F2EEE6;
-  box-shadow: inset 0 0 0 1px rgba(255,255,255,0.1);
-  display: flex; flex-direction: column; justify-content: space-between;
-  padding: 7px 6px;
+  position: relative; overflow: hidden;
+  width: 58px; height: 80px; border-radius: 7px; flex: none;
+  background: var(--bc-bg, #262522); color: var(--bc-fg, #F2EEE6);
+  box-shadow: inset 0 0 0 1px rgba(255,255,255,0.12), 0 2px 8px rgba(0,0,0,0.08);
+  padding: 0; display: block; text-align: start;
+  -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
 }
-:root:is([data-paper="night"], [data-paper="slate"], [data-paper="forest"], [data-paper="espresso"], [data-paper="jingle"], [data-paper="oled"]) .book-cover:not(.alt-1):not(.alt-2):not(.alt-3) {
-  background: #363430;
-  box-shadow: inset 0 0 0 1px rgba(255,255,255,0.13);
+.book-cover .bc-motif { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.book-cover .bc-text {
+  position: absolute; inset: 8px 7px;
+  display: flex; flex-direction: column; gap: 2px;
+  pointer-events: none; z-index: 1;
 }
-.book-cover.alt-1 { background: #E3DDD0; color: #2B2823; }
-.book-cover.alt-2 { background: #3D4540; color: #EFF2EC; }
-.book-cover.alt-3 { background: #DFD2CE; color: #362523; }
-.book-cover-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex: none; }
-.book-cover.alt-1 .book-cover-dot { background: #7C7870; }
-.book-cover-title {
-  font-family: var(--font-serif); font-size: 0.68rem; font-weight: 600;
-  writing-mode: vertical-rl; letter-spacing: 0.06em; line-height: 1.1;
-  align-self: flex-end; max-height: 50px; overflow: hidden;
+.book-cover .bc-title {
+  font-family: var(--font-serif); font-size: 0.68rem; font-weight: 700;
+  line-height: 1.15; letter-spacing: 0.05em; color: var(--bc-fg, #F2EEE6);
+  overflow: hidden; max-width: 100%; max-height: 100%;
 }
+.book-cover .bc-author {
+  font-size: 0.62rem; letter-spacing: 0.06em; color: var(--bc-fg, #F2EEE6); opacity: 0.76;
+}
+.book-cover .bc-text.dir-vertical { writing-mode: vertical-rl; text-orientation: upright; }
+.book-cover .bc-text.dir-vertical .bc-title { letter-spacing: 0.08em; line-height: 1.12; }
+.book-cover .bc-text.dir-horizontal { writing-mode: horizontal-tb; word-break: break-all; }
+.book-cover .bc-text.dir-horizontal .bc-title { font-size: 0.64rem; line-height: 1.18; }
+.book-cover .bc-text.is-short .bc-title { font-size: 0.8rem; }
+.book-cover .bc-text.is-long .bc-title { font-size: 0.56rem; }
+.book-cover .bc-text.dir-vertical.pos-top-left     { justify-content: flex-end;   align-items: flex-start; }
+.book-cover .bc-text.dir-vertical.pos-top-center   { justify-content: center;     align-items: flex-start; }
+.book-cover .bc-text.dir-vertical.pos-top-right    { justify-content: flex-start; align-items: flex-start; }
+.book-cover .bc-text.dir-vertical.pos-center       { justify-content: center;     align-items: center; }
+.book-cover .bc-text.dir-vertical.pos-bottom-left  { justify-content: flex-end;   align-items: flex-end; }
+.book-cover .bc-text.dir-vertical.pos-bottom-right { justify-content: flex-start; align-items: flex-end; }
+.book-cover .bc-text.dir-horizontal.pos-top-left     { justify-content: flex-start; align-items: flex-start; text-align: start; }
+.book-cover .bc-text.dir-horizontal.pos-top-center   { justify-content: flex-start; align-items: center;     text-align: center; }
+.book-cover .bc-text.dir-horizontal.pos-top-right    { justify-content: flex-start; align-items: flex-end;   text-align: end; }
+.book-cover .bc-text.dir-horizontal.pos-center       { justify-content: center;     align-items: center;     text-align: center; }
+.book-cover .bc-text.dir-horizontal.pos-bottom-left  { justify-content: flex-end;   align-items: flex-start; text-align: start; }
+.book-cover .bc-text.dir-horizontal.pos-bottom-right { justify-content: flex-end;   align-items: flex-end;   text-align: end; }
+
+/* Cover Editor & Live Preview */
+.cover-editor-top { display: flex; gap: 1rem; align-items: flex-start; margin-bottom: 0.75rem; }
+.book-cover.is-preview { width: 96px; height: 134px; border-radius: 9px; box-shadow: 0 6px 20px rgba(0,0,0,0.14); }
+.book-cover.is-preview .bc-text { inset: 12px 11px; gap: 4px; }
+.book-cover.is-preview .bc-title { font-size: 0.96rem; }
+.book-cover.is-preview .bc-text.dir-horizontal .bc-title { font-size: 0.88rem; }
+.book-cover.is-preview .bc-text.is-short .bc-title { font-size: 1.15rem; }
+.book-cover.is-preview .bc-text.is-long .bc-title { font-size: 0.78rem; }
+.cover-controls-col { flex: 1; min-inline-size: 0; display: flex; flex-direction: column; gap: 0.45rem; }
+.cover-pos-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
+.cover-pos-btn {
+  padding: 0.34rem 0.25rem; border-radius: 8px; font-size: 0.74rem;
+  background: var(--surface); color: var(--ink-2); text-align: center; min-block-size: 32px;
+}
+.cover-pos-btn[aria-pressed="true"] { background: var(--ink); color: var(--bg); font-weight: 600; }
+.cover-preset-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 0.5rem; margin: 0.45rem 0 0.2rem; }
+.cover-preset-chip {
+  display: flex; flex-direction: column; align-items: center; gap: 0.26rem;
+  padding: 0.32rem 0.2rem; border-radius: 10px; background: transparent; font-size: 0.72rem; color: var(--ink-2);
+}
+.cover-preset-chip[aria-pressed="true"] { background: var(--surface); color: var(--ink); font-weight: 700; outline: 2px solid var(--accent); outline-offset: -1px; }
+.cover-preset-swatch { width: 42px; height: 58px; border-radius: 5px; position: relative; overflow: hidden; display: block; box-shadow: 0 2px 6px rgba(0,0,0,0.1); }
+.cover-preset-swatch .bc-motif { position: absolute; inset: 0; width: 100%; height: 100%; }
+.cover-preset-sub { font-size: 0.64rem; color: var(--ink-muted); font-weight: 400; line-height: 1; }
 .book-card-main { flex: 1; min-inline-size: 0; display: flex; flex-direction: column; gap: 0.28rem; }
 .book-card-head { display: flex; align-items: baseline; justify-content: space-between; gap: 0.5rem; }
 .book-card-title { font-family: var(--font-serif); font-size: 1.08rem; font-weight: 700; text-align: start; line-height: 1.3; color: var(--ink); }
@@ -1007,7 +1052,7 @@ mark.hit { background: var(--mark-bg); color: var(--mark-fg); padding: 0 3px; bo
 
 /* Dialogs & Sheets */
 dialog:modal { overscroll-behavior: contain; }
-dialog::backdrop { background: var(--backdrop); backdrop-filter: blur(2px); overflow: hidden; overscroll-behavior: contain; }
+dialog::backdrop { background: var(--backdrop); overflow: hidden; overscroll-behavior: contain; }
 .sheet-dialog, .modal-dialog { padding: 0; border: 0; border-radius: var(--r-sheet); background: var(--card); color: var(--ink); box-shadow: var(--shadow-pop); }
 .sheet-dialog { width: min(100dvw, 38rem); max-width: 100dvw; max-height: 88dvh; margin: auto auto 0 auto; border-radius: var(--r-sheet) var(--r-sheet) 0 0; box-shadow: var(--shadow-sheet); }
 @media (min-width: 680px) {

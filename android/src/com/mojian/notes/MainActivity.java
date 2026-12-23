@@ -31,6 +31,7 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.inputmethod.InputMethodManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
@@ -170,6 +171,16 @@ public class MainActivity extends Activity {
             try { tts.stop(); tts.shutdown(); } catch (Exception ignored) {}
             tts = null;
         }
+        if (webView != null) {
+            try {
+                if (rootLayout != null) rootLayout.removeView(webView);
+                webView.stopLoading();
+                webView.setWebChromeClient(null);
+                webView.setWebViewClient(null);
+                webView.destroy();
+            } catch (Exception ignored) {}
+            webView = null;
+        }
         super.onDestroy();
     }
 
@@ -236,7 +247,8 @@ public class MainActivity extends Activity {
 
     private void evalJs(String script) {
         runOnUiThread(() -> {
-            if (webView != null) webView.evaluateJavascript(script, null);
+            if (isDestroyed() || isFinishing() || webView == null) return;
+            try { webView.evaluateJavascript(script, null); } catch (Exception ignored) {}
         });
     }
 
@@ -670,6 +682,21 @@ public class MainActivity extends Activity {
                 return false;
             }
         }
+
+        // Prevent Android from killing the whole app if the WebView GPU/renderer process hiccups (e.g. ColorOS)
+        @Override
+        public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+            runOnUiThread(() -> {
+                if (isDestroyed() || isFinishing()) return;
+                try {
+                    if (rootLayout != null && view != null) rootLayout.removeView(view);
+                    if (view != null) view.destroy();
+                } catch (Exception ignored) {}
+                Toast.makeText(MainActivity.this, "界面渲染已恢复", Toast.LENGTH_SHORT).show();
+                recreate();
+            });
+            return true;
+        }
     }
 
     private final class MojianChromeClient extends WebChromeClient {
@@ -700,9 +727,11 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void haptic(String style) {
             runOnUiThread(() -> {
-                if (webView == null) return;
-                int code = "strong".equals(style) ? HapticFeedbackConstants.LONG_PRESS : HapticFeedbackConstants.KEYBOARD_TAP;
-                webView.performHapticFeedback(code);
+                if (isDestroyed() || isFinishing() || webView == null) return;
+                try {
+                    int code = "strong".equals(style) ? HapticFeedbackConstants.LONG_PRESS : HapticFeedbackConstants.KEYBOARD_TAP;
+                    webView.performHapticFeedback(code);
+                } catch (Exception ignored) {}
             });
         }
 
@@ -930,7 +959,7 @@ public class MainActivity extends Activity {
                 long code = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P ? pi.getLongVersionCode() : pi.versionCode;
                 return "{\"version\":" + jsQuote(pi.versionName) + ",\"versionCode\":" + code + "}";
             } catch (Exception e) {
-                return "{\"version\":\"1.5.0\",\"versionCode\":26}";
+                return "{\"version\":\"1.5.2\",\"versionCode\":28}";
             }
         }
 
@@ -1192,7 +1221,13 @@ public class MainActivity extends Activity {
                     ByteArrayOutputStream baos = new ByteArrayOutputStream();
                     byte[] buf = new byte[4096];
                     int n;
-                    while ((n = is.read(buf)) != -1) baos.write(buf, 0, n);
+                    int totalBytes = 0;
+                    int maxBytes = 50 * 1024 * 1024;
+                    while ((n = is.read(buf)) != -1) {
+                        totalBytes += n;
+                        if (totalBytes > maxBytes) throw new IOException("远端文件过大 (>50MB)");
+                        baos.write(buf, 0, n);
+                    }
                     respBody = baos.toString(StandardCharsets.UTF_8.name());
                 }
             } catch (Exception e) {

@@ -36,7 +36,7 @@ public class MojianWidgetProvider extends AppWidgetProvider {
         int goal = Math.max(100, sp.getInt("goal", 2000));
         int streak = sp.getInt("streak", 0);
         String lastTitle = sp.getString("lastTitle", "继续写作");
-        String dateTag = "LOG " + new SimpleDateFormat("MM.dd", Locale.US).format(new Date());
+        String dateTag = new SimpleDateFormat("MM/dd", Locale.US).format(new Date());
 
         RemoteViews views = new RemoteViews(context.getPackageName(), R.layout.widget_mojian);
         views.setTextViewText(R.id.widget_date, dateTag);

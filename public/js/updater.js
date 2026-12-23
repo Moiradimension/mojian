@@ -6,7 +6,7 @@ const GITHUB_LATEST_API = 'https://api.github.com/repos/Moiradimension/mojian/re
 const GITHUB_META_URL = 'https://raw.githubusercontent.com/Moiradimension/mojian/main/release.json';
 const GITHUB_RELEASES_URL = 'https://github.com/Moiradimension/mojian/releases/latest';
 const CHECK_INTERVAL_MS = 12 * 3600 * 1000;
-export const FALLBACK_APP_VERSION = '1.5.1';
+export const FALLBACK_APP_VERSION = '1.5.2';
 
 export function compareSemver(a, b) {
   const pa = String(a || '').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);

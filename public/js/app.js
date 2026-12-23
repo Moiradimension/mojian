@@ -7,7 +7,11 @@ import { extractDocumentText } from './docx.js';
 import { proofreadChapter } from './proofread.js';
 import { checkForUpdate, getCurrentAppVersion, openUpdateDialog } from './updater.js';
 import { PAPER_PRESETS, UI_MODES, KIND_CODES, STATUS_CODES, EMPTY_SVG, NAME_CATEGORIES, renderNameGridHtml } from './constants.js';
-import { $, $$, isDesktop, isApkMode, pad2, pad3, syncStatusCode, openModal, confirmModal, createToaster } from './modals.js';
+import {
+  COVER_CATEGORIES, COVER_PRESETS, COVER_POSITIONS, getCoverPreset,
+  resolveBookCover, renderBookCoverInnerHtml, renderCoverPresetSwatchHtml, buildCoverStyleAttr,
+} from './covers.js';
+import { $, $$, isDesktop, isApkMode, pad2, pad3, syncStatusCode, safeShowModal, openModal, confirmModal, createToaster } from './modals.js';
 import { createUndoController } from './undo.js';
 import { renderSyncView as renderSyncViewMod } from './views-sync.js';
 import { renderIdeasView as renderIdeasViewMod, renderSearchView as renderSearchViewMod } from './views-ideas-search.js';
@@ -267,7 +271,11 @@ function installPlatformFallbacks() {
     for (const d of $$('dialog[closedby="any"]')) {
       let downOut = false;
       d.addEventListener('pointerdown', (e) => { downOut = outside(e, d); });
-      d.addEventListener('pointerup', (e) => { if (downOut && outside(e, d)) d.close(); });
+      d.addEventListener('pointerup', (e) => {
+        if (Date.now() - (d._openedAt || 0) < 320) { downOut = false; return; }
+        if (downOut && outside(e, d) && d.open) d.close();
+        downOut = false;
+      });
     }
   }
 
@@ -568,6 +576,59 @@ function renderSidebarTree() {
 // ---------------------------------------------------------------------------
 // View 1: Shelf Ledger + 35-Day Heatmap + Backup Reminder
 // ---------------------------------------------------------------------------
+// Shared stable long-press / contextmenu binder:
+// - Prevents double showModal() when both pointer timer and Android contextmenu fire
+// - Auto-expires click suppression so the NEXT real tap on a button is never swallowed
+function bindLongPress(el, { ignoreSelector = '', delayMs = 460, onTrigger }) {
+  if (!el || typeof onTrigger !== 'function') return;
+  let lpTimer = null;
+  let startX = 0;
+  let startY = 0;
+  let suppressUntil = 0;
+  let lastTriggerAt = 0;
+  const clearTimer = () => { if (lpTimer) { clearTimeout(lpTimer); lpTimer = null; } };
+  const fire = () => {
+    const now = Date.now();
+    if (now - lastTriggerAt < 900) return;
+    lastTriggerAt = now;
+    suppressUntil = now + 700;
+    onTrigger();
+  };
+  el.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (ignoreSelector && e.target.closest?.(ignoreSelector)) return;
+    suppressUntil = 0;
+    startX = e.clientX;
+    startY = e.clientY;
+    clearTimer();
+    lpTimer = setTimeout(() => {
+      lpTimer = null;
+      fire();
+    }, delayMs);
+  });
+  el.addEventListener('pointermove', (e) => {
+    if (lpTimer && Math.hypot(e.clientX - startX, e.clientY - startY) > 10) clearTimer();
+  });
+  el.addEventListener('pointerup', clearTimer);
+  el.addEventListener('pointercancel', clearTimer);
+  el.addEventListener('pointerleave', clearTimer);
+  el.addEventListener('click', (e) => {
+    if (suppressUntil && Date.now() < suppressUntil) {
+      e.preventDefault();
+      e.stopPropagation();
+      suppressUntil = 0;
+    } else {
+      suppressUntil = 0;
+    }
+  }, true);
+  el.addEventListener('contextmenu', (e) => {
+    if (e.target.closest?.('input, textarea')) return;
+    e.preventDefault();
+    clearTimer();
+    fire();
+  });
+}
+
 function renderShelf() {
   const container = $('#viewShelf');
   const books = store.listBooks();
@@ -596,7 +657,6 @@ function renderShelf() {
   const showBackupHint = isApkMode() && lastSafeAt > 0 && daysSinceBackup >= 7;
   const conflictEntries = Object.values(store.state.entries).filter((e) => store.isEntryVisible(e) && e.conflictOf);
 
-  const coverAlts = ['', 'alt-1', 'alt-2', 'alt-3'];
   const booksHtml = books.length
     ? books.map((b, i) => {
         const chList = store.listEntries({ bookId: b.id, kind: 'chapter' });
@@ -605,12 +665,9 @@ function renderShelf() {
         const noteCount = store.listEntries({ bookId: b.id, kind: 'character' }).length + store.listEntries({ bookId: b.id, kind: 'outline' }).length + store.listEntries({ bookId: b.id, kind: 'world' }).length;
         const prog = b.targetWords ? Math.min(100, Math.round((wc / b.targetWords) * 100)) : 0;
         const latestCh = [...chList].sort((a, z) => (z.updatedAt || 0) - (a.updatedAt || 0))[0] || null;
-        const shortCover = String(b.title || '新书').replace(/^示例\s*[·・]\s*/, '').trim().slice(0, 6);
-        const altCls = coverAlts[i % coverAlts.length];
         return `<article class="book-card" data-book-card="${escapeHtml(b.id)}">
-          <button type="button" class="book-cover ${altCls}" data-open-book="${escapeHtml(b.id)}" aria-label="打开 ${escapeHtml(b.title)}">
-            <span class="book-cover-dot" aria-hidden="true"></span>
-            <span class="book-cover-title">${escapeHtml(shortCover)}</span>
+          <button type="button" class="book-cover" style="${buildCoverStyleAttr(b, i)}" data-open-book="${escapeHtml(b.id)}" aria-label="打开 ${escapeHtml(b.title)}">
+            ${renderBookCoverInnerHtml(b, i)}
           </button>
           <div class="book-card-main">
             <div class="book-card-head">
@@ -749,22 +806,14 @@ function renderShelf() {
     });
   });
 
-  // Long-press / right-click on book card opens Book Action Sheet
+  // Long-press / right-click on book card opens Book Action Sheet (race-free, never swallows next tap)
   $$('[data-book-card]', container).forEach((card) => {
     const bid = card.dataset.bookCard;
-    let lpTimer = null, lx = 0, ly = 0, fired = false;
-    const stop = () => { if (lpTimer) { clearTimeout(lpTimer); lpTimer = null; } };
-    card.addEventListener('pointerdown', (e) => {
-      if (e.pointerType === 'mouse' && e.button !== 0) return;
-      if (e.target.closest('.book-more-btn') || e.target.closest('[data-new-ch-in-book]')) return;
-      fired = false; lx = e.clientX; ly = e.clientY; stop();
-      lpTimer = setTimeout(() => { lpTimer = null; fired = true; tap('strong'); openBookActionSheet(bid); }, 480);
+    bindLongPress(card, {
+      ignoreSelector: '.book-more-btn, [data-new-ch-in-book]',
+      delayMs: 480,
+      onTrigger: () => { tap('strong'); openBookActionSheet(bid); },
     });
-    card.addEventListener('pointermove', (e) => { if (lpTimer && Math.hypot(e.clientX - lx, e.clientY - ly) > 10) stop(); });
-    card.addEventListener('pointerup', stop);
-    card.addEventListener('pointercancel', stop);
-    card.addEventListener('click', (e) => { if (fired) { e.preventDefault(); e.stopPropagation(); fired = false; } }, true);
-    card.addEventListener('contextmenu', (e) => { e.preventDefault(); stop(); openBookActionSheet(bid); });
   });
 }
 
@@ -1091,7 +1140,7 @@ function renderBookView() {
       if (!row) return;
       const dragId = row.dataset.dragId;
       let targetId = null;
-      handle.setPointerCapture?.(e.pointerId);
+      try { handle.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
       row.classList.add('touch-dragging');
       tap('light');
       const onMove = (ev) => {
@@ -1107,6 +1156,7 @@ function renderBookView() {
         }
       };
       const onUp = () => {
+        try { handle.releasePointerCapture?.(e.pointerId); } catch { /* ignore */ }
         handle.removeEventListener('pointermove', onMove);
         handle.removeEventListener('pointerup', onUp);
         handle.removeEventListener('pointercancel', onUp);
@@ -1148,40 +1198,11 @@ function renderBookView() {
       }
     });
 
-    // Long-press (mobile touch) & right-click (desktop) chapter action sheet
-    let lpTimer = null;
-    let lpStartX = 0;
-    let lpStartY = 0;
-    let lpFired = false;
-    const clearLp = () => { if (lpTimer) { clearTimeout(lpTimer); lpTimer = null; } };
-    row.addEventListener('pointerdown', (e) => {
-      if (e.pointerType === 'mouse' && e.button !== 0) return;
-      if (e.target.closest('.drag-handle') || e.target.closest('.card-action-row')) return;
-      lpFired = false;
-      lpStartX = e.clientX;
-      lpStartY = e.clientY;
-      clearLp();
-      lpTimer = setTimeout(() => {
-        lpTimer = null;
-        lpFired = true;
-        tap('strong');
-        openEntryActionSheet(row.dataset.dragId);
-      }, 460);
-    });
-    row.addEventListener('pointermove', (e) => {
-      if (!lpTimer) return;
-      if (Math.hypot(e.clientX - lpStartX, e.clientY - lpStartY) > 10) clearLp();
-    });
-    row.addEventListener('pointerup', clearLp);
-    row.addEventListener('pointercancel', clearLp);
-    row.addEventListener('click', (e) => {
-      if (lpFired) { e.preventDefault(); e.stopPropagation(); lpFired = false; }
-    }, true);
-    row.addEventListener('contextmenu', (e) => {
-      if (e.target.closest('input, textarea')) return;
-      e.preventDefault();
-      clearLp();
-      openEntryActionSheet(row.dataset.dragId);
+    // Long-press (mobile touch) & right-click (desktop) chapter action sheet (race-free)
+    bindLongPress(row, {
+      ignoreSelector: '.drag-handle, .card-action-row',
+      delayMs: 460,
+      onTrigger: () => { tap('strong'); openEntryActionSheet(row.dataset.dragId); },
     });
   });
 }
@@ -1866,7 +1887,7 @@ function applyEditorAction(action) {
 // ---------------------------------------------------------------------------
 function openRefDrawer() {
   if (isDesktop()) { ui.refOpenDesktop = !ui.refOpenDesktop; updateDesktopRefVisibility(); }
-  else { renderRefPanelContent($('#refSheetContent')); $('#refSheetDialog').showModal(); }
+  else { renderRefPanelContent($('#refSheetContent')); safeShowModal($('#refSheetDialog')); }
 }
 
 function renderRefPanelContent(container) {
@@ -2073,7 +2094,7 @@ function openBookFindReplaceModal(bookId) {
 async function openSnapshotsDialog(entryId) {
   const dlg = $('#snapshotsDialog'), box = $('#snapshotsContent');
   box.innerHTML = `<p class="muted-note mono">LOADING…</p>`;
-  dlg.showModal();
+  safeShowModal(dlg);
   const curEntry = store.state.entries[entryId];
   const [localSnaps, serverSnaps] = await Promise.all([store.listSnapshots(entryId), sync.fetchServerSnapshots(entryId)]);
   const seen = new Set();
@@ -2173,7 +2194,7 @@ function openConflictMergeDialog(copyId) {
     });
   };
   renderHunks();
-  dlg.showModal();
+  safeShowModal(dlg);
 }
 
 // ---------------------------------------------------------------------------
@@ -2402,7 +2423,7 @@ function openAppearanceDialog() {
   };
   dlg._rerender = () => render(null);
   render(null);
-  dlg.showModal();
+  safeShowModal(dlg);
 }
 
 function openAppLockSetupDialog() {
@@ -2536,17 +2557,130 @@ async function openBookSnapshotsModal(bookId) {
   });
 }
 
+function renderCoverEditorSection(state, container, onChange, getMeta) {
+  const render = () => {
+    const meta = getMeta ? getMeta() : { title: '未命名', author: '' };
+    const filtered = COVER_PRESETS.filter((p) => state.cat === 'all' || p.genre === state.cat);
+    const mockBook = { title: meta.title || '新书', author: meta.author || '', cover: { preset: state.preset, pos: state.pos, dir: state.dir, showAuthor: state.showAuthor } };
+    container.innerHTML = `
+      <div class="cover-editor-top">
+        <div class="book-cover is-preview" style="${buildCoverStyleAttr(mockBook, 0)}" aria-label="封面实时预览">
+          ${renderBookCoverInnerHtml(mockBook, 0, { isPreview: true })}
+        </div>
+        <div class="cover-controls-col">
+          <div class="field-label" style="margin:0;">文字位置</div>
+          <div class="cover-pos-grid" role="group" aria-label="封面文字位置">
+            ${COVER_POSITIONS.map(([k, lbl]) => `<button type="button" class="cover-pos-btn" data-cv-pos="${k}" aria-pressed="${state.pos === k}">${lbl}</button>`).join('')}
+          </div>
+          <div class="filter-strip" style="margin:0.15rem 0 0;">
+            <button type="button" class="mini-btn ${state.dir === 'vertical' ? 'active' : ''}" data-cv-dir="vertical">竖排</button>
+            <button type="button" class="mini-btn ${state.dir === 'horizontal' ? 'active' : ''}" data-cv-dir="horizontal">横排</button>
+            <label style="display:inline-flex;align-items:center;gap:0.28rem;font-size:0.74rem;color:var(--ink-muted);margin-left:auto;cursor:pointer;">
+              <input type="checkbox" id="cvShowAuthorChk" ${state.showAuthor ? 'checked' : ''} style="width:15px;height:15px;accent-color:var(--accent);" />
+              <span>作者</span>
+            </label>
+          </div>
+        </div>
+      </div>
+      <div class="filter-strip" style="margin:0.1rem 0 0.35rem;" role="group" aria-label="封面题材分类">
+        ${COVER_CATEGORIES.map(([k, lbl]) => `<button type="button" class="mini-btn ${state.cat === k ? 'active' : ''}" data-cv-cat="${k}">${lbl}</button>`).join('')}
+      </div>
+      <div class="cover-preset-grid" role="group" aria-label="封面配色与纹样">
+        ${filtered.map((p) => `<button type="button" class="cover-preset-chip" data-cv-preset="${p.id}" aria-pressed="${state.preset === p.id}">
+          ${renderCoverPresetSwatchHtml(p)}
+          <span>${p.name}</span>
+          <span class="cover-preset-sub">${p.genreLabel}</span>
+        </button>`).join('')}
+      </div>
+    `;
+    $$('[data-cv-pos]', container).forEach((btn) => btn.addEventListener('click', () => {
+      state.pos = btn.dataset.cvPos; tap('light'); render(); onChange?.();
+    }));
+    $$('[data-cv-dir]', container).forEach((btn) => btn.addEventListener('click', () => {
+      state.dir = btn.dataset.cvDir; tap('light'); render(); onChange?.();
+    }));
+    $$('[data-cv-cat]', container).forEach((btn) => btn.addEventListener('click', () => {
+      state.cat = btn.dataset.cvCat; render();
+    }));
+    $$('[data-cv-preset]', container).forEach((btn) => btn.addEventListener('click', () => {
+      const p = getCoverPreset(btn.dataset.cvPreset);
+      state.preset = p.id;
+      tap('light');
+      render();
+      onChange?.();
+    }));
+    $('#cvShowAuthorChk', container)?.addEventListener('change', (e) => {
+      state.showAuthor = e.target.checked;
+      render();
+      onChange?.();
+    });
+  };
+  render();
+  return render;
+}
+
+function openBookCoverDialog(bookId) {
+  const book = store.state.books[bookId];
+  if (!book || book.deletedAt) return;
+  const resolved = resolveBookCover(book, Math.max(0, store.listBooks().findIndex((b) => b.id === bookId)));
+  const state = {
+    cat: 'all',
+    preset: resolved.presetId,
+    pos: resolved.pos,
+    dir: resolved.dir,
+    showAuthor: resolved.showAuthor,
+  };
+  openModal({
+    title: `封面与排版 · ${book.title}`,
+    bodyHtml: `<div id="coverEditorBox"></div><p class="muted-note" style="margin-top:0.6rem;font-size:0.74rem;">保存后书架与导出的 EPUB 3 电子书将同步使用此封面，并随局域网/云端同步。</p>`,
+    footerHtml: `<button type="submit" value="cancel" class="btn-secondary">取消</button><button type="submit" value="ok" class="btn-primary">应用封面</button>`,
+    onMount: (form) => {
+      renderCoverEditorSection(state, $('#coverEditorBox', form), null, () => ({ title: book.title, author: book.author }));
+    },
+    onSubmit: async () => {
+      store.updateBook(bookId, {
+        cover: { preset: state.preset, pos: state.pos, dir: state.dir, showAuthor: state.showAuthor },
+      });
+      await store.flush();
+      sync.scheduleSync(300);
+      toast('已更新封面');
+      renderCurrentView();
+    },
+  });
+}
+
 function openBookDialog(editBookId = null) {
   const existing = editBookId ? store.state.books[editBookId] : null;
+  const bookIdx = existing ? Math.max(0, store.listBooks().findIndex((b) => b.id === editBookId)) : store.listBooks().length;
+  const resolved = resolveBookCover(existing, bookIdx);
+  const coverState = {
+    cat: 'all',
+    preset: resolved.presetId,
+    pos: resolved.pos,
+    dir: resolved.dir,
+    showAuthor: resolved.showAuthor,
+  };
   openModal({
     title: existing ? '编辑作品' : '新建作品',
-    bodyHtml: `<label for="btI" class="field-label">书名</label><input id="btI" type="text" class="full-input" autofocus value="${escapeHtml(existing?.title || '')}" placeholder="例如：长夜渡" required />
+    bodyHtml: `<label for="btI" class="field-label" style="margin-top:0;">书名</label><input id="btI" type="text" class="full-input" autofocus value="${escapeHtml(existing?.title || '')}" placeholder="例如：长夜渡" required />
       <label for="bsI" class="field-label">副题 / 一句话备忘</label><input id="bsI" type="text" class="full-input" value="${escapeHtml(existing?.subtitle || '')}" />
-      <label for="baI" class="field-label">作者署名（用于 EPUB 3 / DOCX 导出）</label><input id="baI" type="text" class="full-input" value="${escapeHtml(existing?.author || '')}" placeholder="例如：笔名" />
+      <label for="baI" class="field-label">作者署名（用于封面与 EPUB / DOCX 导出）</label><input id="baI" type="text" class="full-input" value="${escapeHtml(existing?.author || '')}" placeholder="例如：笔名" />
       <label for="bwI" class="field-label">目标字数</label><input id="bwI" type="number" class="full-input mono" min="1000" step="1000" value="${existing?.targetWords || 100000}" />
-      <label class="setting-row" style="border-bottom:0;margin-top:0.4rem;"><span>私密作品加锁（打开时验证应用密码）</span><input id="bLockChk" type="checkbox" ${existing?.locked ? 'checked' : ''} /></label>`,
+      <details class="details-box" style="margin:0.75rem 0 0.3rem;padding:0.2rem 0.7rem;background:var(--surface);box-shadow:none;" ${existing ? '' : 'open'}>
+        <summary style="min-block-size:38px;font-size:0.82rem;"><span>封面样式与文字位置</span><span class="muted-note" style="margin:0;font-size:0.72rem;" id="coverPickSummary">${escapeHtml(resolved.preset.name)}</span></summary>
+        <div id="bookDialogCoverBox" style="padding:0.4rem 0 0.55rem;"></div>
+      </details>
+      <label class="setting-row" style="border-bottom:0;margin-top:0.2rem;"><span>私密作品加锁（打开时验证应用密码）</span><input id="bLockChk" type="checkbox" ${existing?.locked ? 'checked' : ''} /></label>`,
     footerHtml: `${existing ? `<button type="button" class="btn-danger" id="mDelBookBtn" style="margin-inline-end:auto;">删除</button>` : ''}<button type="submit" value="cancel" class="btn-secondary">取消</button><button type="submit" value="ok" class="btn-primary">${existing ? '保存' : '创建并落笔'}</button>`,
     onMount: (form, dlg) => {
+      const rerenderCover = renderCoverEditorSection(
+        coverState,
+        $('#bookDialogCoverBox', form),
+        () => { const sum = $('#coverPickSummary', form); if (sum) sum.textContent = getCoverPreset(coverState.preset).name; },
+        () => ({ title: $('#btI', form)?.value.trim() || '新书', author: $('#baI', form)?.value.trim() || '' })
+      );
+      $('#btI', form)?.addEventListener('input', rerenderCover);
+      $('#baI', form)?.addEventListener('input', rerenderCover);
       $('#mDelBookBtn', form)?.addEventListener('click', async () => {
         if (await confirmModal('删除作品', `确定将《${existing.title}》移入回收站吗？`, '删除', true)) {
           store.deleteBook(existing.id); await store.flush();
@@ -2558,12 +2692,13 @@ function openBookDialog(editBookId = null) {
       const title = $('#btI', form).value.trim(); if (!title) return false;
       const author = $('#baI', form).value.trim();
       const locked = Boolean($('#bLockChk', form)?.checked);
+      const cover = { preset: coverState.preset, pos: coverState.pos, dir: coverState.dir, showAuthor: coverState.showAuthor };
       if (locked && !store.settings.appLockHash) toast('提示：请先在「设置 → 密码锁」中启用应用密码');
       if (existing) {
-        store.updateBook(existing.id, { title, subtitle: $('#bsI', form).value.trim(), author, locked, targetWords: Number($('#bwI', form).value) || 100000 });
+        store.updateBook(existing.id, { title, subtitle: $('#bsI', form).value.trim(), author, locked, cover, targetWords: Number($('#bwI', form).value) || 100000 });
         sync.scheduleSync(300); renderCurrentView(); renderSidebarTree();
       } else {
-        const { book, firstVolId } = store.createBook({ title, subtitle: $('#bsI', form).value.trim(), author, locked, targetWords: Number($('#bwI', form).value) || 100000 });
+        const { book, firstVolId } = store.createBook({ title, subtitle: $('#bsI', form).value.trim(), author, locked, cover, targetWords: Number($('#bwI', form).value) || 100000 });
         const ch = store.createEntry({ bookId: book.id, volumeId: firstVolId, title: '第一章', content: store.settings.autoIndent ? '　　' : '', kind: 'chapter', status: 'wip' });
         sync.scheduleSync(300); navigate('editor', { bookId: book.id, entryId: ch.id });
       }
@@ -2575,7 +2710,7 @@ function openBookActionSheet(bookId) {
   const book = store.state.books[bookId];
   const dlg = $('#bookActionDialog');
   const box = $('#bookActionContent');
-  if (!book || book.deletedAt || !dlg || !box) return;
+  if (!book || book.deletedAt || !dlg || !box || dlg.open) return;
   const wc = store.bookWordCount(bookId);
   const chCount = store.listEntries({ bookId, kind: 'chapter' }).length;
   $('#bookActionTitle').textContent = book.title || '作品';
@@ -2584,6 +2719,7 @@ function openBookActionSheet(bookId) {
     <button type="button" class="action-sheet-btn" data-ba="open">打开目录</button>
     <button type="button" class="action-sheet-btn" data-ba="new-ch">新建一章</button>
     <hr class="action-sheet-sep" />
+    <button type="button" class="action-sheet-btn" data-ba="cover">封面与排版</button>
     <button type="button" class="action-sheet-btn" data-ba="export">导出作品</button>
     <button type="button" class="action-sheet-btn" data-ba="snapshots">整书快照</button>
     <button type="button" class="action-sheet-btn" data-ba="edit">编辑书名、简介与目标</button>
@@ -2591,20 +2727,25 @@ function openBookActionSheet(bookId) {
     <button type="button" class="action-sheet-btn danger" data-ba="delete">移入回收站</button>
   </div>`;
   $$('[data-ba]', box).forEach((b) => b.addEventListener('click', async () => {
+    if (!dlg.open) return;
     const act = b.dataset.ba;
     dlg.close();
+    const curBook = store.state.books[bookId];
+    if (!curBook || curBook.deletedAt) return;
     if (act === 'open') { if (checkBookUnlocked(bookId)) navigate('book', { bookId, bookTab: 'chapter' }); }
-    else if (act === 'new-ch') createAndOpenEntry(bookId, null, 'chapter');
-    else if (act === 'export') openExportBookModal(bookId);
-    else if (act === 'snapshots') openBookSnapshotsModal(bookId);
-    else if (act === 'edit') openBookDialog(bookId);
+    else if (act === 'new-ch') { if (checkBookUnlocked(bookId)) createAndOpenEntry(bookId, null, 'chapter'); }
+    else if (act === 'cover') openBookCoverDialog(bookId);
+    else if (act === 'export') { if (checkBookUnlocked(bookId)) openExportBookModal(bookId); }
+    else if (act === 'snapshots') { if (checkBookUnlocked(bookId)) openBookSnapshotsModal(bookId); }
+    else if (act === 'edit') { if (checkBookUnlocked(bookId)) openBookDialog(bookId); }
     else if (act === 'delete') {
-      if (await confirmModal('删除作品', `确定将《${book.title}》移入回收站吗？`, '删除', true)) {
+      if (!checkBookUnlocked(bookId)) return;
+      if (await confirmModal('删除作品', `确定将《${curBook.title}》移入回收站吗？`, '删除', true)) {
         store.deleteBook(bookId); await store.flush(); sync.scheduleSync(300); toast('已移入回收站'); renderCurrentView(); renderSidebarTree();
       }
     }
   }));
-  dlg.showModal();
+  safeShowModal(dlg);
 }
 
 function openNewVolumeDialog(bookId, kind) {
@@ -2669,7 +2810,7 @@ function openEntryActionSheet(entryId) {
   const entry = store.state.entries[entryId];
   const dlg = $('#entryActionDialog');
   const box = $('#entryActionContent');
-  if (!entry || entry.deletedAt || entry.purged || !dlg || !box) return;
+  if (!entry || entry.deletedAt || entry.purged || !dlg || !box || dlg.open) return;
   const siblings = store.listEntries({ bookId: entry.bookId, volumeId: entry.volumeId, kind: entry.kind });
   const idx = siblings.findIndex((x) => x.id === entryId);
   const isCh = entry.kind === 'chapter';
@@ -2710,8 +2851,11 @@ function openEntryActionSheet(entryId) {
   }));
 
   $$('[data-ea]', box).forEach((b) => b.addEventListener('click', async () => {
+    if (!dlg.open) return;
     const act = b.dataset.ea;
     dlg.close();
+    const curEntry = store.state.entries[entryId];
+    if (!curEntry || curEntry.deletedAt || curEntry.purged) return;
     if (act === 'open') return navigate('editor', { entryId });
     if (act === 'rename') return openRenameEntryDialog(entryId);
     if (act === 'meta') return openChapterMetaDialog(entryId);
@@ -2726,10 +2870,10 @@ function openEntryActionSheet(entryId) {
       return;
     }
     if (act === 'move') return openMoveEntryDialog(entryId);
-    if (act === 'copy') { toast((await copyText(`${entry.title ? `${entry.title}\n\n` : ''}${entry.content || ''}`)) ? '已复制纯文本' : '复制失败'); return; }
+    if (act === 'copy') { toast((await copyText(`${curEntry.title ? `${curEntry.title}\n\n` : ''}${curEntry.content || ''}`)) ? '已复制纯文本' : '复制失败'); return; }
     if (act === 'export') {
-      const fname = `${String(entry.title || '章节').replace(/[\\/:*?"<>|]/g, '_')}.txt`;
-      downloadTextFile(fname, `${entry.title ? `${entry.title}\n\n` : ''}${entry.content || ''}`, 'text/plain;charset=utf-8');
+      const fname = `${String(curEntry.title || '章节').replace(/[\\/:*?"<>|]/g, '_')}.txt`;
+      downloadTextFile(fname, `${curEntry.title ? `${curEntry.title}\n\n` : ''}${curEntry.content || ''}`, 'text/plain;charset=utf-8');
       toast('已导出 .txt');
       return;
     }
@@ -2738,13 +2882,13 @@ function openEntryActionSheet(entryId) {
       return;
     }
     if (act === 'delete') {
-      if (await confirmModal('移入回收站', `确定删除《${entry.title || '无题'}》？`, '删除', true)) {
+      if (await confirmModal('移入回收站', `确定删除《${curEntry.title || '无题'}》？`, '删除', true)) {
         store.softDeleteEntry(entryId); await store.flush(); sync.scheduleSync(300); toast('已移入回收站'); renderCurrentView(); renderSidebarTree();
       }
     }
   }));
 
-  dlg.showModal();
+  safeShowModal(dlg);
 }
 
 function openMoveEntryDialog(entryId) {
@@ -3297,6 +3441,15 @@ async function bootstrap() {
   const bootStart = performance.now();
   const minSplashMs = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 220 : 780;
 
+  window.addEventListener('error', (ev) => {
+    const msg = String(ev?.message || '');
+    if (msg.includes('ResizeObserver')) return;
+    console.error('[mojian:error]', msg, ev?.error || '');
+  });
+  window.addEventListener('unhandledrejection', (ev) => {
+    console.error('[mojian:rejection]', ev?.reason || '');
+  });
+
   installPlatformFallbacks();
   installKeyboardViewportHandler();
   bindGlobalEvents();
@@ -3326,7 +3479,7 @@ async function bootstrap() {
       const active = document.activeElement;
       if (!(active && active.matches('textarea, input') && $('#viewSync').contains(active))) renderSyncView();
     } else if (ev.type === 'needs-pair') {
-      if (ui.unlocked && !$('#pairDialog').open) $('#pairDialog').showModal();
+      if (ui.unlocked) safeShowModal($('#pairDialog'));
     }
   });
 
@@ -3347,7 +3500,7 @@ async function bootstrap() {
     if (pairedFromUrl) toast('配对成功');
     renderCurrentView(); renderSidebarTree();
   } else if (ping.ok && !ping.authed) {
-    if (ui.unlocked && !$('#pairDialog').open) $('#pairDialog').showModal();
+    if (ui.unlocked) safeShowModal($('#pairDialog'));
   } else {
     seedOfflineIfEmpty();
     renderCurrentView(); renderSidebarTree();
@@ -3379,8 +3532,19 @@ async function bootstrap() {
     }).catch(() => {});
   }
 
-  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
-    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  if ('serviceWorker' in navigator) {
+    if (isApkMode()) {
+      // Bundled APK already serves 100% of assets locally via AssetManager;
+      // unregistering any stale SW stops WebView from hitting appassets.androidplatform.net:443 over the network.
+      navigator.serviceWorker.getRegistrations()
+        .then((regs) => regs.forEach((r) => r.unregister().catch(() => {})))
+        .catch(() => {});
+      if (globalThis.caches?.keys) {
+        caches.keys().then((ks) => ks.forEach((k) => caches.delete(k).catch(() => {}))).catch(() => {});
+      }
+    } else if (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1') {
+      navigator.serviceWorker.register('/sw.js').catch(() => {});
+    }
   }
 
   // Silent in-app update check (runs once every 12h when enabled)

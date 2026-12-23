@@ -31,7 +31,7 @@
             android:paddingTop="1dp"
             android:paddingRight="6dp"
             android:paddingBottom="1dp"
-            android:text="LOG 12.23"
+            android:text="12/23"
             android:textColor="#FDFDFB"
             android:textSize="10sp" />
     </LinearLayout>

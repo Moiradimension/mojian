@@ -1,5 +1,6 @@
 // Pure-JS Zero-Dependency EPUB 3/2 Builder & Word-compatible .doc Exporter for 墨笺 MR-001
 // Produces valid stored (method 0) ZIP archive readable by Legado (阅读), Kindle, Apple Books, Calibre
+import { buildEpubCoverSvg } from './covers.js';
 
 const CRC_TABLE = new Uint32Array(256);
 (() => {
@@ -122,23 +123,6 @@ export function formatForPlatform(text, presetId = 'general') {
   return lines.join(p.blankLine ? '\n\n' : '\n');
 }
 
-function buildCoverSvg(title, author) {
-  const t = xmlEsc(String(title || '未命名作品').slice(0, 16));
-  const a = xmlEsc(String(author || '墨笺').slice(0, 20));
-  return `<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 1200" width="800" height="1200">
-  <rect width="800" height="1200" fill="#F3EFE5"/>
-  <rect x="44" y="44" width="712" height="1112" fill="none" stroke="#090909" stroke-width="3"/>
-  <line x1="96" y1="210" x2="704" y2="210" stroke="#090909" stroke-width="2"/>
-  <line x1="96" y1="980" x2="704" y2="980" stroke="#090909" stroke-width="1.5"/>
-  <circle cx="400" cy="430" r="110" fill="none" stroke="#090909" stroke-width="2"/>
-  <rect x="355" y="385" width="90" height="90" fill="none" stroke="#090909" stroke-width="2"/>
-  <circle cx="400" cy="320" r="10" fill="#C9283E"/>
-  <text x="400" y="680" text-anchor="middle" font-family="serif" font-size="62" font-weight="700" fill="#090909">${t}</text>
-  <text x="400" y="1055" text-anchor="middle" font-family="sans-serif" font-size="28" letter-spacing="4" fill="#333330">${a}</text>
-</svg>`;
-}
-
 export function buildEpubBytes(book, chapters, opts = {}) {
   const bookId = `urn:uuid:${book.id || 'mojian-book'}`;
   const title = book.title || '未命名作品';
@@ -168,7 +152,7 @@ p { text-indent: 2em; margin: 0.55em 0; }
 .cover { margin: 0; padding: 0; text-align: center; }
 .cover img { max-width: 100%; height: auto; }`,
     },
-    { name: 'OEBPS/cover.svg', data: buildCoverSvg(title, author) },
+    { name: 'OEBPS/cover.svg', data: buildEpubCoverSvg(book, author) },
     {
       name: 'OEBPS/cover.xhtml',
       data: `<?xml version="1.0" encoding="UTF-8"?>
