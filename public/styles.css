@@ -1058,6 +1058,10 @@ dialog::backdrop { background: var(--backdrop); backdrop-filter: blur(2px); over
 .anno-quote { font-size: 0.76rem; color: var(--ink-muted); font-style: italic; margin-bottom: 0.2rem; }
 
 /* Toast */
+.update-prog-wrap { margin-top: 0.7rem; }
+.update-prog-bar { height: 6px; border-radius: 99px; background: var(--surface); overflow: hidden; }
+.update-prog-bar > i { display: block; height: 100%; background: var(--accent); border-radius: 99px; transition: width 0.14s ease; }
+
 .toast-region { position: fixed; inset-inline: 0; bottom: calc(var(--mobile-nav-h) + 0.85rem + env(safe-area-inset-bottom, 0px)); display: flex; justify-content: center; pointer-events: none; z-index: 250; padding-inline: 1rem; }
 @media (min-width: 960px) { .toast-region { bottom: 1.4rem; } }
 body:has(#viewEditor:not([hidden])) .toast-region { bottom: calc(3.8rem + env(safe-area-inset-bottom, 0px)); }

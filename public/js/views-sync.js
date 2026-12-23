@@ -20,6 +20,7 @@ export function renderSyncView(ctx) {
     store, getSync, ui, isNightMode, tap, toast,
     renderSidebarTree, openDeviceDialog, openAppearanceDialog,
     openAppLockSetupDialog, openGlobalTrashModal, openExportBookModal,
+    onCheckUpdate,
   } = ctx;
   const sync = getSync();
   const rerender = () => renderSyncView(ctx);
@@ -59,6 +60,7 @@ export function renderSyncView(ctx) {
           <button type="button" class="btn-secondary" id="syncAppearanceBtn">主题 · 设置</button>
           <button type="button" class="btn-secondary" id="appLockBtn">${s.appLockHash ? '密码锁：已开' : '密码锁：未开'}</button>
           <button type="button" class="btn-secondary" id="syncTrashBtn">回收站 (${store.listTrash().length + store.listTrashBooks().length})</button>
+          <button type="button" class="btn-secondary" id="syncCheckUpdateBtn">检查更新</button>
         </div>
         <div class="setting-row" style="border-bottom:0;padding-bottom:0;">
           <label for="autoSyncToggle">停笔自动双向同步</label>
@@ -332,6 +334,7 @@ export function renderSyncView(ctx) {
   $('#syncAppearanceBtn')?.addEventListener('click', openAppearanceDialog);
   $('#appLockBtn')?.addEventListener('click', openAppLockSetupDialog);
   $('#syncTrashBtn')?.addEventListener('click', openGlobalTrashModal);
+  $('#syncCheckUpdateBtn')?.addEventListener('click', (e) => onCheckUpdate?.(e.currentTarget));
   $('#lanSelect')?.addEventListener('change', (e) => { ui.selectedLanIdx = Number(e.target.value) || 0; rerender(); });
   $('#copyLanUrlBtn')?.addEventListener('click', async () => toast((await copyText(selectedLan?.url || '')) ? '已复制' : '复制失败'));
   $('#copyPairDeepBtn')?.addEventListener('click', async () => toast((await copyText(selectedLan?.apkDeepLink || '')) ? '已复制配对链接' : '复制失败'));

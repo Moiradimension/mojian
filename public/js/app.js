@@ -5,6 +5,7 @@ import { computeLineDiff, buildDiffHunks, splitTxtIntoChapters, generateNameEntr
 import { buildEpubBytes, buildDocxBytes, buildWordDocHtml, PLATFORM_PRESETS, formatForPlatform } from './epub.js';
 import { extractDocumentText } from './docx.js';
 import { proofreadChapter } from './proofread.js';
+import { checkForUpdate, getCurrentAppVersion, openUpdateDialog } from './updater.js';
 import { PAPER_PRESETS, UI_MODES, KIND_CODES, STATUS_CODES, EMPTY_SVG, NAME_CATEGORIES, renderNameGridHtml } from './constants.js';
 import { $, $$, isDesktop, isApkMode, pad2, pad3, syncStatusCode, openModal, confirmModal, createToaster } from './modals.js';
 import { createUndoController } from './undo.js';
@@ -32,6 +33,7 @@ const ui = {
   timerEndAt: null, timerInterval: null, nameCat: 'modern', nameList: [],
   dragEntryId: null, timelineSort: 'order', compareEntryId: '', showBoundOutline: false,
   unlocked: false, unlockedBooks: new Set(), hiddenAt: 0, isComposing: false, ttsActive: false,
+  pendingUpdate: null,
   loadedFontFaces: new Map(),
 };
 
@@ -653,6 +655,9 @@ function renderShelf() {
       <button type="button" class="btn-primary pill-add" id="shelfNewBookBtn">新建</button>
     </header>
     <div class="page-inner">
+      ${ui.pendingUpdate?.hasUpdate && ui.pendingUpdate.latestVersion !== store.settings.skippedUpdateVersion
+        ? `<div class="inline-banner" style="margin:0 0 0.75rem;"><span>发现新版本 v${escapeHtml(ui.pendingUpdate.latestVersion)}</span><span style="display:flex;gap:0.4rem;flex:none;"><button type="button" class="mini-btn active" id="shelfUpdateOpenBtn">查看更新</button><button type="button" class="mini-btn" id="shelfUpdateDismissBtn">忽略</button></span></div>`
+        : ''}
       ${conflictEntries.length ? `<div class="inline-banner" style="margin:0 0 0.75rem;"><span>有 ${conflictEntries.length} 处同步冲突副本待合并</span><button type="button" class="mini-btn" data-open-entry="${escapeHtml(conflictEntries[0].id)}">去查看</button></div>` : ''}
       ${showBackupHint ? `<div class="inline-banner" style="margin:0 0 0.9rem;"><span>已 ${daysSinceBackup} 天未同步或备份</span><button type="button" class="mini-btn" data-nav="sync">去同步</button></div>` : ''}
       <section class="today-strip" aria-label="今日写作">
@@ -700,6 +705,15 @@ function renderShelf() {
   $('#shelfNameGenBtn')?.addEventListener('click', openNameGeneratorModal);
   $('#editGoalBtn')?.addEventListener('click', openGoalDialog);
   $('#openTrashFromShelfBtn')?.addEventListener('click', () => openGlobalTrashModal());
+  $('#shelfUpdateOpenBtn')?.addEventListener('click', () => {
+    if (ui.pendingUpdate?.hasUpdate) openUpdateDialog(ui.pendingUpdate, { store, toast });
+  });
+  $('#shelfUpdateDismissBtn')?.addEventListener('click', () => {
+    if (!ui.pendingUpdate?.latestVersion) return;
+    store.updateSettings({ skippedUpdateVersion: ui.pendingUpdate.latestVersion });
+    toast(`已忽略 v${ui.pendingUpdate.latestVersion}`);
+    renderShelf();
+  });
 
   // Interactive heatmap day readout
   const renderHmDetail = (idx) => {
@@ -1162,11 +1176,32 @@ function renderBookView() {
   });
 }
 
+async function runManualUpdateCheck(triggerBtn = null) {
+  const prevText = triggerBtn?.textContent || '';
+  if (triggerBtn) { triggerBtn.disabled = true; triggerBtn.textContent = '检查中…'; }
+  try {
+    const res = await checkForUpdate({ force: true, store, isLocalServer: Boolean(sync?.isLocal) });
+    if (res?.hasUpdate) {
+      ui.pendingUpdate = res;
+      if ($('#appearanceDialog')?.open) $('#appearanceDialog').close();
+      openUpdateDialog(res, { store, toast });
+      if (ui.view === 'shelf') renderShelf();
+    } else {
+      toast(`已是最新版本 (v${res?.currentVersion || getCurrentAppVersion().version})`);
+    }
+  } catch (err) {
+    toast(err?.message || '检查更新失败');
+  } finally {
+    if (triggerBtn) { triggerBtn.disabled = false; triggerBtn.textContent = prevText || '检查更新'; }
+  }
+}
+
 // View wrappers (delegated to modular ES views)
 const getViewCtx = () => ({
   store, getSync: () => sync, ui, isNightMode, tap, toast, navigate,
   renderSidebarTree, openBookFindReplaceModal, openDeviceDialog,
   openAppearanceDialog, openAppLockSetupDialog, openGlobalTrashModal, openExportBookModal,
+  onCheckUpdate: runManualUpdateCheck,
 });
 const renderIdeasView = () => renderIdeasViewMod(getViewCtx());
 const renderSearchView = () => renderSearchViewMod(getViewCtx());
@@ -2270,12 +2305,18 @@ function openAppearanceDialog() {
       <div class="setting-row"><label for="optQuoteStyle">默认引号</label><select id="optQuoteStyle"><option value="cn" ${cur.punctPreset === 'cn' ? 'selected' : ''}>“”</option><option value="corner" ${cur.punctPreset === 'corner' ? 'selected' : ''}>「」</option></select></div>
       <div class="setting-row"><label for="optWidth">电脑版心宽度</label><select id="optWidth"><option value="narrow" ${cur.focusWidth === 'narrow' ? 'selected' : ''}>窄版</option><option value="normal" ${cur.focusWidth === 'normal' ? 'selected' : ''}>标准</option><option value="wide" ${cur.focusWidth === 'wide' ? 'selected' : ''}>宽幅</option></select></div>
       <div class="setting-row"><label for="optShowChTarget">显示单章字数提示</label><input id="optShowChTarget" type="checkbox" ${cur.showChapterTarget !== false ? 'checked' : ''} /></div>
-      <div class="setting-row" style="border-bottom:0;${cur.showChapterTarget === false ? 'opacity:0.45;' : ''}">
+      <div class="setting-row" style="${cur.showChapterTarget === false ? 'opacity:0.45;' : ''}">
         <label for="optChMin">单章目标区间</label>
         <span style="display:flex;gap:0.3rem;align-items:center;">
           <input id="optChMin" type="number" min="100" step="100" style="width:74px;padding:0.24rem 0.4rem;" value="${cur.chapterTargetMin || 2000}" />–
           <input id="optChMax" type="number" min="100" step="100" style="width:74px;padding:0.24rem 0.4rem;" value="${cur.chapterTargetMax || 4000}" />
         </span>
+      </div>
+      <div class="field-label" style="margin-top:0.85rem;">版本与更新</div>
+      <div class="setting-row"><label for="optAutoCheckUpdate">启动时自动检测更新</label><input id="optAutoCheckUpdate" type="checkbox" ${cur.autoCheckUpdate !== false ? 'checked' : ''} /></div>
+      <div class="setting-row" style="border-bottom:0;">
+        <span style="font-size:0.86rem;color:var(--ink-muted);">当前版本 <strong class="mono" style="color:var(--ink);">v${escapeHtml(getCurrentAppVersion().version)}</strong></span>
+        <button type="button" class="btn-secondary" id="optCheckUpdateBtn">检查更新</button>
       </div>
     `;
 
@@ -2342,6 +2383,11 @@ function openAppearanceDialog() {
     };
     $('#optChMin', box)?.addEventListener('change', applyChRange);
     $('#optChMax', box)?.addEventListener('change', applyChRange);
+    $('#optAutoCheckUpdate', box)?.addEventListener('change', (e) => {
+      store.updateSettings({ autoCheckUpdate: e.target.checked });
+      toast(e.target.checked ? '已开启自动检测更新' : '已关闭自动检测更新');
+    });
+    $('#optCheckUpdateBtn', box)?.addEventListener('click', (e) => runManualUpdateCheck(e.currentTarget));
   };
   dlg._rerender = () => render(null);
   render(null);
@@ -3322,6 +3368,18 @@ async function bootstrap() {
   if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
     navigator.serviceWorker.register('/sw.js').catch(() => {});
   }
+
+  // Silent in-app update check (runs once every 12h when enabled)
+  setTimeout(() => {
+    checkForUpdate({ force: false, store, isLocalServer: Boolean(sync?.isLocal) })
+      .then((res) => {
+        if (res?.hasUpdate && res.latestVersion !== store.settings.skippedUpdateVersion) {
+          ui.pendingUpdate = res;
+          if (ui.view === 'shelf' && ui.unlocked) renderShelf();
+        }
+      })
+      .catch(() => {});
+  }, 4000);
 }
 
 bootstrap();

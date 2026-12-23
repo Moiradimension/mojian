@@ -1,0 +1,19 @@
+{
+  "version": "1.5.0",
+  "versionCode": 26,
+  "publishedAt": "2026-12-23T08:22:00Z",
+  "htmlUrl": "https://github.com/Moiradimension/mojian/releases/tag/v1.5.0",
+  "notes": "墨笺 v1.5.0：本地优先中文小说写作工具（Android + Windows 桌面端），支持应用内自动检测与更新、三档纸本/纯净写作模式、智能本地校对、局域网与 WebDAV 加密同步。",
+  "apkAsset": {
+    "name": "mojian-v1.5.0.apk",
+    "url": "https://github.com/Moiradimension/mojian/releases/download/v1.5.0/mojian-v1.5.0.apk",
+    "size": 8440317,
+    "sha256": "8894485030E9592026F4E4C5D89DF888060CF7FE80CE5ABC5789B6169B9AFC15"
+  },
+  "winAsset": {
+    "name": "mojian-windows-v1.5.0.zip",
+    "url": "https://github.com/Moiradimension/mojian/releases/download/v1.5.0/mojian-windows-v1.5.0.zip",
+    "size": 8482866,
+    "sha256": "2149C9691B4289F23379F1288E23E4C627961F8358806450B1CCB0E830C8D512"
+  }
+}

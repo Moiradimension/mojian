@@ -45,6 +45,9 @@ const DEFAULT_SETTINGS = {
   searchHistory: [],
   ignoreWords: [],
   demoSeeded: false,
+  autoCheckUpdate: true,
+  lastUpdateCheckAt: 0,
+  skippedUpdateVersion: '',
   appLockHash: '',        // PBKDF2-SHA256 hash when App Lock enabled
   useBiometric: false,    // Native Android BiometricPrompt unlock
   lockFailCount: 0,

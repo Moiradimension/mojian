@@ -53,11 +53,21 @@ const DISCOVER_PORT = Number(process.env.MOJIAN_DISCOVER_PORT || 3781);
 const HOST = process.env.HOST || '0.0.0.0';
 const APP_VERSION = (() => {
   try {
-    return JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version || '1.4.0';
+    return JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version || '1.5.0';
   } catch {
-    return '1.4.0';
+    return '1.5.0';
   }
 })();
+let updateCache = { at: 0, data: null };
+function compareSemverSimple(a, b) {
+  const pa = String(a || '').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = String(b || '').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i++) {
+    if ((pa[i] || 0) < (pb[i] || 0)) return -1;
+    if ((pa[i] || 0) > (pb[i] || 0)) return 1;
+  }
+  return 0;
+}
 const MAX_BODY_BYTES = 25 * 1024 * 1024; // 25 MB safety cap
 
 const MIME = {
@@ -1219,6 +1229,125 @@ const server = http.createServer(async (req, res) => {
       globalSeq: store.globalSeq,
       serverTime: Date.now(),
     });
+  }
+
+  // Loopback-only GitHub Release update checker (cached 6h; rate-limit-safe fallback chain)
+  if (pathname === '/api/check-update' && req.method === 'GET') {
+    if (!isStrictLoopback(req)) return json(403, { ok: false, error: '仅限本机访问' });
+    const force = urlObj.searchParams.get('force') === '1';
+    const now = Date.now();
+    if (!force && updateCache.data && now - updateCache.at < 6 * 3600 * 1000) {
+      return json(200, { ...updateCache.data, cached: true });
+    }
+    const buildPayload = ({ latestVersion, htmlUrl, notes, publishedAt, apkAsset, winAsset, source }) => ({
+      ok: true,
+      source,
+      currentVersion: APP_VERSION,
+      latestVersion,
+      hasUpdate: compareSemverSimple(APP_VERSION, latestVersion) < 0,
+      htmlUrl: htmlUrl || 'https://github.com/Moiradimension/mojian/releases/latest',
+      notes: String(notes || '').slice(0, 1200),
+      publishedAt: publishedAt || '',
+      apkAsset: apkAsset || null,
+      winAsset: winAsset || null,
+    });
+    const errors = [];
+    // 1) Try GitHub Releases API (richest metadata; may hit 60/hr unauth IP rate limit)
+    try {
+      const resp = await fetch('https://api.github.com/repos/Moiradimension/mojian/releases/latest', {
+        headers: {
+          Accept: 'application/vnd.github+json',
+          'User-Agent': `Mojian-Desktop/${APP_VERSION}`,
+        },
+        signal: AbortSignal.timeout(6000),
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const rel = await resp.json();
+      const latestVersion = String(rel.tag_name || '').replace(/^v/i, '').trim();
+      const assets = Array.isArray(rel.assets) ? rel.assets : [];
+      const apk = assets.find((a) => /\.apk$/i.test(a.name || ''));
+      const win = assets.find((a) => /windows.*\.zip$/i.test(a.name || ''));
+      const payload = buildPayload({
+        source: 'github-api',
+        latestVersion,
+        htmlUrl: rel.html_url,
+        notes: rel.body,
+        publishedAt: rel.published_at,
+        apkAsset: apk ? { name: apk.name, url: apk.browser_download_url, size: Number(apk.size || 0) } : null,
+        winAsset: win ? { name: win.name, url: win.browser_download_url, size: Number(win.size || 0) } : null,
+      });
+      updateCache = { at: now, data: payload };
+      return json(200, payload);
+    } catch (err) {
+      errors.push(`api:${err.message}`);
+    }
+    // 2) Fallback: zero-rate-limit raw release.json on main
+    try {
+      const resp = await fetch(`https://raw.githubusercontent.com/Moiradimension/mojian/main/release.json${force ? `?t=${now}` : ''}`, {
+        headers: { 'User-Agent': `Mojian-Desktop/${APP_VERSION}` },
+        signal: AbortSignal.timeout(6000),
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const meta = await resp.json();
+      const latestVersion = String(meta.version || '').replace(/^v/i, '').trim();
+      if (!latestVersion) throw new Error('missing version');
+      const payload = buildPayload({
+        source: 'raw-meta',
+        latestVersion,
+        htmlUrl: meta.htmlUrl,
+        notes: meta.notes,
+        publishedAt: meta.publishedAt,
+        apkAsset: meta.apkAsset,
+        winAsset: meta.winAsset,
+      });
+      updateCache = { at: now, data: payload };
+      return json(200, payload);
+    } catch (err) {
+      errors.push(`meta:${err.message}`);
+    }
+    // 3) Fallback: zero-rate-limit web redirect /releases/latest + expanded_assets
+    try {
+      const redir = await fetch('https://github.com/Moiradimension/mojian/releases/latest', {
+        redirect: 'manual',
+        headers: { 'User-Agent': `Mojian-Desktop/${APP_VERSION}` },
+        signal: AbortSignal.timeout(6000),
+      });
+      const loc = redir.headers.get('location') || '';
+      const m = loc.match(/\/releases\/tag\/(v?[\d.]+)/i);
+      if (!m) throw new Error(`redirect=${redir.status}`);
+      const tag = m[1];
+      const latestVersion = tag.replace(/^v/i, '');
+      let apkAsset = null;
+      let winAsset = null;
+      try {
+        const exp = await fetch(`https://github.com/Moiradimension/mojian/releases/expanded_assets/${encodeURIComponent(tag)}`, {
+          headers: { 'User-Agent': `Mojian-Desktop/${APP_VERSION}` },
+          signal: AbortSignal.timeout(6000),
+        });
+        if (exp.ok) {
+          const html = await exp.text();
+          const links = [...new Set([...html.matchAll(/\/Moiradimension\/mojian\/releases\/download\/[^"'\s<>]+/g)].map((x) => x[0]))];
+          const apkRel = links.find((l) => /\.apk$/i.test(l));
+          const winRel = links.find((l) => /windows.*\.zip$/i.test(l));
+          if (apkRel) apkAsset = { name: path.basename(apkRel), url: `https://github.com${apkRel}`, size: 0 };
+          if (winRel) winAsset = { name: path.basename(winRel), url: `https://github.com${winRel}`, size: 0 };
+        }
+      } catch { /* optional assets scrape */ }
+      const payload = buildPayload({
+        source: 'web-redirect',
+        latestVersion,
+        htmlUrl: `https://github.com/Moiradimension/mojian/releases/tag/${tag}`,
+        notes: '',
+        publishedAt: '',
+        apkAsset,
+        winAsset,
+      });
+      updateCache = { at: now, data: payload };
+      return json(200, payload);
+    } catch (err) {
+      errors.push(`web:${err.message}`);
+    }
+    return json(502, { ok: false, error: `暂时无法连接 GitHub（${errors.join(' / ')}）` });
   }
 
   // Loopback-only lightweight desktop tray status (incoming phone beams + latest chapter)

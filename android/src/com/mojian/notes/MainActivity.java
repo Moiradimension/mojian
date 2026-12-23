@@ -6,6 +6,7 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Color;
@@ -920,6 +921,195 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void webdavFetch(String reqId, String method, String urlStr, String username, String password, String body) {
             new Thread(new WebdavTask(reqId, method, urlStr, username, password, body)).start();
+        }
+
+        @JavascriptInterface
+        public String getAppVersion() {
+            try {
+                PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+                long code = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P ? pi.getLongVersionCode() : pi.versionCode;
+                return "{\"version\":" + jsQuote(pi.versionName) + ",\"versionCode\":" + code + "}";
+            } catch (Exception e) {
+                return "{\"version\":\"1.5.0\",\"versionCode\":26}";
+            }
+        }
+
+        @JavascriptInterface
+        public boolean canInstallPackages() {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                return getPackageManager().canRequestPackageInstalls();
+            }
+            return true;
+        }
+
+        @JavascriptInterface
+        public void downloadAndInstallApk(String reqId, String urlStr, long expectedSize) {
+            new Thread(new DownloadUpdateTask(reqId, urlStr, expectedSize)).start();
+        }
+
+        @JavascriptInterface
+        public void installPendingApk(String reqId) {
+            runOnUiThread(() -> triggerApkInstall(reqId));
+        }
+
+        @JavascriptInterface
+        public void openExternalUrl(String urlStr) {
+            runOnUiThread(() -> {
+                try {
+                    if (urlStr == null || (!urlStr.startsWith("https://") && !urlStr.startsWith("http://"))) return;
+                    Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(urlStr));
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(intent);
+                } catch (Exception e) {
+                    Toast.makeText(MainActivity.this, "无法打开链接", Toast.LENGTH_SHORT).show();
+                }
+            });
+        }
+    }
+
+    private static boolean isAllowedUpdateUrl(String urlStr) {
+        try {
+            URL u = new URL(urlStr);
+            if (!"https".equalsIgnoreCase(u.getProtocol())) return false;
+            String h = u.getHost() == null ? "" : u.getHost().toLowerCase(Locale.US);
+            return "github.com".equals(h) || "api.github.com".equals(h) || h.endsWith(".githubusercontent.com");
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void emitUpdateProgress(String reqId, int percent, long received, long total, String status, String errMsg) {
+        runOnUiThread(() -> {
+            if (webView == null) return;
+            String js = "(function(){if(window.__mojianUpdateProgress){window.__mojianUpdateProgress("
+                    + jsQuote(reqId) + "," + percent + "," + received + "," + total + ","
+                    + jsQuote(status) + "," + jsQuote(errMsg) + ");}})();";
+            webView.evaluateJavascript(js, null);
+        });
+    }
+
+    private void triggerApkInstall(String reqId) {
+        File apk = UpdateFileProvider.getUpdateApkFile(this);
+        if (!apk.exists() || apk.length() < 100000) {
+            emitUpdateProgress(reqId, 0, 0, 0, "error", "安装包不存在，请重新下载");
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !getPackageManager().canRequestPackageInstalls()) {
+            emitUpdateProgress(reqId, 100, apk.length(), apk.length(), "needs-permission", "请在系统设置中允许「墨笺」安装应用");
+            try {
+                Intent perm = new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + getPackageName()));
+                perm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(perm);
+            } catch (Exception ignored) {}
+            return;
+        }
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(UpdateFileProvider.getUpdateApkUri(), "application/vnd.android.package-archive");
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+            emitUpdateProgress(reqId, 100, apk.length(), apk.length(), "installing", null);
+        } catch (Exception e) {
+            emitUpdateProgress(reqId, 100, apk.length(), apk.length(), "error", "拉起安装器失败：" + e.getMessage());
+        }
+    }
+
+    private final class DownloadUpdateTask implements Runnable {
+        private final String reqId, initialUrl;
+        private final long expectedSize;
+
+        DownloadUpdateTask(String reqId, String urlStr, long expectedSize) {
+            this.reqId = reqId;
+            this.initialUrl = urlStr;
+            this.expectedSize = expectedSize;
+        }
+
+        @Override
+        public void run() {
+            HttpURLConnection conn = null;
+            File outFile = UpdateFileProvider.getUpdateApkFile(MainActivity.this);
+            File partFile = new File(outFile.getParentFile(), UpdateFileProvider.APK_NAME + ".part");
+            try {
+                if (partFile.exists()) partFile.delete();
+                String curUrl = initialUrl;
+                int redirects = 0;
+                while (true) {
+                    if (!isAllowedUpdateUrl(curUrl)) {
+                        throw new IOException("拒绝非 GitHub HTTPS 下载地址");
+                    }
+                    conn = (HttpURLConnection) new URL(curUrl).openConnection();
+                    conn.setConnectTimeout(15000);
+                    conn.setReadTimeout(30000);
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setRequestProperty("User-Agent", "Mojian-Android-Updater");
+                    int code = conn.getResponseCode();
+                    if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                        String loc = conn.getHeaderField("Location");
+                        conn.disconnect();
+                        conn = null;
+                        if (loc == null || ++redirects > 6) throw new IOException("下载重定向异常");
+                        curUrl = new URL(new URL(curUrl), loc).toString();
+                        continue;
+                    }
+                    if (code < 200 || code >= 300) {
+                        throw new IOException("下载失败 (HTTP " + code + ")");
+                    }
+                    break;
+                }
+
+                long total = conn.getContentLengthLong();
+                if (total <= 0 && expectedSize > 0) total = expectedSize;
+
+                long received = 0;
+                long lastEmit = 0;
+                byte[] buf = new byte[16384];
+                try (InputStream is = conn.getInputStream();
+                     FileOutputStream fos = new FileOutputStream(partFile)) {
+                    int n;
+                    while ((n = is.read(buf)) != -1) {
+                        fos.write(buf, 0, n);
+                        received += n;
+                        long now = System.currentTimeMillis();
+                        if (now - lastEmit >= 120) {
+                            int pct = total > 0 ? (int) Math.min(99, (received * 100) / total) : 0;
+                            emitUpdateProgress(reqId, pct, received, total, "downloading", null);
+                            lastEmit = now;
+                        }
+                    }
+                    fos.getFD().sync();
+                }
+
+                emitUpdateProgress(reqId, 100, received, total > 0 ? total : received, "verifying", null);
+                if (expectedSize > 0 && partFile.length() != expectedSize) {
+                    throw new IOException("安装包校验失败（大小不一致）");
+                }
+                if (partFile.length() < 100000) {
+                    throw new IOException("下载文件过小，可能已损坏");
+                }
+                // Verify ZIP/APK signature magic bytes (PK\x03\x04)
+                try (InputStream chk = new java.io.FileInputStream(partFile)) {
+                    byte[] magic = new byte[4];
+                    if (chk.read(magic) != 4 || magic[0] != 0x50 || magic[1] != 0x4B || magic[2] != 0x03 || magic[3] != 0x04) {
+                        throw new IOException("安装包格式异常");
+                    }
+                }
+                // Verify APK package matches com.mojian.notes
+                PackageInfo archive = getPackageManager().getPackageArchiveInfo(partFile.getAbsolutePath(), 0);
+                if (archive == null || !getPackageName().equals(archive.packageName)) {
+                    throw new IOException("安装包签名包名不匹配");
+                }
+                if (outFile.exists()) outFile.delete();
+                if (!partFile.renameTo(outFile)) {
+                    throw new IOException("写入更新缓存失败");
+                }
+                runOnUiThread(() -> triggerApkInstall(reqId));
+            } catch (Exception e) {
+                if (partFile.exists()) partFile.delete();
+                emitUpdateProgress(reqId, 0, 0, 0, "error", e.getMessage() == null ? "下载失败" : e.getMessage());
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
         }
     }
 
