@@ -270,6 +270,16 @@
           <button type="button" class="mini-btn" data-sel-act="find">查找</button>
         </div>
 
+        <!-- Quiet Author Note Collapsible Drawer (chapters only, never counted in wordCount) -->
+        <details id="authorNoteBox" class="author-note-box" hidden>
+          <summary>
+            <span>作者有话说 / 章末备注</span>
+            <span id="authorNoteCount" class="muted-note" style="margin:0;font-size:0.72rem;">未填写</span>
+          </summary>
+          <label for="authorNoteInput" class="sr-only">作者有话说</label>
+          <textarea id="authorNoteInput" class="author-note-input" placeholder="记录本章感想、修改备忘或发帖附言（不计入正文字数）…"></textarea>
+        </details>
+
         <!-- Subtle Prev / Next Chapter Strip (auto-hidden when keyboard is open) -->
         <div id="chapterNavStrip" class="chapter-nav-strip" hidden aria-label="章节翻页">
           <button type="button" class="chapter-nav-btn" id="edPrevChBtn">‹ 上一章</button>
@@ -345,6 +355,7 @@
       <button type="button" class="menu-item" data-ed-action="names">起名器</button>
       <hr class="menu-sep" />
       <button type="button" class="menu-item" data-ed-action="copy">复制纯文本</button>
+      <button type="button" class="menu-item" data-ed-action="copy-platform">按平台规范复制正文</button>
       <button type="button" class="menu-item" data-ed-action="export-txt">导出本章文本</button>
       <button type="button" class="menu-item" data-ed-action="beam">发送到快传板</button>
       <button type="button" class="menu-item" data-ed-action="move">移动分卷或作品</button>

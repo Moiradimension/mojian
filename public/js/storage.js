@@ -1,10 +1,10 @@
-// Split IndexedDB v2 storage for 墨笺 MR-001
-// Losslessly migrates legacy single-key v1 state ('kv: state') on first launch.
-// Per-record object stores keep saves millisecond-fast even at 2M+ words!
-import { uid, countNovelWords, dateKey, detectDeviceLabel } from './utils.js';
+// Split IndexedDB v3 storage for 墨笺 v2.0 (books, volumes, entries, beams, snapshots, fonts, media)
+// Losslessly migrates legacy v1/v2 records & content-addresses cover images via SHA-256 media store.
+import { uid, countNovelWords, dateKey, detectDeviceLabel, sha256Hex } from './utils.js';
+import { recordDiag } from './diag.js';
 
 const DB_NAME = 'mojian-db';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 
 const STORE_KV = 'kv';
 const STORE_BOOKS = 'books';
@@ -13,6 +13,7 @@ const STORE_ENTRIES = 'entries';
 const STORE_BEAMS = 'beams';
 const STORE_SNAPSHOTS = 'snapshots';
 const STORE_FONTS = 'fonts';
+const STORE_MEDIA = 'media';
 
 const ENTITY_STORES = {
   books: STORE_BOOKS,
@@ -31,6 +32,7 @@ const DEFAULT_SETTINGS = {
   autoIndent: true,
   typewriterMode: false,
   paraFocus: false,
+  keepScreenOn: false,    // Android FLAG_KEEP_SCREEN_ON while writing
   showPunctBar: true,
   punctPreset: 'cn',      // cn (“”) | corner (「」)
   focusWidth: 'normal',   // narrow | normal | wide
@@ -40,9 +42,9 @@ const DEFAULT_SETTINGS = {
   chapterTargetMin: 2000,
   chapterTargetMax: 4000,
   defaultAuthor: '',
-  customPunct: [],        // user-added punctuation items e.g. [{ label:'『』', insert:'『', pairClose:'』' }]
+  customPunct: [],        // user-added punctuation items
   quickWords: [],         // user-added quick-insert character names / terms
-  updateMirrorUrl: '',    // optional proxy/mirror URL prefix for mainland China
+  updateMirrorUrl: '',    // optional HTTPS mirror prefix for mainland China
   autoSync: true,
   haptics: true,
   milestoneToast: true,
@@ -72,6 +74,7 @@ const DEFAULT_SETTINGS = {
     e2eeKey: '',          // Optional client-side AES-256-GCM passphrase
     autoBackup: false,
     lastSyncAt: null,
+    lastEtag: '',
   },
 };
 
@@ -111,6 +114,7 @@ function openDb() {
         s.createIndex('entryId', 'entryId', { unique: false });
       }
       if (!db.objectStoreNames.contains(STORE_FONTS)) db.createObjectStore(STORE_FONTS, { keyPath: 'id' });
+      if (!db.objectStoreNames.contains(STORE_MEDIA)) db.createObjectStore(STORE_MEDIA, { keyPath: 'hash' });
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => resolve(null);
@@ -148,13 +152,14 @@ function idbGetByIndex(db, storeName, indexName, val) {
 }
 
 function idbPut(db, storeName, value, key) {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     if (!db) return resolve();
     const tx = db.transaction(storeName, 'readwrite');
     const s = tx.objectStore(storeName);
-    const req = key !== undefined ? s.put(value, key) : s.put(value);
-    req.onsuccess = () => resolve();
-    req.onerror = () => resolve();
+    if (key !== undefined) s.put(value, key); else s.put(value);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error('IndexedDB 写入失败'));
+    tx.onabort = () => reject(tx.error || new Error('IndexedDB 事务中止（可能存储空间不足）'));
   });
 }
 
@@ -162,16 +167,26 @@ function idbDelete(db, storeName, key) {
   return new Promise((resolve) => {
     if (!db) return resolve();
     const tx = db.transaction(storeName, 'readwrite');
-    const req = tx.objectStore(storeName).delete(key);
-    req.onsuccess = () => resolve();
-    req.onerror = () => resolve();
+    tx.objectStore(storeName).delete(key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => resolve();
+    tx.onabort = () => resolve();
   });
+}
+
+// Synchronous global media resolver so pure cover renderers stay sync without breaking existing APIs
+const globalMediaMap = new Map();
+export function resolveMediaDataUrl(hash) {
+  if (!hash || typeof hash !== 'string') return '';
+  return globalMediaMap.get(hash) || '';
 }
 
 export class LocalStore {
   constructor() {
     this.db = null;
     this.saveTimer = null;
+    this.onStorageError = null;
+    this.mediaMap = new Map(); // hash -> dataUrl
     this.pendingWrites = {
       books: new Set(),
       volumes: new Set(),
@@ -207,7 +222,6 @@ export class LocalStore {
   async init() {
     this.db = await openDb();
     if (!this.db) {
-      // localStorage fallback
       try {
         const raw = localStorage.getItem('mojian:meta:v2');
         if (raw) Object.assign(this.state, JSON.parse(raw));
@@ -234,18 +248,26 @@ export class LocalStore {
         webdavLocal: { ...DEFAULT_SETTINGS.webdavLocal, ...(meta.settings?.webdavLocal || {}) },
       };
 
-      const [books, volumes, entries, beams] = await Promise.all([
+      const [books, volumes, entries, beams, mediaRows] = await Promise.all([
         idbGetAll(this.db, STORE_BOOKS),
         idbGetAll(this.db, STORE_VOLUMES),
         idbGetAll(this.db, STORE_ENTRIES),
         idbGetAll(this.db, STORE_BEAMS),
+        this.db.objectStoreNames.contains(STORE_MEDIA) ? idbGetAll(this.db, STORE_MEDIA) : Promise.resolve([]),
       ]);
       for (const b of books) this.state.books[b.id] = b;
       for (const v of volumes) this.state.volumes[v.id] = v;
       for (const e of entries) this.state.entries[e.id] = e;
       for (const bm of beams) this.state.beams[bm.id] = bm;
+      for (const m of mediaRows) {
+        if (m?.hash && m?.dataUrl) {
+          this.mediaMap.set(m.hash, m.dataUrl);
+          globalMediaMap.set(m.hash, m.dataUrl);
+        }
+      }
+      // Clean up legacy v1 giant blob key if still sitting around
+      idbDelete(this.db, STORE_KV, 'state').catch(() => {});
     } else {
-      // Seamless lossless migration from v1 single-key ('kv: state')
       const legacy = await idbGet(this.db, STORE_KV, 'state');
       if (legacy && typeof legacy === 'object') {
         this.state.books = legacy.books || {};
@@ -263,17 +285,74 @@ export class LocalStore {
           ...(legacy.settings || {}),
           webdavLocal: { ...DEFAULT_SETTINGS.webdavLocal, ...(legacy.settings?.webdavLocal || {}) },
         };
-        // Persist every migrated record into v2 split stores right away
         for (const col of ['books', 'volumes', 'entries', 'beams']) {
           for (const id of Object.keys(this.state[col])) this.pendingWrites[col].add(id);
         }
         this.pendingWrites.meta = true;
         await this.flush();
+        await idbDelete(this.db, STORE_KV, 'state');
       }
     }
 
+    await this.migrateInlineCoverImages();
     this.ensureDefaults();
     this.hydrateSecretsFromKeystore();
+  }
+
+  // Content-addressed media store for cover images (keeps books JSON tiny & deduplicated across snapshots)
+  async putMediaDataUrl(dataUrl) {
+    if (!dataUrl || typeof dataUrl !== 'string' || !/^data:image\/(jpeg|png|webp);base64,/i.test(dataUrl)) {
+      return '';
+    }
+    const hash = await sha256Hex(dataUrl);
+    this.mediaMap.set(hash, dataUrl);
+    globalMediaMap.set(hash, dataUrl);
+    if (this.db && this.db.objectStoreNames.contains(STORE_MEDIA)) {
+      try {
+        await idbPut(this.db, STORE_MEDIA, {
+          hash,
+          dataUrl,
+          size: dataUrl.length,
+          createdAt: Date.now(),
+        });
+      } catch (err) {
+        recordDiag('error', 'media', '保存封面附件失败', err?.message || '');
+      }
+    }
+    return hash;
+  }
+
+  getMediaDataUrl(hash) {
+    if (!hash) return '';
+    return this.mediaMap.get(hash) || globalMediaMap.get(hash) || '';
+  }
+
+  hasMedia(hash) {
+    return Boolean(hash && (this.mediaMap.has(hash) || globalMediaMap.has(hash)));
+  }
+
+  listReferencedMediaHashes() {
+    const set = new Set();
+    for (const b of Object.values(this.state.books)) {
+      if (b && !b.purged && b.cover?.imageHash) set.add(b.cover.imageHash);
+    }
+    return Array.from(set);
+  }
+
+  async migrateInlineCoverImages() {
+    let migrated = false;
+    for (const b of Object.values(this.state.books)) {
+      if (!b || b.purged || !b.cover || typeof b.cover !== 'object') continue;
+      if (typeof b.cover.image === 'string' && /^data:image\/(jpeg|png|webp);base64,/i.test(b.cover.image)) {
+        const hash = await this.putMediaDataUrl(b.cover.image);
+        if (hash) {
+          b.cover = { ...b.cover, imageHash: hash, image: '' };
+          this.pendingWrites.books.add(b.id);
+          migrated = true;
+        }
+      }
+    }
+    if (migrated) await this.flush();
   }
 
   hydrateSecretsFromKeystore() {
@@ -393,11 +472,13 @@ export class LocalStore {
     if (!this.db) {
       try {
         localStorage.setItem('mojian:meta:v2', JSON.stringify(this.state));
-      } catch { /* ignore */ }
+      } catch (err) {
+        recordDiag('error', 'storage', 'localStorage 写入失败', err?.message || '');
+        this.onStorageError?.(err);
+      }
       return;
     }
 
-    // Grab and clear pending sets atomically
     const toWrite = {};
     const toDelete = {};
     for (const col of ['books', 'volumes', 'entries', 'beams']) {
@@ -409,25 +490,48 @@ export class LocalStore {
     const writeMeta = this.pendingWrites.meta;
     this.pendingWrites.meta = false;
 
-    const totalOps = writeMeta + Object.values(toWrite).reduce((s, a) => s + a.length, 0) + Object.values(toDelete).reduce((s, a) => s + a.length, 0);
+    const totalOps = (writeMeta ? 1 : 0)
+      + Object.values(toWrite).reduce((s, a) => s + a.length, 0)
+      + Object.values(toDelete).reduce((s, a) => s + a.length, 0);
     if (!totalOps) return;
 
-    await new Promise((resolve) => {
-      const storeNames = [STORE_KV, STORE_BOOKS, STORE_VOLUMES, STORE_ENTRIES, STORE_BEAMS];
-      const tx = this.db.transaction(storeNames, 'readwrite');
-      if (writeMeta) tx.objectStore(STORE_KV).put(metaSnapshot, 'meta-v2');
+    const restorePending = (err) => {
+      if (writeMeta) this.pendingWrites.meta = true;
       for (const col of ['books', 'volumes', 'entries', 'beams']) {
-        const os = tx.objectStore(ENTITY_STORES[col]);
-        for (const id of toWrite[col]) {
-          const item = this.state[col][id];
-          if (item) os.put(item);
-        }
-        for (const id of toDelete[col]) {
-          os.delete(id);
-        }
+        for (const id of toWrite[col]) this.pendingWrites[col].add(id);
+        for (const id of toDelete[col]) this.pendingDeletes[col].add(id);
       }
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
+      const msg = err?.name === 'QuotaExceededError'
+        ? '设备本地存储空间不足，请立即导出 .JSON 备份并清理无用快照/字体'
+        : (err?.message || '本地数据库写入中断');
+      recordDiag('error', 'idb', msg, err?.name || '');
+      this.onStorageError?.(new Error(msg));
+    };
+
+    await new Promise((resolve) => {
+      let settled = false;
+      const done = () => { if (!settled) { settled = true; resolve(); } };
+      try {
+        const storeNames = [STORE_KV, STORE_BOOKS, STORE_VOLUMES, STORE_ENTRIES, STORE_BEAMS];
+        const tx = this.db.transaction(storeNames, 'readwrite');
+        if (writeMeta) tx.objectStore(STORE_KV).put(metaSnapshot, 'meta-v2');
+        for (const col of ['books', 'volumes', 'entries', 'beams']) {
+          const os = tx.objectStore(ENTITY_STORES[col]);
+          for (const id of toWrite[col]) {
+            const item = this.state[col][id];
+            if (item) os.put(item);
+          }
+          for (const id of toDelete[col]) {
+            os.delete(id);
+          }
+        }
+        tx.oncomplete = () => done();
+        tx.onerror = () => { restorePending(tx.error); done(); };
+        tx.onabort = () => { restorePending(tx.error || new Error('QuotaExceededError')); done(); };
+      } catch (err) {
+        restorePending(err);
+        done();
+      }
     });
   }
 
@@ -635,8 +739,9 @@ export class LocalStore {
       synopsis: src.synopsis || '',
       pov: src.pov || '',
       storyTime: src.storyTime || '',
+      authorNote: src.authorNote || '',
       targetWords: src.targetWords || 0,
-    });
+    }, { trackWords: false });
     const siblings = this.listEntries({ bookId: src.bookId, volumeId: src.volumeId, kind: src.kind })
       .filter((x) => x.id !== copy.id);
     const idx = siblings.findIndex((x) => x.id === src.id);
@@ -658,7 +763,7 @@ export class LocalStore {
       kind: ref.kind,
       status: 'wip',
       clueStatus: ref.kind === 'world' ? 'planted' : '',
-    });
+    }, { trackWords: false });
     const siblings = this.listEntries({ bookId: ref.bookId, volumeId: ref.volumeId, kind: ref.kind })
       .filter((x) => x.id !== created.id);
     const idx = siblings.findIndex((x) => x.id === ref.id);
@@ -668,11 +773,45 @@ export class LocalStore {
     return created;
   }
 
-  // --- Entries ---
+  // Batch renumber chapters cleanly (preserves chapter subtitles after "第X章")
+  renumberChapters(bookId, { volumeId = undefined, startAt = 1, padDigits = 0 } = {}) {
+    const chapters = volumeId !== undefined
+      ? this.listEntries({ bookId, volumeId, kind: 'chapter' })
+      : this.listEntries({ bookId, kind: 'chapter' });
+    let changed = 0;
+    const now = Date.now();
+    const prefixRe = /^(?:第[零〇一二三四五六七八九十百千万两\d]{1,9}[章节回话部][\s　:：·\-—]*|Chapter\s+\d+[\s:：.\-—]*)/i;
+    chapters.forEach((ch, idx) => {
+      const num = startAt + idx;
+      const numStr = padDigits > 0 ? String(num).padStart(padDigits, '0') : String(num);
+      const raw = String(ch.title || '').trim();
+      const rest = raw.replace(prefixRe, '').replace(/（[上下]）$/, '').trim();
+      const nextTitle = rest ? `第${numStr}章 ${rest}` : `第${numStr}章`;
+      if (ch.title !== nextTitle) {
+        ch.title = nextTitle;
+        ch.updatedAt = now;
+        ch.rev = (ch.rev || 1) + 1;
+        this.markDirty('entries', ch.id);
+        changed++;
+      }
+    });
+    return { total: chapters.length, changed };
+  }
+
+  // --- Entries (Fixed NEW-01: strictly respects Volume order -> Chapter order when listing across volumes!) ---
   listEntries({ bookId = undefined, volumeId = undefined, kind = undefined, includeDeleted = false } = {}) {
+    let volRank = null;
+    if (volumeId === undefined && kind !== 'idea') {
+      volRank = new Map();
+      const vols = Object.values(this.state.volumes)
+        .filter((v) => v && !v.deletedAt && !v.purged && (bookId === undefined || v.bookId === bookId) && (!kind || v.kind === kind))
+        .sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || (a.createdAt ?? 0) - (b.createdAt ?? 0));
+      vols.forEach((v, i) => volRank.set(v.id, i));
+    }
+
     return Object.values(this.state.entries)
       .filter((e) => {
-        if (e.purged) return false;
+        if (!e || e.purged) return false;
         if (!includeDeleted && e.deletedAt) return false;
         if (bookId !== undefined && e.bookId !== bookId) return false;
         if (volumeId !== undefined && e.volumeId !== volumeId) return false;
@@ -684,6 +823,11 @@ export class LocalStore {
           if (Boolean(b.pinned) !== Boolean(a.pinned)) return b.pinned ? 1 : -1;
           return (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
         }
+        if (volRank) {
+          const ra = a.volumeId && volRank.has(a.volumeId) ? volRank.get(a.volumeId) : Number.MAX_SAFE_INTEGER;
+          const rb = b.volumeId && volRank.has(b.volumeId) ? volRank.get(b.volumeId) : Number.MAX_SAFE_INTEGER;
+          if (ra !== rb) return ra - rb;
+        }
         return (a.order ?? 0) - (b.order ?? 0) || (a.createdAt ?? 0) - (b.createdAt ?? 0);
       });
   }
@@ -692,7 +836,6 @@ export class LocalStore {
     return Object.values(this.state.entries)
       .filter((e) => {
         if (!e || !e.deletedAt || e.purged) return false;
-        // Defensive: hide orphaned entries whose parent book is already purged or missing
         if (e.bookId) {
           const b = this.state.books[e.bookId];
           if (!b || b.purged) return false;
@@ -728,6 +871,14 @@ export class LocalStore {
     }
   }
 
+  async deleteSnapshotsForKey(entryKey) {
+    if (!this.db || !entryKey) return;
+    try {
+      const snaps = await idbGetByIndex(this.db, STORE_SNAPSHOTS, 'entryId', entryKey);
+      for (const s of snaps) await idbDelete(this.db, STORE_SNAPSHOTS, s.id);
+    } catch { /* ignore */ }
+  }
+
   purgeBook(id) {
     const b = this.state.books[id];
     if (!b) return;
@@ -742,6 +893,7 @@ export class LocalStore {
       baseSeq: b.serverSeq || 0,
     };
     this.markDirty('books', id);
+    this.deleteSnapshotsForKey(`booksnap:${id}`);
     for (const v of Object.values(this.state.volumes)) {
       if (v.bookId === id && !v.purged) {
         this.state.volumes[v.id] = {
@@ -783,14 +935,14 @@ export class LocalStore {
       .reduce((sum, e) => sum + (e.wordCount ?? countNovelWords(e.content)), 0);
   }
 
-  createEntry({ bookId = null, volumeId = null, title = '', content = '', kind = 'chapter', status = 'draft', tags = [], clueStatus = '', clueChapter = '', boundOutlineId = '', synopsis = '', pov = '', storyTime = '', targetWords = 0, order = null }) {
+  createEntry({ bookId = null, volumeId = null, title = '', content = '', kind = 'chapter', status = 'draft', tags = [], clueStatus = '', clueChapter = '', boundOutlineId = '', synopsis = '', pov = '', storyTime = '', authorNote = '', targetWords = 0, order = null }, { trackWords = false } = {}) {
     const now = Date.now();
     const id = uid('entry');
     const siblings = this.listEntries({ bookId, volumeId, kind });
     const entry = {
       id, bookId, volumeId, title, content, kind, status, tags,
       clueStatus, clueChapter, boundOutlineId,
-      synopsis, pov, storyTime, targetWords: Number(targetWords) || 0,
+      synopsis, pov, storyTime, authorNote, targetWords: Number(targetWords) || 0,
       annotations: [],
       wordCount: countNovelWords(content),
       pinned: false,
@@ -800,7 +952,7 @@ export class LocalStore {
     };
     this.state.entries[id] = entry;
     this.markDirty('entries', id);
-    if (entry.wordCount > 0) this.recordWordDelta(entry.wordCount, bookId);
+    if (trackWords && entry.wordCount > 0) this.recordWordDelta(entry.wordCount, bookId);
     return entry;
   }
 
@@ -826,7 +978,7 @@ export class LocalStore {
     this.markDirty('entries', id);
   }
 
-  // Permanent delete (synced as purged tombstone!)
+  // Permanent delete (synced as purged tombstone AND wipes plaintext local snapshots!)
   purgeEntry(id) {
     const e = this.state.entries[id];
     if (!e) return;
@@ -841,10 +993,10 @@ export class LocalStore {
       baseSeq: e.serverSeq || 0,
     };
     this.markDirty('entries', id);
+    this.deleteSnapshotsForKey(id);
   }
 
   emptyTrash(bookId = null) {
-    // Strictly isolate per-book trash clearing so global ideas (!e.bookId) are never destroyed!
     const targets = this.listTrash().filter((e) => (!bookId ? true : e.bookId === bookId));
     targets.forEach((e) => this.purgeEntry(e.id));
     let bookCount = 0;
@@ -902,7 +1054,6 @@ export class LocalStore {
       this.applySiblingOrder(siblings);
       return true;
     }
-    // Cross-volume drag within same book & kind
     const oldSibs = this.listEntries({ bookId: a.bookId, volumeId: a.volumeId, kind: a.kind }).filter((x) => x.id !== dragId);
     const newSibs = this.listEntries({ bookId: b.bookId, volumeId: b.volumeId, kind: b.kind });
     const to = newSibs.findIndex((x) => x.id === targetId);
@@ -1026,9 +1177,10 @@ export class LocalStore {
       const st = this.state.dailyStats[key];
       const w = Number(st?.netWords ?? st?.words ?? 0);
       const gross = Number(st?.grossWords ?? w);
+      const eff = w > 0 ? w : (gross >= 200 ? gross : 0);
       const g = Number(st?.goal || this.state.settings.dailyGoal || 2000);
       const weekday = ['日', '一', '二', '三', '四', '五', '六'][d.getDay()];
-      out.push({ key, weekday, words: w, gross, goal: g, level: w === 0 ? 0 : w < g * 0.35 ? 1 : w < g * 0.75 ? 2 : w < g ? 3 : 4 });
+      out.push({ key, weekday, words: w, gross, goal: g, level: eff === 0 ? 0 : eff < g * 0.35 ? 1 : eff < g * 0.75 ? 2 : eff < g ? 3 : 4 });
     }
     return out;
   }
@@ -1039,9 +1191,10 @@ export class LocalStore {
     for (let i = 0; i < 365; i++) {
       const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
       const st = this.state.dailyStats[dateKey(d.getTime())];
-      const w = Number(st?.netWords ?? st?.words ?? 0);
-      if (w > 0) streak++;
-      else if (i > 0) break; // allow today to be 0 before starting
+      const net = Number(st?.netWords ?? st?.words ?? 0);
+      const gross = Number(st?.grossWords ?? 0);
+      if (net > 0 || gross >= 200) streak++;
+      else if (i > 0) break;
     }
     return streak;
   }
@@ -1058,8 +1211,7 @@ export class LocalStore {
 
   async loadCustomFonts() {
     if (!this.db) return [];
-    const list = await idbGetAll(this.db, STORE_FONTS);
-    return list;
+    return idbGetAll(this.db, STORE_FONTS);
   }
 
   async deleteCustomFont(id) {
@@ -1069,18 +1221,29 @@ export class LocalStore {
     this.queuePersist('meta');
   }
 
-  // --- Snapshots ---
+  // --- Snapshots (Pooled retention: manual/pre-leave/restore protected from auto eviction!) ---
   async saveSnapshot(entry, reason = 'auto') {
     if (!entry || !entry.id) return null;
     const existing = await this.listSnapshots(entry.id);
-    if (existing[0] && existing[0].content === entry.content && existing[0].title === entry.title) return existing[0];
+    if (existing[0] && existing[0].content === entry.content && existing[0].title === entry.title && existing[0].reason === reason) {
+      return existing[0];
+    }
     const snap = {
       id: uid('snap'), entryId: entry.id, title: entry.title || '', content: entry.content || '',
       wordCount: countNovelWords(entry.content || ''), reason, createdAt: Date.now(),
     };
-    await idbPut(this.db, STORE_SNAPSHOTS, snap);
+    try {
+      await idbPut(this.db, STORE_SNAPSHOTS, snap);
+    } catch (err) {
+      recordDiag('error', 'snapshot', '快照写入失败', err?.message || '');
+      return null;
+    }
     const all = await this.listSnapshots(entry.id);
-    for (const old of all.slice(25)) await idbDelete(this.db, STORE_SNAPSHOTS, old.id);
+    const protectedReasons = new Set(['manual', 'pre-leave', 'restore']);
+    const keptProtected = all.filter((s) => protectedReasons.has(s.reason));
+    const keptAuto = all.filter((s) => !protectedReasons.has(s.reason));
+    const toDrop = [...keptProtected.slice(15), ...keptAuto.slice(20)];
+    for (const old of toDrop) await idbDelete(this.db, STORE_SNAPSHOTS, old.id);
     return snap;
   }
 
@@ -1116,7 +1279,7 @@ export class LocalStore {
     return changed;
   }
 
-  // --- Whole-Book Snapshots (stored inside existing snapshots IDB store — zero schema bump!) ---
+  // --- Whole-Book Snapshots (Preserves deletedAt accurately & archives post-snapshot additions on rollback!) ---
   async saveBookSnapshot(bookId, label = '手动快照') {
     const book = this.state.books[bookId];
     if (!book || !this.db) return null;
@@ -1154,35 +1317,68 @@ export class LocalStore {
     const bookSeq = curBook?.serverSeq || 0;
     this.state.books[book.id] = { ...book, deletedAt: null, purged: false, updatedAt: now, rev: (curBook?.rev || 1) + 1, serverSeq: bookSeq, baseSeq: bookSeq };
     this.markDirty('books', book.id);
+
+    const snapVolIds = new Set();
     for (const v of volumes || []) {
+      snapVolIds.add(v.id);
       const curV = this.state.volumes[v.id];
       const vSeq = curV?.serverSeq || 0;
-      this.state.volumes[v.id] = { ...v, deletedAt: null, purged: false, updatedAt: now, rev: (curV?.rev || 1) + 1, serverSeq: vSeq, baseSeq: vSeq };
+      this.state.volumes[v.id] = { ...v, deletedAt: v.deletedAt || null, purged: false, updatedAt: now, rev: (curV?.rev || 1) + 1, serverSeq: vSeq, baseSeq: vSeq };
       this.markDirty('volumes', v.id);
     }
+    // Move any volumes created AFTER this snapshot into trash cleanly
+    for (const curV of Object.values(this.state.volumes)) {
+      if (curV && curV.bookId === book.id && !curV.purged && !curV.deletedAt && !snapVolIds.has(curV.id)) {
+        curV.deletedAt = now;
+        curV.updatedAt = now;
+        curV.rev = (curV.rev || 1) + 1;
+        this.markDirty('volumes', curV.id);
+      }
+    }
+
+    const snapEntryIds = new Set();
     for (const e of entries || []) {
+      snapEntryIds.add(e.id);
       const curE = this.state.entries[e.id];
       const eSeq = curE?.serverSeq || 0;
-      this.state.entries[e.id] = { ...e, deletedAt: null, purged: false, wordCount: countNovelWords(e.content), updatedAt: now, rev: (curE?.rev || 1) + 1, serverSeq: eSeq, baseSeq: eSeq };
+      this.state.entries[e.id] = { ...e, deletedAt: e.deletedAt || null, purged: false, wordCount: countNovelWords(e.content), updatedAt: now, rev: (curE?.rev || 1) + 1, serverSeq: eSeq, baseSeq: eSeq };
       this.markDirty('entries', e.id);
     }
+    // Move any entries created AFTER this snapshot into trash cleanly (non-destructive!)
+    for (const curE of Object.values(this.state.entries)) {
+      if (curE && curE.bookId === book.id && !curE.purged && !curE.deletedAt && !snapEntryIds.has(curE.id)) {
+        curE.deletedAt = now;
+        curE.updatedAt = now;
+        curE.rev = (curE.rev || 1) + 1;
+        this.markDirty('entries', curE.id);
+      }
+    }
+
     await this.flush();
     return { chapters: snap.chapterCount, words: snap.wordCount };
   }
 
-  // --- Full Backup Export / Smart Merge Import (tombstone-safe, zero secrets leaked) ---
-  exportBackupObject() {
+  // --- Full Backup Export / Smart Merge Import (tombstone-safe, deduplicated mediaBlobs, zero secrets leaked) ---
+  exportBackupObject({ includeMedia = true } = {}) {
     this.state.lastBackupAt = Date.now();
     this.queuePersist('meta');
     const s = this.state.settings;
+    const mediaBlobs = {};
+    if (includeMedia) {
+      for (const h of this.listReferencedMediaHashes()) {
+        const d = this.getMediaDataUrl(h);
+        if (d) mediaBlobs[h] = d;
+      }
+    }
     return {
       app: 'mojian',
-      schemaVersion: 3,
+      schemaVersion: 4,
       exportedAt: Date.now(),
       books: Object.values(this.state.books),
       volumes: Object.values(this.state.volumes),
       entries: Object.values(this.state.entries),
       beams: Object.values(this.state.beams),
+      mediaBlobs,
       dailyStats: this.state.dailyStats,
       hourlyStats: this.state.hourlyStats,
       bookDailyStats: this.state.bookDailyStats,
@@ -1196,7 +1392,9 @@ export class LocalStore {
         chapterTargetMin: s.chapterTargetMin,
         chapterTargetMax: s.chapterTargetMax,
         punctPreset: s.punctPreset,
+        exportPlatform: s.exportPlatform || 'general',
         milestoneToast: s.milestoneToast,
+        keepScreenOn: Boolean(s.keepScreenOn),
         updateMirrorUrl: /^https:\/\//i.test(String(s.updateMirrorUrl || '')) ? String(s.updateMirrorUrl) : '',
       },
     };
@@ -1208,6 +1406,18 @@ export class LocalStore {
     }
     let added = 0, merged = 0, conflicts = 0;
 
+    if (data.mediaBlobs && typeof data.mediaBlobs === 'object') {
+      for (const [hash, dataUrl] of Object.entries(data.mediaBlobs)) {
+        if (/^[a-f0-9]{64}$/i.test(hash) && typeof dataUrl === 'string' && /^data:image\/(jpeg|png|webp);base64,/i.test(dataUrl)) {
+          this.mediaMap.set(hash, dataUrl);
+          globalMediaMap.set(hash, dataUrl);
+          if (this.db && this.db.objectStoreNames.contains(STORE_MEDIA)) {
+            idbPut(this.db, STORE_MEDIA, { hash, dataUrl, size: dataUrl.length, createdAt: Date.now() }).catch(() => {});
+          }
+        }
+      }
+    }
+
     for (const colName of ['books', 'volumes', 'beams']) {
       for (const item of data[colName] || []) {
         if (!item?.id) continue;
@@ -1218,10 +1428,11 @@ export class LocalStore {
           } else if (!cur.purged && ((item.updatedAt || 0) >= (cur.updatedAt || 0) || cur.deletedAt)) {
             this.state[colName][item.id] = { id: item.id, purged: true, deletedAt: item.deletedAt || cur.deletedAt || Date.now(), updatedAt: item.updatedAt || Date.now(), rev: (cur.rev || 1) + 1, baseSeq: cur.serverSeq || 0, serverSeq: cur.serverSeq || 0 };
             this.markDirty(colName, item.id); merged++;
+            if (colName === 'books') this.deleteSnapshotsForKey(`booksnap:${item.id}`);
           }
           continue;
         }
-        if (cur?.purged) continue; // never resurrect purged tombstone via stale backup
+        if (cur?.purged) continue;
         if (!cur) {
           this.state[colName][item.id] = { ...item, baseSeq: 0, serverSeq: 0 };
           this.markDirty(colName, item.id); added++;
@@ -1241,16 +1452,33 @@ export class LocalStore {
         } else if (!cur.purged && (cur.deletedAt || (item.updatedAt || 0) >= (cur.updatedAt || 0))) {
           this.state.entries[item.id] = { id: item.id, purged: true, deletedAt: item.deletedAt || cur.deletedAt || Date.now(), updatedAt: item.updatedAt || Date.now(), rev: (cur.rev || 1) + 1, baseSeq: cur.serverSeq || 0, serverSeq: cur.serverSeq || 0 };
           this.markDirty('entries', item.id); merged++;
+          this.deleteSnapshotsForKey(item.id);
         }
         continue;
       }
-      if (cur?.purged) continue; // never resurrect purged tombstone via stale backup
+      if (cur?.purged) continue;
       if (!cur) {
         this.state.entries[item.id] = { ...item, baseSeq: 0, serverSeq: 0, wordCount: countNovelWords(item.content) };
         this.markDirty('entries', item.id); added++;
       } else {
         const textDiff = cur.content !== item.content || cur.title !== item.title;
-        const metaDiff = Boolean(cur.deletedAt) !== Boolean(item.deletedAt) || cur.volumeId !== item.volumeId || cur.bookId !== item.bookId || cur.status !== item.status || cur.clueStatus !== item.clueStatus;
+        const metaDiff = Boolean(cur.deletedAt) !== Boolean(item.deletedAt)
+          || cur.volumeId !== item.volumeId
+          || cur.bookId !== item.bookId
+          || cur.status !== item.status
+          || cur.clueStatus !== item.clueStatus
+          || (cur.clueChapter || '') !== (item.clueChapter || '')
+          || (cur.boundOutlineId || '') !== (item.boundOutlineId || '')
+          || (cur.synopsis || '') !== (item.synopsis || '')
+          || (cur.pov || '') !== (item.pov || '')
+          || (cur.storyTime || '') !== (item.storyTime || '')
+          || (cur.authorNote || '') !== (item.authorNote || '')
+          || Number(cur.targetWords || 0) !== Number(item.targetWords || 0)
+          || Number(cur.order ?? 0) !== Number(item.order ?? 0)
+          || Boolean(cur.pinned) !== Boolean(item.pinned)
+          || (cur.conflictOf || '') !== (item.conflictOf || '')
+          || JSON.stringify(cur.tags || []) !== JSON.stringify(item.tags || [])
+          || JSON.stringify(cur.annotations || []) !== JSON.stringify(item.annotations || []);
         if ((textDiff || metaDiff) && (item.updatedAt || 0) > (cur.updatedAt || 0)) {
           if (textDiff && cur.content && item.content && cur.content !== item.content) {
             const copyId = uid('conflict');
@@ -1271,10 +1499,14 @@ export class LocalStore {
           if (item && !item.purged && item.bookId && deadBooks.has(item.bookId)) {
             this.state[colName][item.id] = { id: item.id, purged: true, deletedAt: item.deletedAt || Date.now(), updatedAt: Date.now(), rev: (item.rev || 1) + 1, baseSeq: item.serverSeq || 0, serverSeq: item.serverSeq || 0 };
             this.markDirty(colName, item.id);
+            if (colName === 'entries') this.deleteSnapshotsForKey(item.id);
           }
         }
       }
     }
+
+    // Schedule background migration of any legacy inline cover images
+    this.migrateInlineCoverImages().catch(() => {});
 
     if (data.settings && typeof data.settings === 'object') {
       if (Array.isArray(data.settings.ignoreWords) && data.settings.ignoreWords.length) {
@@ -1296,6 +1528,10 @@ export class LocalStore {
       }
       if (!this.state.settings.updateMirrorUrl && /^https:\/\/[a-z0-9.-]+/i.test(String(data.settings.updateMirrorUrl || ''))) {
         this.state.settings.updateMirrorUrl = String(data.settings.updateMirrorUrl).trim();
+        this.queuePersist('meta');
+      }
+      if (data.settings.exportPlatform && this.state.settings.exportPlatform === 'general') {
+        this.state.settings.exportPlatform = String(data.settings.exportPlatform);
         this.queuePersist('meta');
       }
     }

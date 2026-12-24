@@ -9,18 +9,94 @@ export function uid(prefix = '') {
 
 export function countNovelWords(text) {
   if (!text) return 0;
-  return text.replace(/\s+/g, '').length;
+  let count = 0;
+  const s = String(text);
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c > 0x20 && c !== 0x3000 && c !== 0x00a0 && c !== 0xfeff) count++;
+  }
+  return count;
 }
 
 export function countHanOnly(text) {
   if (!text) return 0;
-  const m = text.match(/[\u4e00-\u9fff]/g);
-  return m ? m.length : 0;
+  let count = 0;
+  const s = String(text);
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 0x4e00 && c <= 0x9fff) count++;
+  }
+  return count;
 }
 
 export function countParagraphs(text) {
   if (!text) return 0;
-  return text.split(/\n+/).filter((line) => line.replace(/[\s　]+/g, '').length > 0).length;
+  let count = 0;
+  let hasContent = false;
+  const s = String(text);
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c === 10 || c === 13) {
+      if (hasContent) { count++; hasContent = false; }
+    } else if (c > 0x20 && c !== 0x3000 && c !== 0x00a0) {
+      hasContent = true;
+    }
+  }
+  if (hasContent) count++;
+  return count;
+}
+
+// Single-pass zero-allocation analyzer for 10k-50k word editor hot paths
+export function analyzeChapterText(text) {
+  if (!text) return { words: 0, han: 0, paragraphs: 0 };
+  let words = 0, han = 0, paragraphs = 0;
+  let hasParaContent = false;
+  const s = String(text);
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c === 10 || c === 13) {
+      if (hasParaContent) { paragraphs++; hasParaContent = false; }
+    } else if (c > 0x20 && c !== 0x3000 && c !== 0x00a0 && c !== 0xfeff) {
+      words++;
+      hasParaContent = true;
+      if (c >= 0x4e00 && c <= 0x9fff) han++;
+    }
+  }
+  if (hasParaContent) paragraphs++;
+  return { words, han, paragraphs };
+}
+
+export async function sha256Hex(input) {
+  const bytes = input instanceof Uint8Array
+    ? input
+    : new TextEncoder().encode(String(input ?? ''));
+  if (globalThis.crypto?.subtle) {
+    const buf = await crypto.subtle.digest('SHA-256', bytes);
+    return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  // Deterministic non-crypto fallback for plain HTTP non-localhost origins
+  let h1 = 0x811c9dc5, h2 = 0x9e3779b9, h3 = 0x85ebca6b, h4 = 0xc2b2ae35;
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i];
+    h1 = Math.imul(h1 ^ b, 0x01000193);
+    h2 = Math.imul(h2 ^ (b + i), 0x85ebca6b);
+    h3 = Math.imul(h3 ^ (b * 31 + i), 0xc2b2ae35);
+    h4 = Math.imul(h4 ^ (b ^ (i & 255)), 0x27d4eb2d);
+  }
+  return [h1, h2, h3, h4].map((x) => (x >>> 0).toString(16).padStart(8, '0')).join('').repeat(2);
+}
+
+export function isPrivateLanUrl(urlStr) {
+  try {
+    const u = new URL(String(urlStr || '').trim());
+    const h = u.hostname.toLowerCase();
+    if (h === 'localhost' || h === '127.0.0.1' || h === '[::1]') return true;
+    if (h.startsWith('192.168.') || h.startsWith('10.')) return true;
+    if (/^172\.(1[6-9]|2\d|3[01])\./.test(h)) return true;
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 export function dateKey(ts = Date.now()) {

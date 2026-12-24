@@ -154,6 +154,40 @@ export function proofreadChapter(text, { characters = [], clues = [], ignoreWord
     }
   }
 
+  // 2c. Quote / period order (dialogue ending with ”。 where period belongs inside as 。”)
+  const qOrderRe = /[“「][^”」\n]{4,120}[”」][。！？]/g;
+  while ((m = qOrderRe.exec(src)) !== null) {
+    const seg = m[0];
+    const closeQ = seg[seg.length - 2];
+    const endP = seg[seg.length - 1];
+    const beforeClose = seg[seg.length - 3];
+    if (!/[。！？……—，]/.test(beforeClose)) {
+      const idx = m.index + seg.length - 2;
+      push('punct', '引号与句末标点顺序', `${closeQ}${endP}`, idx, `独立引语的句末标点通常放在引号内「${endP}${closeQ}」`, `${endP}${closeQ}`);
+    }
+  }
+
+  // 2d. Same-paragraph pronoun fatigue (他/她/它 appearing >= 6 times in one paragraph)
+  let pOff = 0;
+  for (const para of src.split('\n')) {
+    if (para.length >= 40) {
+      for (const pron of ['他', '她', '它']) {
+        let cnt = 0;
+        let firstIdx = -1;
+        for (let k = 0; k < para.length; k++) {
+          if (para[k] === pron) {
+            if (firstIdx < 0) firstIdx = k;
+            cnt++;
+          }
+        }
+        if (cnt >= 6) {
+          push('style', '同段代词偏密', `${pron}×${cnt}`, pOff + firstIdx, `同一段落内「${pron}」出现 ${cnt} 次，可酌情省略或替换为动作/称谓`, null);
+        }
+      }
+    }
+    pOff += para.length + 1;
+  }
+
   // 3. Repeated function chars or 3+ identical chars
   const allowRepeat = new Set(['哈哈','呵呵','嘻嘻','嘿嘿','咳咳','哼哼','啧啧','滴滴','嗒嗒','咚咚','哗哗','沙沙','嗡嗡','呜呜','渐渐','慢慢','轻轻','缓缓','默默','静静','淡淡','稳稳','紧紧','重重','深深','冷冷','死死','狠狠','飞飞','星星','人人','年年','天天','日日','夜夜','处处','个个','样样','次次','句句','步步','层层','常常','明明','偏偏','仅仅','恰恰','刚刚','往往','远远','隐隐','微微','茫茫','沉沉','悄悄','看看','想想','走走','说说','听听','笑笑','哭哭','坐坐','站站','点点','摇摇','拍拍','摸摸','拉拉','摆摆','晃晃','停停','转转']);
   const repWordRe = /([\u4e00-\u9fff])\1{1,2}/g;
@@ -228,15 +262,16 @@ export function proofreadChapter(text, { characters = [], clues = [], ignoreWord
   }
   mentionedChars.sort((a, b) => b.hitCount - a.hitCount);
 
-  // 7. Clues: separate book-wide planted (unrecovered) vs keyword-matched in current chapter
-  const unresolvedClues = clues.filter((c) => (c.clueStatus || 'pending') === 'planted');
-  const chapterMatchedClues = unresolvedClues.filter((c) => {
+  // 7. Clues: separate book-wide planted (unrecovered), chapter-matched planted, and reappeared resolved clues
+  const matchClueInText = (c) => {
     const kw = String(c.title || '').replace(/^(伏笔|线索)\s*[·・:：\-]\s*/, '').replace(/（.*）|\(.*\)/g, '').trim();
     if (kw.length >= 2 && src.includes(kw)) return true;
-    // Match any 2+ char noun chunk inside clue title like "怀表" / "03:07"
     const chunks = kw.split(/[\s的与和在到，。·\-]+/).filter((s) => s.length >= 2);
     return chunks.some((tok) => src.includes(tok));
-  });
+  };
+  const unresolvedClues = clues.filter((c) => (c.clueStatus || 'pending') === 'planted');
+  const chapterMatchedClues = unresolvedClues.filter(matchClueInText);
+  const reappearedResolvedClues = clues.filter((c) => c.clueStatus === 'resolved').filter(matchClueInText);
 
   issues.sort((a, b) => a.index - b.index);
   return {
@@ -244,6 +279,7 @@ export function proofreadChapter(text, { characters = [], clues = [], ignoreWord
     mentionedChars,
     unresolvedClues,
     chapterMatchedClues,
+    reappearedResolvedClues,
     frequentTics,
     totalCharacterSheets: characters.length,
   };

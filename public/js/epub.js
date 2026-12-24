@@ -1,6 +1,7 @@
-// Pure-JS Zero-Dependency EPUB 3/2 Builder & Word-compatible .doc Exporter for 墨笺 MR-001
-// Produces valid stored (method 0) ZIP archive readable by Legado (阅读), Kindle, Apple Books, Calibre
-import { buildEpubCoverSvg } from './covers.js';
+// Pure-JS Zero-Dependency EPUB 3 & Genuine OOXML .docx Builder for 墨笺 v2.0
+// Fixes NEW-01 (multi-volume ordering), NEW-14 (XML 1.0 control-char sanitization + image cover text overlay),
+// and upgrades EPUB 3 with dedicated volume title pages, 2-level nested TOC & centered scene dividers.
+import { buildEpubCoverSvg, resolveBookCover } from './covers.js';
 
 const CRC_TABLE = new Uint32Array(256);
 (() => {
@@ -42,7 +43,6 @@ function concatBytes(parts) {
   return out;
 }
 
-// Minimal uncompressed ZIP (STORE) writer — 100% spec compliant
 function buildZip(files) {
   const enc = new TextEncoder();
   const locals = [];
@@ -82,8 +82,10 @@ function buildZip(files) {
   return concatBytes([...locals, centralBytes, endRecord]);
 }
 
+// Strip XML 1.0 illegal control characters so Word/WPS/Apple Books NEVER report corrupt XML!
 function xmlEsc(s) {
   return String(s ?? '')
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -91,14 +93,36 @@ function xmlEsc(s) {
     .replace(/'/g, '&apos;');
 }
 
+const SCENE_BREAK_RE = /^[-—=*◇·※~～]{3,}$/;
+
 function textToParas(text) {
   return String(text ?? '')
     .replace(/\r\n?/g, '\n')
     .split(/\n+/)
-    .map((l) => l.trim())
+    .map((l) => l.replace(/^[\s　\u2003]+|[\s　\u2003]+$/g, ''))
     .filter(Boolean)
-    .map((l) => `<p>${xmlEsc(l)}</p>`)
+    .map((l) => (SCENE_BREAK_RE.test(l)
+      ? `<p class="scene-break">✦　✦　✦</p>`
+      : `<p>${xmlEsc(l)}</p>`))
     .join('\n');
+}
+
+// Guarantee strict Volume order -> Chapter order even if caller passed unsorted chapters
+function orderChaptersByVolumes(chapters, volumes) {
+  if (!Array.isArray(chapters) || chapters.length <= 1) return chapters || [];
+  if (!Array.isArray(volumes) || volumes.length === 0) return chapters;
+  const sortedVols = [...volumes].sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || (a.createdAt ?? 0) - (b.createdAt ?? 0));
+  const rank = new Map();
+  sortedVols.forEach((v, idx) => rank.set(v.id, idx));
+  return [...chapters].sort((a, b) => {
+    const ra = a.volumeId && rank.has(a.volumeId) ? rank.get(a.volumeId) : Number.MAX_SAFE_INTEGER;
+    const rb = b.volumeId && rank.has(b.volumeId) ? rank.get(b.volumeId) : Number.MAX_SAFE_INTEGER;
+    if (ra !== rb) return ra - rb;
+    const oa = a.order ?? Number.MAX_SAFE_INTEGER;
+    const ob = b.order ?? Number.MAX_SAFE_INTEGER;
+    if (oa !== ob) return oa - ob;
+    return (a.createdAt ?? 0) - (b.createdAt ?? 0);
+  });
 }
 
 export const PLATFORM_PRESETS = {
@@ -137,15 +161,17 @@ export function buildEpubBytes(book, chapters, opts = {}) {
   const author = (opts.author || book.author || '佚名').trim();
   const vols = Array.isArray(opts.volumes) ? opts.volumes : [];
   const volMap = new Map(vols.map((v) => [v.id, v.title]));
-  const list = chapters.length ? chapters : [{ title: '正文', content: '' }];
+  const ordered = orderChaptersByVolumes(chapters, vols);
+  const list = ordered.length ? ordered : [{ title: '正文', content: '' }];
 
-  const imgMatch = typeof book?.cover?.image === 'string' ? book.cover.image.match(/^data:(image\/(?:jpeg|png|webp));base64,/i) : null;
-  const coverHref = imgMatch ? (imgMatch[1].toLowerCase().includes('png') ? 'cover.png' : 'cover.jpg') : 'cover.svg';
-  const coverMediaType = imgMatch ? imgMatch[1].toLowerCase() : 'image/svg+xml';
-  const coverData = imgMatch ? dataUrlToBytes(book.cover.image) : buildEpubCoverSvg(book, author);
+  const cv = resolveBookCover(book, 0);
+  const imgMatch = typeof cv.image === 'string' ? cv.image.match(/^data:(image\/(?:jpeg|png|webp));base64,/i) : null;
+  const hasImg = Boolean(imgMatch);
+  const rawImgHref = hasImg ? (imgMatch[1].toLowerCase().includes('png') ? 'cover.png' : 'cover.jpg') : 'cover.svg';
+  const rawImgMediaType = hasImg ? imgMatch[1].toLowerCase() : 'image/svg+xml';
+  const hasOverlaySvg = hasImg && !cv.hideOverlayText;
 
   const files = [
-    // EPUB spec requires mimetype to be FIRST and UNCOMPRESSED
     { name: 'mimetype', data: 'application/epub+zip' },
     {
       name: 'META-INF/container.xml',
@@ -160,20 +186,13 @@ export function buildEpubBytes(book, chapters, opts = {}) {
       name: 'OEBPS/style.css',
       data: `body { font-family: serif; line-height: 1.88; color: #111; margin: 1em; }
 h1 { font-size: 1.4em; margin: 0.8em 0 1em; border-bottom: 1px solid #999; padding-bottom: 0.35em; }
-h2.vol { font-size: 1.25em; margin-top: 3em; text-align: center; letter-spacing: 0.12em; }
+.vol-page { text-align: center; padding-top: 32%; }
+.vol-page h2 { font-size: 1.5em; letter-spacing: 0.16em; font-weight: 700; margin: 0 0 0.6em; }
+.vol-page p { text-indent: 0; color: #666; font-size: 0.9em; letter-spacing: 0.08em; }
 p { text-indent: 2em; margin: 0.55em 0; }
+p.scene-break { text-indent: 0; text-align: center; color: #777; margin: 1.4em 0; letter-spacing: 0.25em; }
 .cover { margin: 0; padding: 0; text-align: center; }
 .cover img { max-width: 100%; height: auto; }`,
-    },
-    { name: `OEBPS/${coverHref}`, data: coverData },
-    {
-      name: 'OEBPS/cover.xhtml',
-      data: `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE html>
-<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN">
-<head><title>封面</title><link rel="stylesheet" type="text/css" href="style.css"/></head>
-<body class="cover"><img src="${coverHref}" alt="${xmlEsc(title)}"/></body>
-</html>`,
     },
   ];
 
@@ -181,34 +200,100 @@ p { text-indent: 2em; margin: 0.55em 0; }
     `<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>`,
     `<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>`,
     `<item id="css" href="style.css" media-type="text/css"/>`,
-    `<item id="cover-img" href="${coverHref}" media-type="${coverMediaType}" properties="cover-image"/>`,
-    `<item id="cover" href="cover.xhtml" media-type="application/xhtml+xml"/>`,
   ];
+
+  if (hasImg) {
+    files.push({ name: `OEBPS/${rawImgHref}`, data: dataUrlToBytes(cv.image) });
+    manifestItems.push(`<item id="cover-img" href="${rawImgHref}" media-type="${rawImgMediaType}" properties="cover-image"/>`);
+    if (hasOverlaySvg) {
+      files.push({ name: 'OEBPS/cover-overlay.svg', data: buildEpubCoverSvg(book, author, { imageHref: rawImgHref }) });
+      manifestItems.push(`<item id="cover-overlay" href="cover-overlay.svg" media-type="image/svg+xml"/>`);
+    }
+  } else {
+    files.push({ name: 'OEBPS/cover.svg', data: buildEpubCoverSvg(book, author) });
+    manifestItems.push(`<item id="cover-img" href="cover.svg" media-type="image/svg+xml" properties="cover-image"/>`);
+  }
+
+  const coverDisplayHref = hasOverlaySvg ? 'cover-overlay.svg' : rawImgHref;
+  files.push({
+    name: 'OEBPS/cover.xhtml',
+    data: `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN">
+<head><title>封面</title><link rel="stylesheet" type="text/css" href="style.css"/></head>
+<body class="cover"><img src="${coverDisplayHref}" alt="${xmlEsc(title)}"/></body>
+</html>`,
+  });
+  manifestItems.push(`<item id="cover" href="cover.xhtml" media-type="application/xhtml+xml"/>`);
+
   const spineItems = [`<itemref idref="cover"/>`];
+
+  // Group chapters by volume so EPUB 3 gets dedicated Volume Title Pages & 2-level nested TOC!
+  const groups = [];
+  for (const ch of list) {
+    const vid = ch.volumeId && volMap.has(ch.volumeId) ? ch.volumeId : '';
+    const vTitle = vid ? volMap.get(vid) : '';
+    const last = groups[groups.length - 1];
+    if (last && last.vid === vid) {
+      last.chapters.push(ch);
+    } else {
+      groups.push({ vid, vTitle, chapters: [ch] });
+    }
+  }
+
   const navPoints = [];
   const navLis = [];
-
-  let prevVolId = null;
   let playOrder = 1;
-  list.forEach((ch, idx) => {
-    const id = `ch${idx + 1}`;
-    const href = `${id}.xhtml`;
-    const volTitle = ch.volumeId && volMap.has(ch.volumeId) ? volMap.get(ch.volumeId) : '';
-    const volBanner = (volTitle && ch.volumeId !== prevVolId)
-      ? `<h2 class="vol">${xmlEsc(volTitle)}</h2>` : '';
-    prevVolId = ch.volumeId || prevVolId;
-    const chTitle = ch.title || `第${idx + 1}章`;
+  let chCounter = 0;
+  let volCounter = 0;
 
-    manifestItems.push(`<item id="${id}" href="${href}" media-type="application/xhtml+xml"/>`);
-    spineItems.push(`<itemref idref="${id}"/>`);
-    navPoints.push(`<navPoint id="np${idx + 1}" playOrder="${playOrder++}">
+  for (const grp of groups) {
+    const childNavPoints = [];
+    const childNavLis = [];
+    let volHref = '';
+    if (grp.vTitle) {
+      volCounter++;
+      const vId = `vol${volCounter}`;
+      volHref = `${vId}.xhtml`;
+      manifestItems.push(`<item id="${vId}" href="${volHref}" media-type="application/xhtml+xml"/>`);
+      spineItems.push(`<itemref idref="${vId}"/>`);
+      files.push({
+        name: `OEBPS/${volHref}`,
+        data: `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN">
+<head><title>${xmlEsc(grp.vTitle)}</title><link rel="stylesheet" type="text/css" href="style.css"/></head>
+<body class="vol-page"><h2>${xmlEsc(grp.vTitle)}</h2><p>共 ${grp.chapters.length} 章</p></body>
+</html>`,
+      });
+    }
+
+    const volPlayOrder = grp.vTitle ? playOrder++ : 0;
+
+    for (const ch of grp.chapters) {
+      chCounter++;
+      const id = `ch${chCounter}`;
+      const href = `${id}.xhtml`;
+      const chTitle = ch.title || `第${chCounter}章`;
+      manifestItems.push(`<item id="${id}" href="${href}" media-type="application/xhtml+xml"/>`);
+      spineItems.push(`<itemref idref="${id}"/>`);
+
+      const np = `<navPoint id="np_${id}" playOrder="${playOrder++}">
       <navLabel><text>${xmlEsc(chTitle)}</text></navLabel>
       <content src="${href}"/>
-    </navPoint>`);
-    navLis.push(`<li><a href="${href}">${xmlEsc(chTitle)}</a></li>`);
-    files.push({
-      name: `OEBPS/${href}`,
-      data: `<?xml version="1.0" encoding="UTF-8"?>
+    </navPoint>`;
+      const li = `<li><a href="${href}">${xmlEsc(chTitle)}</a></li>`;
+      if (grp.vTitle) {
+        childNavPoints.push(np);
+        childNavLis.push(li);
+      } else {
+        navPoints.push(np);
+        navLis.push(li);
+      }
+
+      files.push({
+        name: `OEBPS/${href}`,
+        data: `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE html>
 <html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN">
 <head>
@@ -216,13 +301,22 @@ p { text-indent: 2em; margin: 0.55em 0; }
   <link rel="stylesheet" type="text/css" href="style.css"/>
 </head>
 <body>
-  ${volBanner}
   <h1>${xmlEsc(chTitle)}</h1>
   ${textToParas(ch.content)}
 </body>
 </html>`,
-    });
-  });
+      });
+    }
+
+    if (grp.vTitle) {
+      navPoints.push(`<navPoint id="np_vol${volCounter}" playOrder="${volPlayOrder}">
+      <navLabel><text>${xmlEsc(grp.vTitle)}</text></navLabel>
+      <content src="${volHref}"/>
+      ${childNavPoints.join('\n      ')}
+    </navPoint>`);
+      navLis.push(`<li><a href="${volHref}">${xmlEsc(grp.vTitle)}</a><ol>${childNavLis.join('\n')}</ol></li>`);
+    }
+  }
 
   files.push({
     name: 'OEBPS/nav.xhtml',
@@ -273,7 +367,8 @@ export function buildDocxBytes(book, chapters, opts = {}) {
   const eastAsiaFont = fontKey === 'kai' ? 'KaiTi' : (fontKey === 'sans' ? 'Microsoft YaHei' : 'SimSun');
   const asciiFont = fontKey === 'sans' ? 'Segoe UI' : 'Georgia';
   const rFontsXml = `<w:rFonts w:ascii="${asciiFont}" w:hAnsi="${asciiFont}" w:eastAsia="${eastAsiaFont}"/>`;
-  const list = chapters.length ? chapters : [{ title: '正文', content: '' }];
+  const ordered = orderChaptersByVolumes(chapters, vols);
+  const list = ordered.length ? ordered : [{ title: '正文', content: '' }];
 
   const pXml = (text, style = '') => {
     const pPr = style === 'Title'
@@ -282,14 +377,18 @@ export function buildDocxBytes(book, chapters, opts = {}) {
         ? `<w:pPr><w:pStyle w:val="Volume"/><w:jc w:val="center"/><w:spacing w:before="1600" w:after="480"/></w:pPr>`
         : style === 'Heading1'
           ? `<w:pPr><w:pStyle w:val="Heading1"/><w:spacing w:before="280" w:after="160"/></w:pPr>`
-          : `<w:pPr><w:ind w:firstLineChars="200" w:firstLine="480"/><w:spacing w:after="110" w:line="390" w:lineRule="auto"/></w:pPr>`;
+          : style === 'SceneBreak'
+            ? `<w:pPr><w:jc w:val="center"/><w:spacing w:before="200" w:after="200"/></w:pPr>`
+            : `<w:pPr><w:ind w:firstLineChars="200" w:firstLine="480"/><w:spacing w:after="110" w:line="390" w:lineRule="auto"/></w:pPr>`;
     const rPr = style === 'Title'
       ? `<w:rPr>${rFontsXml}<w:b/><w:sz w:val="48"/><w:szCs w:val="48"/></w:rPr>`
       : style === 'Volume'
         ? `<w:rPr>${rFontsXml}<w:b/><w:sz w:val="38"/><w:szCs w:val="38"/></w:rPr>`
         : style === 'Heading1'
           ? `<w:rPr>${rFontsXml}<w:b/><w:sz w:val="32"/><w:szCs w:val="32"/></w:rPr>`
-          : `<w:rPr>${rFontsXml}<w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr>`;
+          : style === 'SceneBreak'
+            ? `<w:rPr>${rFontsXml}<w:color w:val="777777"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>`
+            : `<w:rPr>${rFontsXml}<w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr>`;
     return `<w:p>${pPr}<w:r>${rPr}<w:t xml:space="preserve">${xmlEsc(text)}</w:t></w:r></w:p>`;
   };
 
@@ -316,9 +415,12 @@ export function buildDocxBytes(book, chapters, opts = {}) {
     const paras = String(ch.content ?? '')
       .replace(/\r\n?/g, '\n')
       .split(/\n+/)
-      .map((l) => l.replace(/^[\s　]+|[\s　]+$/g, ''))
+      .map((l) => l.replace(/^[\s　\u2003]+|[\s　\u2003]+$/g, ''))
       .filter(Boolean);
-    for (const para of paras) bodyParts.push(pXml(para));
+    for (const para of paras) {
+      if (SCENE_BREAK_RE.test(para)) bodyParts.push(pXml('✦　✦　✦', 'SceneBreak'));
+      else bodyParts.push(pXml(para));
+    }
   });
 
   const files = [
@@ -338,7 +440,7 @@ export function buildDocxBytes(book, chapters, opts = {}) {
       data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
-  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>
 </Relationships>`,
     },
     {

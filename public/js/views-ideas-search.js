@@ -1,11 +1,11 @@
-// Views 3 & 4: Ideas (#tag capture + filter) & Scoped Global Search
+// Views 3 & 4: Ideas (#tag capture + batch merge-to-chapter/export) & Debounced Paginated Search (locked-book safe)
 import { KIND_LABELS } from './storage.js';
-import { formatRelativeTime, escapeHtml, isImeComposing } from './utils.js';
+import { formatRelativeTime, escapeHtml, isImeComposing, downloadTextFile } from './utils.js';
 import { EMPTY_SVG } from './constants.js';
-import { $, $$, highlightSnippet } from './modals.js';
+import { $, $$, highlightSnippet, openModal } from './modals.js';
 
 export function renderIdeasView(ctx) {
-  const { store, getSync, ui, isNightMode, tap, toast } = ctx;
+  const { store, getSync, ui, isNightMode, tap, toast, navigate, renderSidebarTree } = ctx;
   const rerender = () => renderIdeasView(ctx);
   const container = $('#viewIdeas');
   const allIdeas = store.listEntries({ bookId: null, kind: 'idea' });
@@ -15,9 +15,13 @@ export function renderIdeasView(ctx) {
   };
   const allTags = Array.from(new Set(allIdeas.flatMap(getTags)));
   if (ui.ideaTagFilter !== 'all' && !allTags.includes(ui.ideaTagFilter)) ui.ideaTagFilter = 'all';
+  if (!ui.ideaBatchSelected) ui.ideaBatchSelected = new Set();
+  const batchOn = Boolean(ui.ideaBatchMode);
+
   container.innerHTML = `
     <header class="page-header">
       <div class="page-title-wrap"><h1 class="page-title">断片</h1></div>
+      ${allIdeas.length > 0 ? `<button type="button" class="rect-btn" id="ideaBatchBtn">${batchOn ? '退出多选' : '整理'}</button>` : ''}
       <button type="button" class="icon-btn mono-icon-btn mobile-only" data-theme-toggle aria-label="切换昼夜模式"><span class="theme-glyph">${isNightMode() ? '昼' : '夜'}</span></button>
     </header>
     <div class="page-inner">
@@ -33,60 +37,147 @@ export function renderIdeasView(ctx) {
         <button type="button" class="mini-btn ${ui.ideaTagFilter === 'all' ? 'active' : ''}" data-idea-tag="all">全部 (${allIdeas.length})</button>
         ${allTags.map((tg) => `<button type="button" class="mini-btn ${ui.ideaTagFilter === tg ? 'active' : ''}" data-idea-tag="${escapeHtml(tg)}">#${escapeHtml(tg)}</button>`).join('')}
       </div>` : ''}
+      ${batchOn ? `<div class="batch-bar" role="region" aria-label="断片批量整理">
+        <span style="font-size:0.8rem;font-weight:600;margin-right:auto;" id="ideaSelCount">已选 ${ui.ideaBatchSelected.size} 条</span>
+        <button type="button" class="mini-btn" id="ideaSelectAllBtn">全选</button>
+        <button type="button" class="mini-btn" id="ideaMergeChapterBtn">合并为新章</button>
+        <button type="button" class="mini-btn" id="ideaExportSelBtn">导出 .TXT</button>
+      </div>` : ''}
       <div id="ideasListWrap" class="ledger-list"></div>
     </div>
   `;
+
+  let currentFiltered = [];
   const renderListOnly = () => {
     const wrap = $('#ideasListWrap', container);
     if (!wrap) return;
     const qq = (ui.ideaSearch || '').trim().toLowerCase();
-    const filtered = allIdeas.filter((e) => {
+    currentFiltered = allIdeas.filter((e) => {
       if (ui.ideaTagFilter !== 'all' && !getTags(e).includes(ui.ideaTagFilter)) return false;
       if (qq && !(String(e.title || '').toLowerCase().includes(qq) || String(e.content || '').toLowerCase().includes(qq))) return false;
       return true;
     });
-    wrap.innerHTML = filtered.length ? filtered.map((e) => {
+    wrap.innerHTML = currentFiltered.length ? currentFiltered.map((e) => {
       const tags = getTags(e);
-      return `<article class="index-row">
-        <button type="button" class="index-row-btn" data-open-entry="${escapeHtml(e.id)}">
-          <div class="index-row-top">
-            <div class="index-row-title">${e.pinned ? `<span class="index-code conflict">置顶</span>` : ''}${escapeHtml(e.title || '断片')}</div>
-            <span style="font-size:0.74rem;color:var(--ink-muted);font-variant-numeric:tabular-nums;">${e.wordCount || 0} 字</span>
-          </div>
-          <div class="index-row-preview" style="-webkit-line-clamp:4;line-clamp:4;color:var(--ink-2);">${escapeHtml(e.content || '')}</div>
-          <div class="index-row-meta"><span>${formatRelativeTime(e.updatedAt)}</span>${tags.map((tg) => `<span>#${escapeHtml(tg)}</span>`).join('')}</div>
-        </button>
-        <div class="card-action-row">
-          <button type="button" class="mini-btn" data-pin-entry="${escapeHtml(e.id)}">${e.pinned ? '取消置顶' : '置顶'}</button>
-          <button type="button" class="mini-btn" data-move-to-book="${escapeHtml(e.id)}">转入作品</button>
-          <button type="button" class="mini-btn" data-copy-entry="${escapeHtml(e.id)}">复制</button>
-          <button type="button" class="mini-btn" data-del-entry="${escapeHtml(e.id)}">删</button>
+      const checked = ui.ideaBatchSelected.has(e.id);
+      return `<article class="index-row ${batchOn ? 'index-row-with-chk' : ''}">
+        ${batchOn ? `<input type="checkbox" class="batch-chk" data-idea-chk="${escapeHtml(e.id)}" ${checked ? 'checked' : ''} aria-label="选择 ${escapeHtml(e.title || '断片')}" />` : ''}
+        <div class="${batchOn ? 'index-row-inner' : ''}">
+          <button type="button" class="index-row-btn" ${batchOn ? `data-idea-toggle="${escapeHtml(e.id)}"` : `data-open-entry="${escapeHtml(e.id)}"`}>
+            <div class="index-row-top">
+              <div class="index-row-title">${e.pinned ? `<span class="index-code conflict">置顶</span>` : ''}${escapeHtml(e.title || '断片')}</div>
+              <span style="font-size:0.74rem;color:var(--ink-muted);font-variant-numeric:tabular-nums;">${e.wordCount || 0} 字</span>
+            </div>
+            <div class="index-row-preview" style="-webkit-line-clamp:4;line-clamp:4;color:var(--ink-2);">${escapeHtml(e.content || '')}</div>
+            <div class="index-row-meta"><span>${formatRelativeTime(e.updatedAt)}</span>${tags.map((tg) => `<span>#${escapeHtml(tg)}</span>`).join('')}</div>
+          </button>
+          ${batchOn ? '' : `<div class="card-action-row">
+            <button type="button" class="mini-btn" data-pin-entry="${escapeHtml(e.id)}">${e.pinned ? '取消置顶' : '置顶'}</button>
+            <button type="button" class="mini-btn" data-move-to-book="${escapeHtml(e.id)}">转入作品</button>
+            <button type="button" class="mini-btn" data-copy-entry="${escapeHtml(e.id)}">复制</button>
+            <button type="button" class="mini-btn" data-del-entry="${escapeHtml(e.id)}">删</button>
+          </div>`}
         </div>
       </article>`;
     }).join('') : `<div class="empty-box">${EMPTY_SVG}${allIdeas.length ? '当前筛选下无匹配断片。' : '尚无断片记录。'}</div>`;
+
+    if (batchOn) {
+      $$('[data-idea-chk]', wrap).forEach((chk) => chk.addEventListener('change', () => {
+        if (chk.checked) ui.ideaBatchSelected.add(chk.dataset.ideaChk);
+        else ui.ideaBatchSelected.delete(chk.dataset.ideaChk);
+        const cnt = $('#ideaSelCount', container);
+        if (cnt) cnt.textContent = `已选 ${ui.ideaBatchSelected.size} 条`;
+      }));
+      $$('[data-idea-toggle]', wrap).forEach((btn) => btn.addEventListener('click', () => {
+        const id = btn.dataset.ideaToggle;
+        if (ui.ideaBatchSelected.has(id)) ui.ideaBatchSelected.delete(id);
+        else ui.ideaBatchSelected.add(id);
+        rerender();
+      }));
+    }
   };
   renderListOnly();
+
+  $('#ideaBatchBtn')?.addEventListener('click', () => {
+    ui.ideaBatchMode = !ui.ideaBatchMode;
+    ui.ideaBatchSelected.clear();
+    rerender();
+  });
+  $('#ideaSelectAllBtn')?.addEventListener('click', () => {
+    if (ui.ideaBatchSelected.size >= currentFiltered.length) ui.ideaBatchSelected.clear();
+    else currentFiltered.forEach((e) => ui.ideaBatchSelected.add(e.id));
+    rerender();
+  });
+  $('#ideaExportSelBtn')?.addEventListener('click', () => {
+    const picked = currentFiltered.filter((e) => ui.ideaBatchSelected.has(e.id));
+    const list = picked.length ? picked : currentFiltered;
+    if (!list.length) { toast('没有可导出的断片'); return; }
+    const body = list.map((it) => `【${it.title || '断片'}】\n${it.content || ''}`).join('\n\n---\n\n');
+    downloadTextFile(`墨笺断片-${new Date().toISOString().slice(0, 10)}.txt`, body);
+    toast(`已导出 ${list.length} 条断片 (.TXT)`);
+  });
+  $('#ideaMergeChapterBtn')?.addEventListener('click', () => {
+    const picked = currentFiltered.filter((e) => ui.ideaBatchSelected.has(e.id));
+    if (!picked.length) { toast('请先勾选至少 1 条断片'); return; }
+    const books = store.listBooks();
+    if (!books.length) { toast('请先新建一部作品'); return; }
+    const initBookId = ui.activeBookId && books.some((b) => b.id === ui.activeBookId) ? ui.activeBookId : books[0].id;
+    const volOpts = (bid) => store.listVolumes(bid, 'chapter').map((v) => `<option value="${escapeHtml(v.id)}">${escapeHtml(v.title)}</option>`).join('');
+    openModal({
+      title: `将 ${picked.length} 条断片合并为新章节`,
+      bodyHtml: `<label for="imTitle" class="field-label" style="margin-top:0;">新章节标题</label>
+        <input id="imTitle" type="text" class="full-input" value="${escapeHtml(picked[0].title || '新章节')}" required />
+        <label for="imBook" class="field-label">目标作品</label>
+        <select id="imBook" class="full-input">${books.map((b) => `<option value="${escapeHtml(b.id)}" ${b.id === initBookId ? 'selected' : ''}>${escapeHtml(b.title)}</option>`).join('')}</select>
+        <label for="imVol" class="field-label">目标分卷</label>
+        <select id="imVol" class="full-input">${volOpts(initBookId)}</select>
+        <label class="setting-row" style="border-bottom:0;"><span>合并后将原断片移入回收站</span><input id="imTrash" type="checkbox" /></label>`,
+      onMount: (form) => {
+        $('#imBook', form).addEventListener('change', (ev) => { $('#imVol', form).innerHTML = volOpts(ev.target.value); });
+      },
+      onSubmit: async (form) => {
+        const bid = $('#imBook', form).value;
+        const vid = $('#imVol', form).value || store.listVolumes(bid, 'chapter')[0]?.id || store.createVolume({ bookId: bid, title: '第一卷', kind: 'chapter' }).id;
+        const title = $('#imTitle', form).value.trim() || '新章节';
+        const mergedContent = picked.map((it) => String(it.content || '').trim()).filter(Boolean).join('\n\n');
+        const created = store.createEntry({ bookId: bid, volumeId: vid, title, content: mergedContent, kind: 'chapter', status: 'draft' }, { trackWords: false });
+        if ($('#imTrash', form).checked) picked.forEach((it) => store.softDeleteEntry(it.id));
+        ui.ideaBatchMode = false;
+        ui.ideaBatchSelected.clear();
+        await store.flush();
+        getSync()?.scheduleSync(300);
+        toast(`已合并 ${picked.length} 条断片为新章`);
+        renderSidebarTree?.();
+        navigate('editor', { bookId: bid, entryId: created.id });
+      },
+    });
+  });
+
   const form = $('#ideaForm'), input = $('#ideaInput');
   form?.addEventListener('submit', (e) => {
     e.preventDefault();
     const val = input.value.trim(); if (!val) return;
     tap('light');
-    store.createEntry({ bookId: null, volumeId: null, title: val.split('\n')[0].replace(/^[　\s]+/, '').slice(0, 22) || '断片', content: val, kind: 'idea', status: 'draft' });
+    store.createEntry({ bookId: null, volumeId: null, title: val.split('\n')[0].replace(/^[　\s]+/, '').slice(0, 22) || '断片', content: val, kind: 'idea', status: 'draft' }, { trackWords: true });
     input.value = ''; getSync()?.scheduleSync(400); toast('已记录'); rerender();
   });
   input?.addEventListener('keydown', (e) => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); form.requestSubmit(); } });
-  // Update only the list on input so Chinese IME composition is never interrupted
   $('#ideaFilterInput')?.addEventListener('input', (e) => { ui.ideaSearch = e.target.value; renderListOnly(); });
   $$('[data-idea-tag]', container).forEach((b) => b.addEventListener('click', () => { ui.ideaTagFilter = b.dataset.ideaTag; rerender(); }));
 }
 
-export function renderSearchResults(ctx, q) {
+export function renderSearchResults(ctx, q, limit = 60) {
   const { store, ui, navigate } = ctx;
   const out = $('#searchResults'); if (!out) return;
   const scope = ui.searchScope || 'all';
   const kind = ui.searchKind || 'all';
   const scopeBookId = scope.startsWith('book:') ? scope.slice(5) : null;
   const scopeBook = scopeBookId ? store.state.books[scopeBookId] : null;
+  const isLockedEntry = (e) => {
+    if (!e?.bookId || !store.settings.appLockHash) return false;
+    const b = store.state.books[e.bookId];
+    return Boolean(b?.locked && !ui.unlockedBooks?.has(e.bookId));
+  };
   const matchScope = (e) => {
     if (!store.isEntryVisible(e)) return false;
     if (scope === 'idea') return e.kind === 'idea' || !e.bookId;
@@ -114,10 +205,16 @@ export function renderSearchResults(ctx, q) {
   }
   const ql = q.toLowerCase();
   const hits = Object.values(store.state.entries)
-    .filter((e) => matchScope(e) && ((e.title || '').toLowerCase().includes(ql) || (e.content || '').toLowerCase().includes(ql)))
+    .filter((e) => {
+      if (!matchScope(e)) return false;
+      if (isLockedEntry(e)) return false; // Never leak private locked-book text via global search!
+      return (e.title || '').toLowerCase().includes(ql) || (e.content || '').toLowerCase().includes(ql);
+    })
     .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
   if (!hits.length) { out.innerHTML = `<div class="empty-box">在 ${escapeHtml(scopeName)}${kindText} 中未找到 “${escapeHtml(q)}”。</div>`; return; }
-  out.innerHTML = `<div class="search-result-meta">找到 ${hits.length} 条结果 · ${escapeHtml(scopeName)}${kindText}</div>` + hits.map((e) => {
+
+  const slice = hits.slice(0, limit);
+  out.innerHTML = `<div class="search-result-meta">找到 ${hits.length} 条结果 · ${escapeHtml(scopeName)}${kindText}</div>` + slice.map((e) => {
     const b = e.bookId ? store.state.books[e.bookId] : null;
     const kindLbl = KIND_LABELS[e.kind] || '断片';
     return `<article class="index-row"><button type="button" class="index-row-btn" data-open-hit="${escapeHtml(e.id)}">
@@ -125,17 +222,21 @@ export function renderSearchResults(ctx, q) {
       <div class="index-row-preview" style="-webkit-line-clamp:3;line-clamp:3;">${highlightSnippet(e.content, q)}</div>
       <div class="index-row-meta"><span>${b ? escapeHtml(b.title) : '断片'}</span><span>${e.wordCount || 0} 字</span></div>
     </button></article>`;
-  }).join('');
+  }).join('') + (hits.length > limit
+    ? `<div class="btn-row" style="justify-content:center;margin-top:0.8rem;"><button type="button" class="btn-secondary" id="searchMoreBtn">显示更多（还有 ${hits.length - limit} 条）</button></div>`
+    : '');
+
   $$('[data-open-hit]', out).forEach((btn) => btn.addEventListener('click', () => {
     const prev = Array.isArray(store.settings.searchHistory) ? store.settings.searchHistory : [];
     store.updateSettings({ searchHistory: [q, ...prev.filter((x) => x !== q)].slice(0, 8) });
     ui.pendingSearchJump = { entryId: btn.dataset.openHit, query: q };
     navigate('editor', { entryId: btn.dataset.openHit });
   }));
+  $('#searchMoreBtn', out)?.addEventListener('click', () => renderSearchResults(ctx, q, limit + 80));
 }
 
 export function renderSearchView(ctx) {
-  const { store, ui, isNightMode, tap, toast, openBookFindReplaceModal } = ctx;
+  const { store, ui, isNightMode, tap, toast, openBookFindReplaceModal, checkBookUnlocked } = ctx;
   const rerender = () => renderSearchView(ctx);
   const container = $('#viewSearch');
   const q = ui.searchQuery || '';
@@ -195,9 +296,18 @@ export function renderSearchView(ctx) {
     store.updateSettings({ searchHistory: [t, ...prev.filter((x) => x !== t)].slice(0, 8) });
   };
   const input = $('#globalSearchInput');
-  const run = () => { ui.searchQuery = input.value.trim(); renderSearchResults(ctx, ui.searchQuery); };
-  $('#globalSearchForm')?.addEventListener('submit', (e) => { e.preventDefault(); pushHistory(input.value); run(); });
-  input?.addEventListener('input', run);
+  let searchTimer = null;
+  let searchComposing = false;
+  const runNow = () => { ui.searchQuery = input.value.trim(); renderSearchResults(ctx, ui.searchQuery); };
+  const runDebounced = () => {
+    if (searchComposing) return;
+    if (searchTimer) clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => { searchTimer = null; runNow(); }, 140);
+  };
+  $('#globalSearchForm')?.addEventListener('submit', (e) => { e.preventDefault(); pushHistory(input.value); runNow(); });
+  input?.addEventListener('compositionstart', () => { searchComposing = true; });
+  input?.addEventListener('compositionend', () => { searchComposing = false; runDebounced(); });
+  input?.addEventListener('input', runDebounced);
   input?.addEventListener('keydown', (e) => { if (e.key === 'Enter' && isImeComposing(e)) e.preventDefault(); });
   $$('[data-search-scope]', container).forEach((btn) => btn.addEventListener('click', () => {
     tap('light');
@@ -213,7 +323,9 @@ export function renderSearchView(ctx) {
   }));
   $('#openGlobalReplaceBtn')?.addEventListener('click', () => {
     const bid = scopeBookId || ui.activeBookId || store.listBooks()[0]?.id;
-    if (bid) openBookFindReplaceModal(bid); else toast('请先新建作品');
+    if (!bid) { toast('请先新建作品'); return; }
+    if (checkBookUnlocked && !checkBookUnlocked(bid, () => openBookFindReplaceModal(bid))) return;
+    openBookFindReplaceModal(bid);
   });
   renderSearchResults(ctx, q);
 }

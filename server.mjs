@@ -4,6 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import dgram from 'node:dgram';
+import zlib from 'node:zlib';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -17,13 +18,27 @@ const DATA_DIR = process.env.MOJIAN_DATA_DIR
 const MIRROR_DIR = path.join(DATA_DIR, '作品文件');
 const BACKUP_DIR = path.join(DATA_DIR, 'backups');
 const SNAPSHOTS_DIR = path.join(DATA_DIR, 'snapshots');
+const MEDIA_DIR = path.join(DATA_DIR, 'media');
 const STORE_PATH = path.join(DATA_DIR, 'store.json');
 const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
 const MIRROR_MAP_PATH = path.join(DATA_DIR, 'mirror_map.json');
 const TOMBSTONE_TTL_MS = 90 * 24 * 3600 * 1000;
 
-// Simple PIN brute-force rate limiter (per client IP)
+// Simple PIN brute-force rate limiter (per client IP, bounded to 512 entries)
 const pairAttempts = new Map();
+function prunePairAttempts() {
+  const now = Date.now();
+  for (const [k, rec] of pairAttempts.entries()) {
+    if ((!rec.lockUntil || now >= rec.lockUntil) && now - rec.windowStart > 10 * 60 * 1000) {
+      pairAttempts.delete(k);
+    }
+  }
+  while (pairAttempts.size >= 512) {
+    const oldest = pairAttempts.keys().next().value;
+    if (oldest === undefined) break;
+    pairAttempts.delete(oldest);
+  }
+}
 function checkPairRateLimit(ip) {
   const now = Date.now();
   const rec = pairAttempts.get(ip);
@@ -38,6 +53,7 @@ function checkPairRateLimit(ip) {
   return { ok: true };
 }
 function recordPairFailure(ip) {
+  if (pairAttempts.size >= 512) prunePairAttempts();
   const now = Date.now();
   const rec = pairAttempts.get(ip) || { count: 0, windowStart: now, lockUntil: 0 };
   rec.count++;
@@ -53,9 +69,9 @@ const DISCOVER_PORT = Number(process.env.MOJIAN_DISCOVER_PORT || 3781);
 const HOST = process.env.HOST || '0.0.0.0';
 const APP_VERSION = (() => {
   try {
-    return JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version || '1.5.0';
+    return JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version || '2.0.0';
   } catch {
-    return '1.5.0';
+    return '2.0.0';
   }
 })();
 let updateCache = { at: 0, data: null };
@@ -79,6 +95,13 @@ const MIME = {
   '.webmanifest': 'application/manifest+json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
   '.ico': 'image/x-icon',
   '.txt': 'text/plain; charset=utf-8',
   '.md': 'text/markdown; charset=utf-8',
@@ -158,6 +181,7 @@ function formatDateKey(ts = Date.now()) {
 ensureDir(DATA_DIR);
 ensureDir(BACKUP_DIR);
 ensureDir(SNAPSHOTS_DIR);
+ensureDir(MEDIA_DIR);
 ensureDir(MIRROR_DIR);
 
 function loadConfig() {
@@ -173,11 +197,48 @@ function loadConfig() {
     changed = true;
   }
   if (!cfg.webdav || typeof cfg.webdav !== 'object') {
-    cfg.webdav = { url: '', username: '', password: '', remotePath: 'mojian/mojian-sync.json', autoSync: false };
+    cfg.webdav = { url: '', username: '', password: '', remotePath: 'mojian/mojian-sync.json', e2eeKey: '', lastEtag: '', autoSync: false };
+    changed = true;
+  } else if (cfg.webdav.e2eeKey === undefined) {
+    cfg.webdav.e2eeKey = '';
     changed = true;
   }
   if (changed) atomicWrite(CONFIG_PATH, JSON.stringify(cfg, null, 2));
   return cfg;
+}
+
+function sha256HexStr(str) {
+  return crypto.createHash('sha256').update(String(str ?? ''), 'utf8').digest('hex');
+}
+function sha256HexBuf(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+function isValidMediaHash(h) {
+  return typeof h === 'string' && /^[a-f0-9]{64}$/.test(h);
+}
+function mediaFilePath(hash) {
+  return path.join(MEDIA_DIR, `${hash}.bin`);
+}
+function readMediaDataUrl(hash) {
+  if (!isValidMediaHash(hash)) return '';
+  const fp = mediaFilePath(hash);
+  if (!fs.existsSync(fp)) return '';
+  try { return fs.readFileSync(fp, 'utf8'); } catch { return ''; }
+}
+function writeMediaDataUrl(hash, dataUrl) {
+  if (!isValidMediaHash(hash)) throw new Error('非法媒体哈希');
+  if (typeof dataUrl !== 'string' || !/^data:image\/(jpeg|png|webp);base64,/i.test(dataUrl)) {
+    throw new Error('仅支持 JPEG/PNG/WebP 图片数据');
+  }
+  if (dataUrl.length > 2.5 * 1024 * 1024) throw new Error('封面图片过大');
+  if (sha256HexStr(dataUrl) !== hash) throw new Error('媒体内容与哈希校验不匹配');
+  atomicWrite(mediaFilePath(hash), dataUrl);
+}
+function deleteEntrySnapshotsFile(entryId) {
+  try {
+    const fp = entrySnapFile(entryId);
+    if (fs.existsSync(fp)) fs.unlinkSync(fp);
+  } catch { /* ignore */ }
 }
 
 function defaultStore() {
@@ -423,12 +484,14 @@ function scheduleSave() {
 
 function pruneOldBackups() {
   try {
-    const files = fs.readdirSync(BACKUP_DIR)
-      .filter((f) => f.startsWith('store-') && f.endsWith('.json'))
-      .sort()
-      .reverse();
-    for (const f of files.slice(30)) {
-      fs.unlinkSync(path.join(BACKUP_DIR, f));
+    const all = fs.readdirSync(BACKUP_DIR).filter((f) => f.startsWith('store-') && f.endsWith('.json'));
+    const daily = all.filter((f) => /^store-\d{4}-\d{2}-\d{2}\.json$/.test(f)).sort().reverse();
+    const preRestore = all.filter((f) => f.startsWith('store-prerestore-')).sort().reverse();
+    for (const f of daily.slice(30)) {
+      try { fs.unlinkSync(path.join(BACKUP_DIR, f)); } catch { /* ignore */ }
+    }
+    for (const f of preRestore.slice(10)) {
+      try { fs.unlinkSync(path.join(BACKUP_DIR, f)); } catch { /* ignore */ }
     }
   } catch { /* ignore */ }
 }
@@ -544,7 +607,7 @@ function getLanUrls() {
   for (const [name, list] of Object.entries(ifaces)) {
     if (!list) continue;
     const lower = name.toLowerCase();
-    const isVirtual = /wsl|docker|hyper-v|vethernet|vmware|vbox|loopback|tunnel|teredo|bluetooth/.test(lower);
+    const isVirtual = /wsl|docker|hyper-v|vethernet|vmware|vbox|loopback|tunnel|teredo|bluetooth|clash|mihomo|sing-?box|\btun\b|\btap\b|\bwg\d*|wireguard|tailscale|zerotier|hamachi|radmin|sangfor|vpn|easyconnect|本地连接\*/.test(lower);
     for (const info of list) {
       if (info.family !== 'IPv4' || info.internal) continue;
       const addr = info.address;
@@ -555,9 +618,10 @@ function getLanUrls() {
       if (!isPrivate) continue;
       let score = 0;
       if (addr.startsWith('192.168.')) score += 10;
+      if (addr.startsWith('192.168.56.') || addr.startsWith('192.168.137.')) score -= 18;
       if (/wi-?fi|wlan|无线/.test(lower)) score += 6;
       if (/ethernet|以太网|en\d/.test(lower)) score += 4;
-      if (isVirtual) score -= 20;
+      if (isVirtual) score -= 24;
       candidates.push({ name, address: addr, score, isVirtual });
     }
   }
@@ -576,11 +640,11 @@ function isLoopback(req) {
   return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
 }
 
-// Strict loopback also checks Host header to guard against DNS rebinding attacks
+// Strict loopback also checks Host header to guard against DNS rebinding attacks (rejects missing Host)
 function isStrictLoopback(req) {
   if (!isLoopback(req)) return false;
   const rawHost = String(req.headers?.host || '').trim().toLowerCase();
-  if (!rawHost) return true;
+  if (!rawHost) return false;
   const hostNoPort = rawHost.startsWith('[')
     ? rawHost.slice(0, rawHost.indexOf(']') + 1)
     : rawHost.split(':')[0];
@@ -598,7 +662,7 @@ function extractToken(req, urlObj) {
 }
 
 function isAuthorized(req, urlObj) {
-  if (isLoopback(req)) return true;
+  if (isStrictLoopback(req)) return true;
   const token = extractToken(req, urlObj);
   if (!token) return false;
   const a = Buffer.from(token);
@@ -632,10 +696,27 @@ function getCorsHeaders(req) {
 
 function sendJson(res, status, data, req = null) {
   const body = JSON.stringify(data);
+  const cors = getCorsHeaders(req);
+  const ae = String(req?.headers?.['accept-encoding'] || '');
+  const canGzip = ae.includes('gzip') && Buffer.byteLength(body, 'utf8') > 2048;
+  if (canGzip) {
+    const gz = zlib.gzipSync(body);
+    const vary = cors.Vary ? `${cors.Vary}, Accept-Encoding` : 'Accept-Encoding';
+    res.writeHead(status, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Content-Encoding': 'gzip',
+      'Content-Length': gz.length,
+      ...cors,
+      Vary: vary,
+    });
+    res.end(gz);
+    return;
+  }
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
-    ...getCorsHeaders(req),
+    ...cors,
   });
   res.end(body);
 }
@@ -715,7 +796,8 @@ function mergeEntityCollection(collectionName, incomingList, deviceId, deviceLab
       if (cleaned.purged) {
         const seq = ++store.globalSeq;
         col[cleaned.id] = { id: cleaned.id, purged: true, deletedAt: cleaned.deletedAt || Date.now(), updatedAt: Date.now(), serverSeq: seq };
-        applied.push({ id: cleaned.id, serverSeq: seq, rev: 1, entity: col[cleaned.id] });
+        if (collectionName === 'entries') deleteEntrySnapshotsFile(cleaned.id);
+        applied.push({ id: cleaned.id, serverSeq: seq, rev: 1, accepted: true, entity: col[cleaned.id] });
         changed = true;
         continue;
       }
@@ -728,29 +810,29 @@ function mergeEntityCollection(collectionName, incomingList, deviceId, deviceLab
         createdAt: Number(cleaned.createdAt || Date.now()),
       };
       col[saved.id] = saved;
-      applied.push({ id: saved.id, serverSeq: seq, rev: saved.rev || 1, entity: saved });
+      applied.push({ id: saved.id, serverSeq: seq, rev: saved.rev || 1, accepted: true, entity: saved });
       changed = true;
       continue;
     }
 
     // Explicit permanent delete (purge) wins when based on latest rev, already in trash, parent book dead, or non-entry with valid baseSeq
-    // Note: intentionally omits raw timestamp fallback on entries so offline trash purge can never overwrite a newer edit ("edit beats delete").
     const parentBookDead = collectionName === 'entries' && cur.bookId && (!store.books[cur.bookId] || store.books[cur.bookId].purged || store.books[cur.bookId].deletedAt);
     if (cleaned.purged && (baseSeq >= (cur.serverSeq || 0) || cur.deletedAt || parentBookDead)) {
       const seq = ++store.globalSeq;
       const tombstone = { id: cur.id, purged: true, deletedAt: cleaned.deletedAt || cur.deletedAt || Date.now(), updatedAt: Date.now(), serverSeq: seq, rev: (cur.rev || 1) + 1 };
       col[cur.id] = tombstone;
-      applied.push({ id: cur.id, serverSeq: seq, rev: tombstone.rev, entity: tombstone });
+      if (collectionName === 'entries') deleteEntrySnapshotsFile(cur.id);
+      applied.push({ id: cur.id, serverSeq: seq, rev: tombstone.rev, accepted: true, entity: tombstone });
       changed = true;
       continue;
     }
-    // Never resurrect an already-purged tombstone from stale metadata/text
+    // Never resurrect an already-purged tombstone from stale metadata/text (signal accepted:false so client honors tombstone)
     if (cur.purged && !cleaned.purged && baseSeq < (cur.serverSeq || 0)) {
-      applied.push({ id: cur.id, serverSeq: cur.serverSeq, rev: cur.rev || 1, entity: cur });
+      applied.push({ id: cur.id, serverSeq: cur.serverSeq, rev: cur.rev || 1, accepted: false, entity: cur });
       continue;
     }
 
-    // Fast-forward: client based on latest server version (or re-sending identical content)
+    // Fast-forward: client based on latest server version (or re-sending identical content including all v2.0 metadata!)
     const sameContent =
       collectionName === 'entries'
         ? hashText(cur.title) === hashText(cleaned.title) &&
@@ -763,22 +845,38 @@ function mergeEntityCollection(collectionName, incomingList, deviceId, deviceLab
           cur.clueStatus === cleaned.clueStatus &&
           (cur.clueChapter || '') === (cleaned.clueChapter || '') &&
           (cur.boundOutlineId || '') === (cleaned.boundOutlineId || '') &&
+          (cur.synopsis || '') === (cleaned.synopsis || '') &&
+          (cur.pov || '') === (cleaned.pov || '') &&
+          (cur.storyTime || '') === (cleaned.storyTime || '') &&
+          (cur.authorNote || '') === (cleaned.authorNote || '') &&
+          (cur.conflictOf || '') === (cleaned.conflictOf || '') &&
+          Number(cur.targetWords || 0) === Number(cleaned.targetWords || 0) &&
           Number(cur.order ?? 0) === Number(cleaned.order ?? 0) &&
           Boolean(cur.pinned) === Boolean(cleaned.pinned) &&
           JSON.stringify(cur.tags || []) === JSON.stringify(cleaned.tags || []) &&
           JSON.stringify(cur.annotations || []) === JSON.stringify(cleaned.annotations || [])
         : collectionName === 'beams'
           ? hashText(cur.text) === hashText(cleaned.text) && Boolean(cur.deletedAt) === Boolean(cleaned.deletedAt)
-          : hashText(cur.title) === hashText(cleaned.title) &&
-            hashText(cur.subtitle || '') === hashText(cleaned.subtitle || '') &&
-            hashText(cur.genre || '') === hashText(cleaned.genre || '') &&
-            Number(cur.targetWords || 0) === Number(cleaned.targetWords || 0) &&
-            Number(cur.order ?? 0) === Number(cleaned.order ?? 0) &&
-            Boolean(cur.deletedAt) === Boolean(cleaned.deletedAt) &&
-            cur.kind === cleaned.kind;
+          : collectionName === 'books'
+            ? hashText(cur.title) === hashText(cleaned.title) &&
+              hashText(cur.subtitle || '') === hashText(cleaned.subtitle || '') &&
+              hashText(cur.genre || '') === hashText(cleaned.genre || '') &&
+              (cur.author || '') === (cleaned.author || '') &&
+              JSON.stringify(cur.cover || null) === JSON.stringify(cleaned.cover || null) &&
+              Boolean(cur.pinned) === Boolean(cleaned.pinned) &&
+              (cur.bookStatus || 'serial') === (cleaned.bookStatus || 'serial') &&
+              Boolean(cur.locked) === Boolean(cleaned.locked) &&
+              JSON.stringify(cur.relations || []) === JSON.stringify(cleaned.relations || []) &&
+              Number(cur.targetWords || 0) === Number(cleaned.targetWords || 0) &&
+              Number(cur.order ?? 0) === Number(cleaned.order ?? 0) &&
+              Boolean(cur.deletedAt) === Boolean(cleaned.deletedAt)
+            : hashText(cur.title) === hashText(cleaned.title) &&
+              Number(cur.order ?? 0) === Number(cleaned.order ?? 0) &&
+              Boolean(cur.deletedAt) === Boolean(cleaned.deletedAt) &&
+              cur.kind === cleaned.kind;
 
     if (sameContent) {
-      applied.push({ id: cur.id, serverSeq: cur.serverSeq, rev: cur.rev || 1, entity: cur });
+      applied.push({ id: cur.id, serverSeq: cur.serverSeq, rev: cur.rev || 1, accepted: true, entity: cur });
       continue;
     }
 
@@ -797,7 +895,7 @@ function mergeEntityCollection(collectionName, incomingList, deviceId, deviceLab
         updatedAt: Number(cleaned.updatedAt || Date.now()),
       };
       col[cur.id] = saved;
-      applied.push({ id: saved.id, serverSeq: seq, rev: saved.rev, entity: saved });
+      applied.push({ id: saved.id, serverSeq: seq, rev: saved.rev, accepted: true, entity: saved });
       changed = true;
       continue;
     }
@@ -806,7 +904,6 @@ function mergeEntityCollection(collectionName, incomingList, deviceId, deviceLab
     if (collectionName === 'entries') {
       const textDiffers = hashText(cur.content) !== hashText(cleaned.content) || hashText(cur.title) !== hashText(cleaned.title);
       if (!textDiffers) {
-        // Explicit deletion of untouched server seed should stick; otherwise edit beats delete
         const deletingUntouchedSeed = cur.deviceId === 'seed' && !cur.deletedAt && Boolean(cleaned.deletedAt);
         const keepDeleted = deletingUntouchedSeed
           ? cleaned.deletedAt
@@ -824,10 +921,10 @@ function mergeEntityCollection(collectionName, incomingList, deviceId, deviceLab
           rev: Math.max(Number(cur.rev || 0), Number(cleaned.rev || 0)) + 1,
         };
         col[cur.id] = saved;
-        applied.push({ id: saved.id, serverSeq: seq, rev: saved.rev, entity: saved });
+        applied.push({ id: saved.id, serverSeq: seq, rev: saved.rev, accepted: true, entity: saved });
         changed = true;
       } else {
-        // PRESERVE BOTH! Never lose a single word.
+        // PRESERVE BOTH! Never lose a single word. Signal accepted:false on cur so client pulls authoritative cur + conflictCopy!
         saveServerSnapshot(cur, 'pre-sync');
         const copyId = `conflict-${randomId()}`;
         const label = sanitizeFilename(deviceLabel || '另一设备', '另一设备').slice(0, 14);
@@ -846,7 +943,6 @@ function mergeEntityCollection(collectionName, incomingList, deviceId, deviceLab
           deviceId: deviceId || 'conflict',
         };
         col[copyId] = conflictCopy;
-        // Also ensure original stays alive if incoming edited while server deleted
         if (cur.deletedAt && !cleaned.deletedAt) {
           cur.deletedAt = null;
           cur.serverSeq = ++store.globalSeq;
@@ -857,20 +953,51 @@ function mergeEntityCollection(collectionName, incomingList, deviceId, deviceLab
           copyId,
           copyTitle: conflictTitle,
         });
-        applied.push({ id: cur.id, serverSeq: cur.serverSeq, rev: cur.rev || 1, entity: cur, conflictCopy });
+        applied.push({ id: cur.id, serverSeq: cur.serverSeq, rev: cur.rev || 1, accepted: false, entity: cur, conflictCopy });
         changed = true;
       }
       continue;
     }
 
-    // Books / volumes / beams: latest updatedAt wins, edit beats delete
-    const winIncoming = (cleaned.updatedAt || 0) >= (cur.updatedAt || 0);
+    // Books / volumes / beams: genuine edit-beats-delete + non-destructive field preservation (Doc #6)
+    const deletingUntouchedSeed = cur.deviceId === 'seed' && !cur.deletedAt && Boolean(cleaned.deletedAt);
+    const curDeleted = Boolean(cur.deletedAt);
+    const incDeleted = Boolean(cleaned.deletedAt);
+    let nextDeletedAt;
+    if (deletingUntouchedSeed) {
+      nextDeletedAt = cleaned.deletedAt;
+    } else if (curDeleted && incDeleted) {
+      nextDeletedAt = Math.min(cur.deletedAt, cleaned.deletedAt);
+    } else if (curDeleted !== incDeleted) {
+      // Edit beats delete! Never silently trash an edited book/volume/beam.
+      nextDeletedAt = null;
+    } else {
+      nextDeletedAt = null;
+    }
+    const winIncoming = deletingUntouchedSeed
+      ? true
+      : (curDeleted && !incDeleted)
+        ? true
+        : (!curDeleted && incDeleted)
+          ? false
+          : (cleaned.updatedAt || 0) >= (cur.updatedAt || 0);
     const seq = ++store.globalSeq;
-    const saved = winIncoming
-      ? { ...cur, ...cleaned, serverSeq: seq, rev: Math.max(Number(cur.rev || 0), Number(cleaned.rev || 0)) + 1 }
-      : { ...cur, serverSeq: seq };
+    const baseObj = winIncoming ? { ...cur, ...cleaned } : { ...cleaned, ...cur };
+    if (collectionName === 'books') {
+      // Preserve non-empty cover / relations from either side when the winning side lacks them
+      if (!baseObj.cover && (winIncoming ? cur.cover : cleaned.cover)) baseObj.cover = winIncoming ? cur.cover : cleaned.cover;
+      if ((!baseObj.relations || !baseObj.relations.length) && (winIncoming ? cur.relations?.length : cleaned.relations?.length)) {
+        baseObj.relations = winIncoming ? cur.relations : cleaned.relations;
+      }
+    }
+    const saved = {
+      ...baseObj,
+      deletedAt: nextDeletedAt,
+      serverSeq: seq,
+      rev: Math.max(Number(cur.rev || 0), Number(cleaned.rev || 0)) + 1,
+    };
     col[cur.id] = saved;
-    applied.push({ id: cur.id, serverSeq: seq, rev: saved.rev || 1, entity: saved });
+    applied.push({ id: cur.id, serverSeq: seq, rev: saved.rev || 1, accepted: true, entity: saved });
     changed = true;
   }
 
@@ -891,7 +1018,12 @@ function saveServerSnapshot(entry, reason = 'auto') {
     reason,
     createdAt: Date.now(),
   };
-  writeEntrySnapshots(entry.id, [snap, ...list].slice(0, 30));
+  const all = [snap, ...list].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  const isProtected = (r) => r === 'manual' || r === 'pre-leave' || r === 'restore';
+  const protectedPool = all.filter((s) => isProtected(s.reason)).slice(0, 15);
+  const autoPool = all.filter((s) => !isProtected(s.reason)).slice(0, 20);
+  const merged = [...protectedPool, ...autoPool].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  writeEntrySnapshots(entry.id, merged);
 }
 
 function mergeDailyStats(incomingStats) {
@@ -959,6 +1091,7 @@ function cascadePurgedBooks() {
           serverSeq: seq,
           rev: (item.rev || 1) + 1,
         };
+        if (colName === 'entries') deleteEntrySnapshotsFile(item.id);
         changed = true;
       }
     }
@@ -1030,12 +1163,26 @@ function handleSync(payload) {
 }
 
 // ---------------------------------------------------------------------------
-// WebDAV Proxy (坚果云 / Alist / Nextcloud)
+// WebDAV Proxy (坚果云 / Alist / Nextcloud — E2EE + ETag + Smart Merge)
 // ---------------------------------------------------------------------------
+function isPrivateLanUrlServer(urlStr) {
+  try {
+    const u = new URL(urlStr);
+    const h = u.hostname.toLowerCase();
+    return h === 'localhost' || h === '127.0.0.1' || h === '[::1]'
+      || h.startsWith('192.168.') || h.startsWith('10.') || /^172\.(1[6-9]|2\d|3[01])\./.test(h);
+  } catch {
+    return false;
+  }
+}
+
 function buildWebdavUrl(baseUrl, remotePath) {
   const base = String(baseUrl || '').trim().replace(/\/+$/, '');
   const rel = String(remotePath || 'mojian/mojian-sync.json').trim().replace(/^\/+/, '');
   if (!/^https?:\/\//i.test(base)) throw new Error('WebDAV 地址必须以 http:// 或 https:// 开头');
+  if (base.toLowerCase().startsWith('http://') && !isPrivateLanUrlServer(base)) {
+    throw new Error('公网 WebDAV 必须使用 https://（仅局域网私网 IP 允许明文 http://）');
+  }
   return `${base}/${rel.split('/').map(encodeURIComponent).join('/')}`;
 }
 
@@ -1044,10 +1191,61 @@ function webdavHeaders(username, password, extra = {}) {
   return { Authorization: `Basic ${token}`, ...extra };
 }
 
+async function encryptE2eePayloadServer(plainStr, passphrase) {
+  const subtle = crypto.webcrypto.subtle;
+  const enc = new TextEncoder();
+  const salt = crypto.randomBytes(16);
+  const iv = crypto.randomBytes(12);
+  const keyMat = await subtle.importKey('raw', enc.encode(String(passphrase)), 'PBKDF2', false, ['deriveKey']);
+  const key = await subtle.deriveKey(
+    { name: 'PBKDF2', salt, iterations: 100000, hash: 'SHA-256' },
+    keyMat,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt']
+  );
+  const ct = await subtle.encrypt({ name: 'AES-GCM', iv }, key, enc.encode(plainStr));
+  return JSON.stringify({
+    format: 'mojian-e2ee-v1',
+    alg: 'AES-GCM',
+    kdf: 'PBKDF2-SHA256',
+    iter: 100000,
+    salt: Buffer.from(salt).toString('base64'),
+    iv: Buffer.from(iv).toString('base64'),
+    ct: Buffer.from(ct).toString('base64'),
+  });
+}
+
+async function decryptE2eePayloadServer(rawStr, passphrase) {
+  const env = typeof rawStr === 'string' ? JSON.parse(rawStr) : rawStr;
+  if (!env || env.format !== 'mojian-e2ee-v1' || !env.salt || !env.iv || !env.ct) {
+    throw new Error('不是有效的墨笺加密归档');
+  }
+  const subtle = crypto.webcrypto.subtle;
+  const enc = new TextEncoder();
+  const salt = Buffer.from(env.salt, 'base64');
+  const iv = Buffer.from(env.iv, 'base64');
+  const ct = Buffer.from(env.ct, 'base64');
+  const keyMat = await subtle.importKey('raw', enc.encode(String(passphrase)), 'PBKDF2', false, ['deriveKey']);
+  const key = await subtle.deriveKey(
+    { name: 'PBKDF2', salt, iterations: Number(env.iter) || 100000, hash: 'SHA-256' },
+    keyMat,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['decrypt']
+  );
+  try {
+    const plain = await subtle.decrypt({ name: 'AES-GCM', iv }, key, ct);
+    return new TextDecoder().decode(plain);
+  } catch {
+    throw new Error('云端加密口令错误或密文损坏');
+  }
+}
+
 async function ensureWebdavParentDirs(baseUrl, remotePath, username, password) {
   const base = String(baseUrl || '').trim().replace(/\/+$/, '');
   const parts = String(remotePath || '').trim().replace(/^\/+/, '').split('/').filter(Boolean);
-  parts.pop(); // remove filename
+  parts.pop();
   let cur = base;
   for (const p of parts) {
     cur = `${cur}/${encodeURIComponent(p)}`;
@@ -1057,12 +1255,47 @@ async function ensureWebdavParentDirs(baseUrl, remotePath, username, password) {
   }
 }
 
-async function webdavRequest(action, override) {
+function collectMediaBlobsForExport() {
+  const mediaBlobs = {};
+  for (const b of Object.values(store.books || {})) {
+    const h = b?.cover?.imageHash;
+    if (isValidMediaHash(h) && !mediaBlobs[h]) {
+      const dataUrl = readMediaDataUrl(h);
+      if (dataUrl) mediaBlobs[h] = dataUrl;
+    }
+  }
+  return mediaBlobs;
+}
+
+function buildSmartWebdavChanges(remoteData) {
+  const lastWdAt = Number(store.lastWebdavSyncAt || 0);
+  const prep = (colName, list) => (Array.isArray(list) ? list : []).map((raw) => {
+    if (!raw || typeof raw !== 'object' || !raw.id) return raw;
+    const cur = store[colName]?.[raw.id];
+    if (!cur) return { ...raw, baseSeq: 0 };
+    const incUp = Number(raw.updatedAt || 0);
+    const curUp = Number(cur.updatedAt || 0);
+    // If local was NOT modified after last WebDAV sync and remote is newer, fast-forward cleanly instead of mass false conflicts!
+    if (incUp > curUp && (lastWdAt === 0 || curUp <= lastWdAt)) {
+      return { ...raw, baseSeq: cur.serverSeq || 0 };
+    }
+    return { ...raw, baseSeq: 0 };
+  });
+  return {
+    books: prep('books', remoteData.books),
+    volumes: prep('volumes', remoteData.volumes),
+    entries: prep('entries', remoteData.entries),
+    beams: prep('beams', remoteData.beams),
+  };
+}
+
+async function webdavRequest(action, override, _retry412 = false) {
   const wd = {
     url: override?.url ?? config.webdav.url,
     username: override?.username ?? config.webdav.username,
     password: override?.password ? override.password : config.webdav.password,
     remotePath: override?.remotePath ?? config.webdav.remotePath ?? 'mojian/mojian-sync.json',
+    e2eeKey: override?.e2eeKey !== undefined ? override.e2eeKey : (config.webdav.e2eeKey || ''),
   };
   if (!wd.url || !wd.username || !wd.password) {
     throw new Error('请先填写完整的 WebDAV 地址、账号和应用密码');
@@ -1082,26 +1315,56 @@ async function webdavRequest(action, override) {
 
   if (action === 'push') {
     await ensureWebdavParentDirs(wd.url, wd.remotePath, wd.username, wd.password);
-    const payload = JSON.stringify({
+    const plain = JSON.stringify({
       exportedAt: Date.now(),
       app: 'mojian',
-      schemaVersion: 1,
+      schemaVersion: 4,
       books: Object.values(store.books),
       volumes: Object.values(store.volumes),
       entries: Object.values(store.entries),
       beams: Object.values(store.beams),
       dailyStats: store.dailyStats,
+      hourlyStats: store.hourlyStats,
+      bookDailyStats: store.bookDailyStats,
+      mediaBlobs: collectMediaBlobsForExport(),
     });
-    const resp = await fetch(targetUrl, {
-      method: 'PUT',
-      headers: webdavHeaders(wd.username, wd.password, { 'Content-Type': 'application/json; charset=utf-8' }),
-      body: payload,
-    });
+    const body = wd.e2eeKey ? await encryptE2eePayloadServer(plain, wd.e2eeKey) : plain;
+    const putHeaders = webdavHeaders(wd.username, wd.password, { 'Content-Type': 'application/json; charset=utf-8' });
+    if (config.webdav.lastEtag) putHeaders['If-Match'] = config.webdav.lastEtag;
+
+    const resp = await fetch(targetUrl, { method: 'PUT', headers: putHeaders, body });
+    if (resp.status === 412 && !_retry412) {
+      // Optimistic locking detected concurrent update from another device: pull & merge first, then push once!
+      await webdavRequest('pull', wd);
+      return webdavRequest('push', wd, true);
+    }
     if (!resp.ok) throw new Error(`上传失败（HTTP ${resp.status}）`);
+    const nextEtag = resp.headers.get('etag') || '';
+    if (nextEtag) {
+      config.webdav.lastEtag = nextEtag;
+      atomicWrite(CONFIG_PATH, JSON.stringify(config, null, 2));
+    }
+
+    // Best-effort daily historical snapshot copy in history/mojian-YYYY-MM-DD.json
+    try {
+      const dirPart = String(wd.remotePath || 'mojian/mojian-sync.json').replace(/\/?[^/]+$/, '');
+      const histRel = `${dirPart ? `${dirPart}/` : ''}history/mojian-${formatDateKey()}.json`;
+      await ensureWebdavParentDirs(wd.url, histRel, wd.username, wd.password);
+      await fetch(buildWebdavUrl(wd.url, histRel), {
+        method: 'PUT',
+        headers: webdavHeaders(wd.username, wd.password, { 'Content-Type': 'application/json; charset=utf-8' }),
+        body,
+      });
+    } catch { /* non-fatal */ }
+
     store.lastWebdavSyncAt = Date.now();
-    store.lastWebdavStatus = '已上传';
+    store.lastWebdavStatus = wd.e2eeKey ? '已加密上传' : '已上传';
     scheduleSave();
-    return { ok: true, lastWebdavSyncAt: store.lastWebdavSyncAt, message: '已同步上传至 WebDAV 云端' };
+    return {
+      ok: true,
+      lastWebdavSyncAt: store.lastWebdavSyncAt,
+      message: wd.e2eeKey ? '已端到端加密上传至 WebDAV 云端' : '已同步上传至 WebDAV 云端',
+    };
   }
 
   if (action === 'pull') {
@@ -1113,18 +1376,34 @@ async function webdavRequest(action, override) {
       return { ok: true, empty: true, message: '云端还没有备份文件，请先点击“上传到云端”' };
     }
     if (!resp.ok) throw new Error(`拉取失败（HTTP ${resp.status}）`);
-    const remoteData = await resp.json();
+    const etag = resp.headers.get('etag') || '';
+    if (etag) {
+      config.webdav.lastEtag = etag;
+      atomicWrite(CONFIG_PATH, JSON.stringify(config, null, 2));
+    }
+    const rawText = await resp.text();
+    let parsed;
+    try { parsed = JSON.parse(rawText); } catch { throw new Error('云端备份文件不是有效 JSON'); }
+    if (parsed && parsed.format === 'mojian-e2ee-v1') {
+      if (!wd.e2eeKey) {
+        throw new Error('云端备份已启用端到端加密，请先填写「云端加密口令」后再拉取');
+      }
+      const decrypted = await decryptE2eePayloadServer(parsed, wd.e2eeKey);
+      parsed = JSON.parse(decrypted);
+    }
+    if (parsed.mediaBlobs && typeof parsed.mediaBlobs === 'object') {
+      for (const [h, dataUrl] of Object.entries(parsed.mediaBlobs)) {
+        try { writeMediaDataUrl(h, dataUrl); } catch { /* ignore invalid media */ }
+      }
+    }
     const res = handleSync({
       deviceId: 'webdav-cloud',
       deviceLabel: 'WebDAV云端',
       lastPullSeq: 0,
-      changes: {
-        books: (remoteData.books || []).map((x) => ({ ...x, baseSeq: 0 })),
-        volumes: (remoteData.volumes || []).map((x) => ({ ...x, baseSeq: 0 })),
-        entries: (remoteData.entries || []).map((x) => ({ ...x, baseSeq: 0 })),
-        beams: (remoteData.beams || []).map((x) => ({ ...x, baseSeq: 0 })),
-      },
-      dailyStats: remoteData.dailyStats,
+      changes: buildSmartWebdavChanges(parsed),
+      dailyStats: parsed.dailyStats,
+      hourlyStats: parsed.hourlyStats,
+      bookDailyStats: parsed.bookDailyStats,
     });
     store.lastWebdavSyncAt = Date.now();
     store.lastWebdavStatus = '已拉取合并';
@@ -1220,60 +1499,81 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // LAN APK relay metadata (no auth secrets, lets same-Wi-Fi phones check PC APK version)
+  // LAN APK relay metadata (no auth secrets, lets same-Wi-Fi phones check PC APK version + SHA-256)
   if (pathname === '/api/lan-apk-info' && req.method === 'GET') {
     const cachedMetaPath = path.join(DATA_DIR, 'cached-latest.json');
     const cachedApk = path.join(DATA_DIR, 'cached-latest.apk');
     const localApk = path.join(__dirname, '墨笺-MR001.apk');
     if (fs.existsSync(cachedApk) && fs.existsSync(cachedMetaPath)) {
       const m = readJson(cachedMetaPath, null);
-      if (m?.version) return json(200, { ok: true, version: m.version, size: fs.statSync(cachedApk).size, source: 'cached-release' });
+      if (m?.version) {
+        const size = fs.statSync(cachedApk).size;
+        const sha256 = m.sha256 || sha256HexBuf(fs.readFileSync(cachedApk));
+        return json(200, { ok: true, version: m.version, size, sha256, source: 'cached-release' });
+      }
     }
     if (fs.existsSync(localApk)) {
-      return json(200, { ok: true, version: APP_VERSION, size: fs.statSync(localApk).size, source: 'local-build' });
+      const buf = fs.readFileSync(localApk);
+      return json(200, { ok: true, version: APP_VERSION, size: buf.length, sha256: sha256HexBuf(buf), source: 'local-build' });
     }
     return json(200, { ok: false });
   }
 
-  // Loopback-only: cache latest GitHub APK on PC so phones on same Wi-Fi can update via LAN
+  // Loopback-only: cache latest GitHub APK on PC with mandatory SHA-256 check on mirrors (Doc #2)
   if (pathname === '/api/cache-latest-apk' && req.method === 'POST') {
     if (!isStrictLoopback(req)) return json(403, { ok: false, error: '仅限本机访问' });
     try {
       const body = await readBody(req).catch(() => ({}));
       const urlStr = String(body.url || '').trim();
       const ver = String(body.version || '').trim();
+      const expectedSha = String(body.sha256 || '').trim().toLowerCase();
       if (!urlStr || !ver) return json(400, { ok: false, error: '缺少下载参数' });
       const u = new URL(urlStr);
-      const allowedHost = u.protocol === 'https:' && (u.hostname === 'github.com' || u.hostname.endsWith('.githubusercontent.com') || body.allowMirror === true);
-      if (!allowedHost) return json(400, { ok: false, error: '不支持的下载源' });
+      const isOfficial = u.protocol === 'https:' && (u.hostname === 'github.com' || u.hostname.endsWith('.githubusercontent.com'));
+      const isMirror = u.protocol === 'https:' && body.allowMirror === true;
+      if (!isOfficial && !isMirror) return json(400, { ok: false, error: '不支持的下载源' });
+      if (isMirror && !/^[a-f0-9]{64}$/.test(expectedSha)) {
+        return json(400, { ok: false, error: '镜像源下载必须提供 64 位 SHA-256 校验值' });
+      }
       const resp = await fetch(urlStr, { signal: AbortSignal.timeout(90000) });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const buf = Buffer.from(await resp.arrayBuffer());
       if (buf.length < 100000 || buf[0] !== 0x50 || buf[1] !== 0x4b) throw new Error('安装包校验失败');
+      const actualSha = sha256HexBuf(buf);
+      if (/^[a-f0-9]{64}$/.test(expectedSha) && actualSha !== expectedSha) {
+        throw new Error('安装包 SHA-256 校验不匹配，已中止保存');
+      }
       ensureDir(DATA_DIR);
       const tmp = path.join(DATA_DIR, 'cached-latest.apk.part');
       const dst = path.join(DATA_DIR, 'cached-latest.apk');
       fs.writeFileSync(tmp, buf);
       fs.renameSync(tmp, dst);
-      atomicWrite(path.join(DATA_DIR, 'cached-latest.json'), JSON.stringify({ version: ver, size: buf.length, at: Date.now() }));
-      return json(200, { ok: true, version: ver, size: buf.length });
+      atomicWrite(path.join(DATA_DIR, 'cached-latest.json'), JSON.stringify({ version: ver, size: buf.length, sha256: actualSha, at: Date.now() }));
+      return json(200, { ok: true, version: ver, size: buf.length, sha256: actualSha });
     } catch (err) {
       return json(502, { ok: false, error: `缓存安装包失败：${err.message}` });
     }
   }
 
-  // Loopback-only automatic daily backup list & safe one-click restore
+  // Loopback-only graceful shutdown (used by desktop updater & version-mismatch launcher restart)
+  if (pathname === '/api/shutdown' && req.method === 'POST') {
+    if (!isStrictLoopback(req)) return json(403, { ok: false, error: '仅限本机访问' });
+    json(200, { ok: true, message: 'shutting down' });
+    setTimeout(() => gracefulExit(0), 60);
+    return;
+  }
+
+  // Loopback-only automatic daily backup list & safe one-click restore (sorted by mtime desc)
   if (pathname === '/api/backups' && req.method === 'GET') {
     if (!isStrictLoopback(req)) return json(403, { ok: false, error: '仅限本机访问' });
     try {
       const files = fs.readdirSync(BACKUP_DIR)
         .filter((f) => /^store-[\w-]+\.json$/.test(f))
-        .sort()
-        .reverse()
         .map((f) => {
           const st = fs.statSync(path.join(BACKUP_DIR, f));
           return { name: f, size: st.size, mtime: st.mtimeMs };
-        });
+        })
+        .sort((a, b) => b.mtime - a.mtime);
       return json(200, { ok: true, backups: files });
     } catch (err) {
       return json(500, { ok: false, error: err.message });
@@ -1291,9 +1591,39 @@ const server = http.createServer(async (req, res) => {
       const backupData = JSON.parse(fs.readFileSync(target, 'utf8'));
       if (!backupData || !backupData.books || !backupData.entries) return json(400, { ok: false, error: '备份内容损坏' });
       // Save safety snapshot before overwriting store
-      atomicWrite(path.join(BACKUP_DIR, `store-prerestore-${Date.now()}.json`), JSON.stringify(store));
-      const nextSeq = Math.max(Number(store.globalSeq || 0), Number(backupData.globalSeq || 0)) + 1;
-      store = { ...backupData, globalSeq: nextSeq };
+      const prevStore = store;
+      atomicWrite(path.join(BACKUP_DIR, `store-prerestore-${Date.now()}.json`), JSON.stringify(prevStore));
+      pruneOldBackups();
+
+      // Re-sequence EVERY restored item + emit purged tombstones for items absent in backup (NEW-05)
+      let seq = Math.max(Number(prevStore.globalSeq || 0), Number(backupData.globalSeq || 0));
+      const now = Date.now();
+      const restored = { ...defaultStore(), ...backupData };
+      for (const colName of ['books', 'volumes', 'entries', 'beams']) {
+        const nextCol = {};
+        const srcCol = restored[colName] && typeof restored[colName] === 'object' ? restored[colName] : {};
+        for (const [id, item] of Object.entries(srcCol)) {
+          if (!item || typeof item !== 'object') continue;
+          nextCol[id] = { ...item, serverSeq: ++seq };
+        }
+        const prevCol = prevStore[colName] && typeof prevStore[colName] === 'object' ? prevStore[colName] : {};
+        for (const [id, oldItem] of Object.entries(prevCol)) {
+          if (!nextCol[id] && oldItem && !oldItem.purged) {
+            nextCol[id] = {
+              id,
+              purged: true,
+              deletedAt: now,
+              updatedAt: now,
+              rev: (oldItem.rev || 1) + 1,
+              serverSeq: ++seq,
+            };
+          }
+        }
+        restored[colName] = nextCol;
+      }
+      restored.globalSeq = seq;
+      restored.snapshots = {};
+      store = restored;
       persistStoreImmediate();
       syncMirrorToDisk();
       broadcastEvent('sync-update', {
@@ -1303,20 +1633,26 @@ const server = http.createServer(async (req, res) => {
         conflictCount: 0,
         ts: Date.now(),
       });
-      return json(200, { ok: true, globalSeq: store.globalSeq, books: Object.keys(store.books || {}).length, entries: Object.keys(store.entries || {}).length });
+      return json(200, {
+        ok: true,
+        globalSeq: store.globalSeq,
+        books: Object.values(store.books || {}).filter((x) => !x.purged).length,
+        entries: Object.values(store.entries || {}).filter((x) => !x.purged).length,
+      });
     } catch (err) {
       return json(500, { ok: false, error: err.message });
     }
   }
 
-  // Health / discovery (no sensitive secrets)
+  // Health / discovery (no sensitive secrets; strict loopback check prevents DNS rebinding!)
   if (pathname === '/api/ping' && req.method === 'GET') {
     const authed = isAuthorized(req, urlObj);
     return json(200, {
       ok: true,
       app: 'mojian',
+      version: APP_VERSION,
       authed,
-      isLocal: isLoopback(req),
+      isLocal: isStrictLoopback(req),
       globalSeq: store.globalSeq,
       serverTime: Date.now(),
     });
@@ -1361,14 +1697,16 @@ const server = http.createServer(async (req, res) => {
       const assets = Array.isArray(rel.assets) ? rel.assets : [];
       const apk = assets.find((a) => /\.apk$/i.test(a.name || ''));
       const win = assets.find((a) => /windows.*\.zip$/i.test(a.name || ''));
+      const apkSha = String(apk?.digest || '').replace(/^sha256:/i, '').trim().toLowerCase();
+      const winSha = String(win?.digest || '').replace(/^sha256:/i, '').trim().toLowerCase();
       const payload = buildPayload({
         source: 'github-api',
         latestVersion,
         htmlUrl: rel.html_url,
         notes: rel.body,
         publishedAt: rel.published_at,
-        apkAsset: apk ? { name: apk.name, url: apk.browser_download_url, size: Number(apk.size || 0) } : null,
-        winAsset: win ? { name: win.name, url: win.browser_download_url, size: Number(win.size || 0) } : null,
+        apkAsset: apk ? { name: apk.name, url: apk.browser_download_url, size: Number(apk.size || 0), sha256: /^[a-f0-9]{64}$/.test(apkSha) ? apkSha : '' } : null,
+        winAsset: win ? { name: win.name, url: win.browser_download_url, size: Number(win.size || 0), sha256: /^[a-f0-9]{64}$/.test(winSha) ? winSha : '' } : null,
       });
       if (!mirror) updateCache = { at: now, data: payload };
       return json(200, payload);
@@ -1466,11 +1804,12 @@ const server = http.createServer(async (req, res) => {
     });
   }
 
-  // Pair using 4-digit PIN (rate-limited for non-loopback)
+  // Pair using 4-digit PIN (rate-limited for non-loopback; strict loopback prevents DNS rebinding)
   if (pathname === '/api/pair' && req.method === 'POST') {
     try {
       const clientIp = req.socket?.remoteAddress || 'unknown';
-      if (!isLoopback(req)) {
+      const strictLocal = isStrictLoopback(req);
+      if (!strictLocal) {
         const lim = checkPairRateLimit(clientIp);
         if (!lim.ok) {
           return json(429, { ok: false, error: `输错次数过多，请在 ${lim.retrySec} 秒后再试` });
@@ -1479,7 +1818,7 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       const pin = String(body.pin || '').trim();
       const token = String(body.token || '').trim();
-      if (isLoopback(req) || (pin && pin === config.pairPin) || (token && token === config.pairToken)) {
+      if (strictLocal || (pin && pin === config.pairPin) || (token && token === config.pairToken)) {
         clearPairFailure(clientIp);
         return json(200, { ok: true, token: config.pairToken });
       }
@@ -1494,6 +1833,33 @@ const server = http.createServer(async (req, res) => {
   if (pathname.startsWith('/api/')) {
     if (!isAuthorized(req, urlObj)) {
       return json(401, { ok: false, error: '需要配对授权', needsPair: true });
+    }
+
+    // Content-addressed Cover Media API (/api/media/<sha256>)
+    const mediaMatch = pathname.match(/^\/api\/media\/([a-f0-9]{64})$/);
+    if (mediaMatch) {
+      const hash = mediaMatch[1];
+      const fp = mediaFilePath(hash);
+      if (req.method === 'HEAD') {
+        res.writeHead(fs.existsSync(fp) ? 200 : 404, { 'Cache-Control': 'public, max-age=31536000, immutable', ...getCorsHeaders(req) });
+        res.end();
+        return;
+      }
+      if (req.method === 'GET') {
+        const dataUrl = readMediaDataUrl(hash);
+        if (!dataUrl) return json(404, { ok: false, error: '媒体不存在' });
+        return json(200, { ok: true, hash, dataUrl });
+      }
+      if (req.method === 'POST') {
+        try {
+          const body = await readBody(req);
+          writeMediaDataUrl(hash, body.dataUrl);
+          return json(200, { ok: true, hash });
+        } catch (err) {
+          return json(400, { ok: false, error: err.message });
+        }
+      }
+      return json(405, { ok: false, error: '不支持的方法' });
     }
 
     if (pathname === '/api/info' && req.method === 'GET') {
@@ -1513,14 +1879,15 @@ const server = http.createServer(async (req, res) => {
         globalSeq: store.globalSeq,
         devices: Object.values(store.devices).sort((a, b) => (b.lastSeenAt || 0) - (a.lastSeenAt || 0)).slice(0, 12),
         counts: {
-          books: Object.values(store.books).filter((x) => !x.deletedAt).length,
-          entries: Object.values(store.entries).filter((x) => !x.deletedAt).length,
-          beams: Object.values(store.beams).filter((x) => !x.deletedAt).length,
+          books: Object.values(store.books).filter((x) => !x.deletedAt && !x.purged).length,
+          entries: Object.values(store.entries).filter((x) => !x.deletedAt && !x.purged).length,
+          beams: Object.values(store.beams).filter((x) => !x.deletedAt && !x.purged).length,
         },
         webdav: {
           url: config.webdav.url || '',
           username: config.webdav.username || '',
           hasPassword: Boolean(config.webdav.password),
+          hasE2eeKey: Boolean(config.webdav.e2eeKey),
           remotePath: config.webdav.remotePath || 'mojian/mojian-sync.json',
           lastWebdavSyncAt: store.lastWebdavSyncAt,
           lastWebdavStatus: store.lastWebdavStatus,
@@ -1630,9 +1997,11 @@ const server = http.createServer(async (req, res) => {
         config.webdav.url = String(body.url || '').trim();
         config.webdav.username = String(body.username || '').trim();
         if (body.password) config.webdav.password = String(body.password);
+        if (body.clearE2eeKey) config.webdav.e2eeKey = '';
+        else if (typeof body.e2eeKey === 'string' && body.e2eeKey) config.webdav.e2eeKey = body.e2eeKey;
         config.webdav.remotePath = String(body.remotePath || 'mojian/mojian-sync.json').trim();
         atomicWrite(CONFIG_PATH, JSON.stringify(config, null, 2));
-        return json(200, { ok: true, hasPassword: Boolean(config.webdav.password) });
+        return json(200, { ok: true, hasPassword: Boolean(config.webdav.password), hasE2eeKey: Boolean(config.webdav.e2eeKey) });
       } catch (err) {
         return json(400, { ok: false, error: err.message });
       }
@@ -1653,6 +2022,15 @@ const server = http.createServer(async (req, res) => {
   }
 
   return serveStatic(req, res, pathname);
+});
+
+server.on('error', (err) => {
+  if (err && err.code === 'EADDRINUSE') {
+    console.error(`[error] 端口 ${PORT} 已被占用，请关闭占用该端口的程序或指定新的 PORT 环境变量。`);
+  } else {
+    console.error('[error] 服务启动失败:', err);
+  }
+  process.exit(1);
 });
 
 server.listen(PORT, HOST, () => {
@@ -1697,11 +2075,15 @@ function startDiscoveryResponder() {
   } catch { /* non-fatal */ }
 }
 
-process.on('SIGINT', () => {
+function gracefulExit(code = 0) {
   try {
     if (saveTimer) clearTimeout(saveTimer);
     persistStoreImmediate();
     syncMirrorToDisk();
   } catch { /* ignore */ }
-  process.exit(0);
-});
+  try { server.close(); } catch { /* ignore */ }
+  process.exit(code);
+}
+
+process.on('SIGINT', () => gracefulExit(0));
+process.on('SIGTERM', () => gracefulExit(0));

@@ -1,5 +1,5 @@
-// Offline-first app shell Service Worker for 墨笺 MR-001 v3
-const CACHE_NAME = 'mojian-shell-v35';
+// Offline-first app shell Service Worker for 墨笺 v2.0
+const CACHE_NAME = 'mojian-shell-v40';
 const SHELL_FILES = [
   '/',
   '/index.html',
@@ -23,6 +23,10 @@ const SHELL_FILES = [
   '/js/modals.js',
   '/js/undo.js',
   '/js/updater.js',
+  '/js/dialogs-library.js',
+  '/js/dialogs-settings.js',
+  '/js/views-shelf-book.js',
+  '/js/views-editor.js',
   '/js/views-sync.js',
   '/js/views-ideas-search.js',
   '/js/app.js',

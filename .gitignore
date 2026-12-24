@@ -12,6 +12,8 @@ android/*.keystore
 # Built binaries (distributed via GitHub Releases)
 *.apk
 *.exe
+*.zip
+dist/
 desktop/build/
 
 # Personal manuscripts, pairing tokens & local server backups

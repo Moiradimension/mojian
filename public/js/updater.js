@@ -1,4 +1,4 @@
-// In-app update checker & native Android APK downloader/installer for 墨笺
+// In-app update checker, SHA-256 verified mirror/LAN APK downloader & installer for 墨笺 v2.0
 import { escapeHtml } from './utils.js';
 import { $, isApkMode, openModal } from './modals.js';
 
@@ -6,10 +6,22 @@ const GITHUB_LATEST_API = 'https://api.github.com/repos/Moiradimension/mojian/re
 const GITHUB_META_URL = 'https://raw.githubusercontent.com/Moiradimension/mojian/main/release.json';
 const GITHUB_RELEASES_URL = 'https://github.com/Moiradimension/mojian/releases/latest';
 const CHECK_INTERVAL_MS = 12 * 3600 * 1000;
-export const FALLBACK_APP_VERSION = '1.6.0';
+export const FALLBACK_APP_VERSION = '2.0.0';
 
-function mirrorActiveHint(store) {
-  return Boolean(String(store?.settings?.updateMirrorUrl || '').trim());
+function normalizeLanBase(raw) {
+  const s = String(raw || '').trim().replace(/\/+$/, '');
+  if (!s) return '';
+  return /^https?:\/\//i.test(s) ? s : `http://${s}`;
+}
+
+function getMirrorInfo(store) {
+  const raw = String(store?.settings?.updateMirrorUrl || '').trim().replace(/\/+$/, '');
+  if (!/^https:\/\/[a-z0-9.-]+/i.test(raw)) return { prefix: '', host: '' };
+  try {
+    return { prefix: raw, host: new URL(raw).hostname.toLowerCase() };
+  } catch {
+    return { prefix: '', host: '' };
+  }
 }
 
 export function compareSemver(a, b) {
@@ -39,6 +51,23 @@ function formatBytes(n) {
   return `${(b / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+async function probeLanApk(lanBase) {
+  if (!lanBase) return null;
+  try {
+    const lr = await fetch(`${lanBase}/api/lan-apk-info`, { signal: AbortSignal.timeout(1800) });
+    const lj = await lr.json().catch(() => null);
+    if (lr.ok && lj?.ok && lj.version) {
+      return {
+        version: String(lj.version).replace(/^v/i, '').trim(),
+        size: Number(lj.size || 0),
+        sha256: String(lj.sha256 || '').trim(),
+        url: `${lanBase}/download/mojian.apk`,
+      };
+    }
+  } catch { /* LAN unreachable */ }
+  return null;
+}
+
 export async function checkForUpdate({ force = false, store = null, isLocalServer = false } = {}) {
   const cur = getCurrentAppVersion().version;
   const now = Date.now();
@@ -50,9 +79,9 @@ export async function checkForUpdate({ force = false, store = null, isLocalServe
   }
 
   let data = null;
-  const rawMirror = String(store?.settings?.updateMirrorUrl || '').trim().replace(/\/+$/, '');
-  const mirror = /^https:\/\/[a-z0-9.-]+/i.test(rawMirror) ? rawMirror : '';
+  const { prefix: mirror, host: mirrorHost } = getMirrorInfo(store);
   const wrapMirror = (u) => (mirror && u && u.startsWith('https://')) ? `${mirror}/${u}` : u;
+  const lanBase = isApkMode() ? normalizeLanBase(store?.settings?.syncServerUrl) : '';
 
   if (isLocalServer && !isApkMode()) {
     const qs = new URLSearchParams();
@@ -63,10 +92,12 @@ export async function checkForUpdate({ force = false, store = null, isLocalServe
     if (!resp.ok || !j.ok) throw new Error(j.error || `检查更新失败 (HTTP ${resp.status})`);
     data = j;
   } else {
-    // Prefer zero-rate-limit raw release.json (supports optional mirror prefix), fall back to GitHub API & LAN PC relay
+    // Launch parallel fast LAN PC probe (1.8s) so same-Wi-Fi phones never wait 17s!
+    const lanPromise = lanBase ? probeLanApk(lanBase) : Promise.resolve(null);
     let loaded = false;
+
     try {
-      const resp = await fetch(wrapMirror(`${GITHUB_META_URL}${force ? `?t=${now}` : ''}`), { signal: AbortSignal.timeout(8000) });
+      const resp = await fetch(wrapMirror(`${GITHUB_META_URL}${force ? `?t=${now}` : ''}`), { signal: AbortSignal.timeout(6500) });
       if (resp.ok) {
         const meta = await resp.json();
         const latestVersion = String(meta.version || '').replace(/^v/i, '').trim();
@@ -74,8 +105,10 @@ export async function checkForUpdate({ force = false, store = null, isLocalServe
           data = {
             ok: true,
             source: mirror ? 'mirror-meta' : 'raw-meta',
+            mirrorHost,
             currentVersion: cur,
             latestVersion,
+            versionCode: Number(meta.versionCode || 0),
             hasUpdate: compareSemver(cur, latestVersion) < 0,
             htmlUrl: meta.htmlUrl || GITHUB_RELEASES_URL,
             notes: String(meta.notes || '').slice(0, 1200),
@@ -86,13 +119,33 @@ export async function checkForUpdate({ force = false, store = null, isLocalServe
           loaded = true;
         }
       }
-    } catch { /* fallback to GitHub API */ }
+    } catch { /* fall through */ }
+
+    const lanHit = await lanPromise;
+
+    if (!loaded && lanHit && compareSemver(cur, lanHit.version) < 0) {
+      // Fast-path: LAN PC already has a newer APK — don't even wait for GitHub API timeout!
+      data = {
+        ok: true,
+        source: 'lan-pc',
+        mirrorHost: '',
+        currentVersion: cur,
+        latestVersion: lanHit.version,
+        hasUpdate: true,
+        htmlUrl: GITHUB_RELEASES_URL,
+        notes: '已通过同一 Wi-Fi 电脑端直连发现新版安装包（局域网极速下载）。',
+        publishedAt: '',
+        apkAsset: { name: `mojian-v${lanHit.version}.apk`, url: lanHit.url, size: lanHit.size, sha256: lanHit.sha256 },
+        winAsset: null,
+      };
+      loaded = true;
+    }
 
     if (!loaded) {
       try {
         const resp = await fetch(wrapMirror(GITHUB_LATEST_API), {
           headers: { Accept: 'application/vnd.github+json' },
-          signal: AbortSignal.timeout(9000),
+          signal: AbortSignal.timeout(7000),
         });
         if (!resp.ok) throw new Error(resp.status === 403 ? '检查更新暂时受限，请稍后再试' : `检查更新失败 (HTTP ${resp.status})`);
         const rel = await resp.json();
@@ -103,6 +156,7 @@ export async function checkForUpdate({ force = false, store = null, isLocalServe
         data = {
           ok: true,
           source: mirror ? 'mirror-api' : 'github-api',
+          mirrorHost,
           currentVersion: cur,
           latestVersion,
           hasUpdate: compareSemver(cur, latestVersion) < 0,
@@ -114,35 +168,37 @@ export async function checkForUpdate({ force = false, store = null, isLocalServe
         };
         loaded = true;
       } catch (apiErr) {
-        // LAN PC relay fallback (works in mainland China with zero internet access!)
-        const lanBase = String(store?.settings?.syncServerUrl || '').trim().replace(/\/+$/, '');
-        if (lanBase && isApkMode()) {
-          try {
-            const lr = await fetch(`${lanBase}/api/lan-apk-info`, { signal: AbortSignal.timeout(3500) });
-            const lj = await lr.json().catch(() => null);
-            if (lr.ok && lj?.ok && lj.version) {
-              data = {
-                ok: true,
-                source: 'lan-pc',
-                currentVersion: cur,
-                latestVersion: lj.version,
-                hasUpdate: compareSemver(cur, lj.version) < 0,
-                htmlUrl: GITHUB_RELEASES_URL,
-                notes: '来自同一 Wi-Fi 下的电脑端缓存安装包（免代理极速局域网更新）。',
-                publishedAt: '',
-                apkAsset: { name: `mojian-v${lj.version}.apk`, url: `${lanBase}/download/mojian.apk`, size: Number(lj.size || 0) },
-                winAsset: null,
-              };
-              loaded = true;
-            }
-          } catch { /* ignore LAN miss */ }
+        if (lanHit) {
+          data = {
+            ok: true,
+            source: 'lan-pc',
+            mirrorHost: '',
+            currentVersion: cur,
+            latestVersion: lanHit.version,
+            hasUpdate: compareSemver(cur, lanHit.version) < 0,
+            htmlUrl: GITHUB_RELEASES_URL,
+            notes: '来自同一 Wi-Fi 下的电脑端缓存安装包（免代理极速局域网更新）。',
+            publishedAt: '',
+            apkAsset: { name: `mojian-v${lanHit.version}.apk`, url: lanHit.url, size: lanHit.size, sha256: lanHit.sha256 },
+            winAsset: null,
+          };
+          loaded = true;
         }
         if (!loaded) throw apiErr;
       }
     }
+
+    // Even if GitHub metadata succeeded, prefer instant LAN PC APK download when PC already cached >= latestVersion!
+    if (data && lanHit && compareSemver(lanHit.version, data.latestVersion) >= 0) {
+      data.lanFastAsset = {
+        name: `mojian-v${lanHit.version}.apk`,
+        url: lanHit.url,
+        size: lanHit.size,
+        sha256: data.apkAsset?.sha256 || lanHit.sha256 || '',
+      };
+    }
   }
 
-  // Always compare against actual client binary version on Android APK
   data.currentVersion = cur;
   data.hasUpdate = compareSemver(cur, data.latestVersion) < 0;
   if (store) {
@@ -151,11 +207,31 @@ export async function checkForUpdate({ force = false, store = null, isLocalServe
   return data;
 }
 
+export async function cacheLatestApkOnPc(info, store) {
+  const { host: mirrorHost } = getMirrorInfo(store);
+  const r = await fetch('/api/cache-latest-apk', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      url: info.apkAsset.url,
+      version: info.latestVersion,
+      sha256: info.apkAsset.sha256 || '',
+      allowMirror: Boolean(mirrorHost),
+      mirrorHost,
+    }),
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || !j.ok) throw new Error(j.error || '缓存失败');
+  return j;
+}
+
 export function openUpdateDialog(info, { store, toast }) {
   const apk = isApkMode();
-  const canNativeInstall = apk && Boolean(globalThis.AndroidBridge?.downloadAndInstallApk) && Boolean(info.apkAsset?.url);
+  const preferredApk = info.lanFastAsset || info.apkAsset;
+  const canNativeInstall = apk && Boolean(globalThis.AndroidBridge?.downloadAndInstallApk) && Boolean(preferredApk?.url);
   const dateStr = info.publishedAt ? String(info.publishedAt).slice(0, 10) : '';
-  const assetInfo = apk ? info.apkAsset : info.winAsset || info.apkAsset;
+  const assetInfo = apk ? preferredApk : info.winAsset || info.apkAsset;
+  const { host: mirrorHost } = getMirrorInfo(store);
   const noteLines = String(info.notes || '')
     .split('\n')
     .filter((l) => l.trim())
@@ -163,13 +239,17 @@ export function openUpdateDialog(info, { store, toast }) {
     .map((l) => escapeHtml(l.replace(/^#+\s*/, '').replace(/\*\*/g, '')))
     .join('<br/>');
 
+  const sourceHint = info.lanFastAsset || info.source === 'lan-pc'
+    ? ' · 局域网电脑极速通道'
+    : (mirrorHost ? ` · 镜像加速 (${escapeHtml(mirrorHost)})` : '');
+
   const bodyHtml = `
     <div style="display:flex;align-items:baseline;gap:0.55rem;flex-wrap:wrap;margin-bottom:0.55rem;">
       <span style="font-size:0.84rem;color:var(--ink-muted);">当前 v${escapeHtml(info.currentVersion)}</span>
       <span style="color:var(--ink-muted);">→</span>
       <strong style="font-size:1.1rem;color:var(--accent);">v${escapeHtml(info.latestVersion)}</strong>
       ${dateStr ? `<span class="muted-note" style="margin:0;font-size:0.74rem;">${escapeHtml(dateStr)}</span>` : ''}
-      ${assetInfo?.size ? `<span class="muted-note" style="margin:0;font-size:0.74rem;">· ${formatBytes(assetInfo.size)}</span>` : ''}
+      ${assetInfo?.size ? `<span class="muted-note" style="margin:0;font-size:0.74rem;">· ${formatBytes(assetInfo.size)}${sourceHint}</span>` : ''}
     </div>
     ${noteLines ? `<div class="snap-preview" style="max-height:28dvh;overflow-y:auto;line-height:1.65;">${noteLines}</div>` : ''}
     <div id="updProgWrap" class="update-prog-wrap" hidden>
@@ -182,7 +262,7 @@ export function openUpdateDialog(info, { store, toast }) {
   if (canNativeInstall) {
     footerHtml = `<button type="button" class="btn-secondary" id="updSkipBtn" style="margin-inline-end:auto;">忽略此版</button>
       <button type="button" class="btn-secondary" id="updWebBtn">浏览器打开</button>
-      <button type="button" class="btn-primary" id="updInstallBtn">下载并更新</button>`;
+      <button type="button" class="btn-primary" id="updInstallBtn">${info.lanFastAsset || info.source === 'lan-pc' ? '局域网极速更新' : '下载并更新'}</button>`;
   } else {
     const dlUrl = (!apk && info.winAsset?.url) ? info.winAsset.url : (info.apkAsset?.url || info.htmlUrl);
     const dlLbl = (!apk && info.winAsset?.url) ? '下载 Windows 包' : '下载新版 APK';
@@ -201,15 +281,9 @@ export function openUpdateDialog(info, { store, toast }) {
         const b = ev.currentTarget;
         b.disabled = true; b.textContent = '缓存中…';
         try {
-          const r = await fetch('/api/cache-latest-apk', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ url: info.apkAsset.url, version: info.latestVersion, allowMirror: Boolean(mirrorActiveHint(store)) }),
-          });
-          const j = await r.json();
-          if (!r.ok || !j.ok) throw new Error(j.error || '缓存失败');
+          const j = await cacheLatestApkOnPc(info, store);
           b.textContent = '已缓存到电脑';
-          toast(`已缓存 v${j.version} APK，手机同 Wi-Fi 点检查更新可直连`);
+          toast(`已校验并缓存 v${j.version} APK，手机同 Wi-Fi 点检查更新可直连`);
         } catch (err) {
           b.disabled = false; b.textContent = '重试缓存';
           toast(err.message);
@@ -245,7 +319,7 @@ export function openUpdateDialog(info, { store, toast }) {
           if (status === 'downloading') {
             if (txt) txt.textContent = `正在下载 ${pct}% · ${formatBytes(received)}${total ? ` / ${formatBytes(total)}` : ''}`;
           } else if (status === 'verifying') {
-            if (txt) txt.textContent = '正在校验安装包完整性…';
+            if (txt) txt.textContent = '正在校验 SHA-256 与签名完整性…';
           } else if (status === 'needs-permission') {
             if (txt) txt.textContent = errMsg || '请在系统设置开启「允许安装未知应用」，返回后点下方继续安装';
             instBtn.disabled = false;
@@ -265,7 +339,13 @@ export function openUpdateDialog(info, { store, toast }) {
           }
         };
 
-        globalThis.AndroidBridge.downloadAndInstallApk(reqId, info.apkAsset.url, Number(info.apkAsset.size || 0));
+        const sha256 = String(preferredApk.sha256 || info.apkAsset?.sha256 || '').trim();
+        const allowHost = (info.lanFastAsset || info.source === 'lan-pc') ? '' : mirrorHost;
+        if (globalThis.AndroidBridge.downloadAndInstallApkEx) {
+          globalThis.AndroidBridge.downloadAndInstallApkEx(reqId, preferredApk.url, Number(preferredApk.size || 0), sha256, allowHost);
+        } else {
+          globalThis.AndroidBridge.downloadAndInstallApk(reqId, preferredApk.url, Number(preferredApk.size || 0));
+        }
       });
     },
   });

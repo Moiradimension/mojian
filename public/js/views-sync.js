@@ -1,7 +1,8 @@
-// View 5: Sync, Direct APK WebDAV, App Lock, Beam, Export & Integrity Check
+// View 5: Sync, Direct APK WebDAV, PC E2EE WebDAV, LAN APK Relay Cache, SAF & Backup Restore for 墨笺 v2.0
 import { renderQrSvg } from './qr.js';
 import { buildEpubBytes, buildDocxBytes, buildWordDocHtml, PLATFORM_PRESETS, formatForPlatform } from './epub.js';
 import { verifyLibraryIntegrity } from './proofread.js';
+import { checkForUpdate, cacheLatestApkOnPc } from './updater.js';
 import {
   formatRelativeTime,
   formatNumber,
@@ -20,7 +21,7 @@ export function renderSyncView(ctx) {
     store, getSync, ui, isNightMode, tap, toast,
     renderSidebarTree, openDeviceDialog, openAppearanceDialog,
     openAppLockSetupDialog, openGlobalTrashModal, openExportBookModal,
-    onCheckUpdate,
+    onCheckUpdate, checkBookUnlocked,
   } = ctx;
   const sync = getSync();
   const rerender = () => renderSyncView(ctx);
@@ -118,6 +119,7 @@ export function renderSyncView(ctx) {
                   <button type="button" class="btn-secondary" id="copyLanUrlBtn">复制网址</button>
                   <button type="button" class="btn-secondary" id="copyPairDeepBtn">复制配对码链</button>
                   <button type="button" class="btn-secondary" id="openMirrorDirBtn">打开 TXT 文件夹</button>
+                  <button type="button" class="btn-secondary" id="syncCacheApkBtn">缓存新版 APK 给手机</button>
                   <a class="btn-secondary" href="/download/mojian.apk" download>下载 APK</a>
                   <button type="button" class="btn-secondary" id="resetPairBtn">重置 PIN</button>
                 </div>
@@ -136,14 +138,14 @@ export function renderSyncView(ctx) {
               }).join('')}
             </div>
           ` : ''}
-          <p class="muted-note" style="margin-top:0.6rem;font-size:0.74rem;">快捷键：<span class="kbd-hint">Ctrl+S</span> 保存同步 · <span class="kbd-hint">Ctrl+K</span> 全局检索 · <span class="kbd-hint">Ctrl+B</span> 收起侧栏 · <span class="kbd-hint">Ctrl+\\</span> 设定/对照 · <span class="kbd-hint">F11</span> 专注</p>
+          <p class="muted-note" style="margin-top:0.6rem;font-size:0.74rem;">快捷键：<span class="kbd-hint">Ctrl+S</span> 保存同步 · <span class="kbd-hint">Ctrl+K</span> 全局检索 · <span class="kbd-hint">Ctrl+B</span> 收起侧栏 · <span class="kbd-hint">Ctrl+\\</span> 设定/对照 · <span class="kbd-hint">Ctrl+/</span> 全部快捷键</p>
         </section>
       `}
 
       ${apk ? `
         <details class="details-box" ${wdLocal.url ? 'open' : ''}>
           <summary><span>手机直连坚果云 WebDAV（无需电脑）</span><span class="mono" style="font-size:0.75rem;">+</span></summary>
-          <p class="muted-note">出门在外用 5G 也能直接把手机文稿备份或合并到坚果云 / Alist / Nextcloud（填写“应用专用密码”）。</p>
+          <p class="muted-note">出门在外用 5G 也能直接把手机文稿备份或合并到坚果云 / Alist / Nextcloud（填写“应用专用密码”，支持 HTTPS 端到端加密与每日历史快照）。</p>
           <form id="apkWebdavForm" style="padding:0.4rem 0 0.7rem;">
             <label for="awdUrl" class="field-label">服务器地址</label>
             <input type="url" id="awdUrl" class="full-input" value="${escapeHtml(wdLocal.url || '')}" placeholder="https://dav.jianguoyun.com/dav/" />
@@ -198,7 +200,7 @@ export function renderSyncView(ctx) {
           const curPlat = store.settings.exportPlatform || 'general';
           if (allBooks.length) {
             return `<label for="syncExportBookSelect" class="field-label" style="margin-top:0;">选择要导出的作品</label>
-              <select id="syncExportBookSelect" class="full-input">${allBooks.map((b) => `<option value="${escapeHtml(b.id)}" ${b.id === chosenBookId ? 'selected' : ''}>${escapeHtml(b.title)}（${formatNumber(store.bookWordCount(b.id))} 字）</option>`).join('')}</select>
+              <select id="syncExportBookSelect" class="full-input">${allBooks.map((b) => `<option value="${escapeHtml(b.id)}" ${b.id === chosenBookId ? 'selected' : ''}>${b.locked ? '🔒 ' : ''}${escapeHtml(b.title)}（${formatNumber(store.bookWordCount(b.id))} 字）</option>`).join('')}</select>
               <label for="syncExportPlatform" class="field-label">TXT 平台排版规范</label>
               <select id="syncExportPlatform" class="full-input">${Object.entries(PLATFORM_PRESETS).map(([k, v]) => `<option value="${k}" ${k === curPlat ? 'selected' : ''}>${v.label}</option>`).join('')}</select>
               <div class="btn-row">
@@ -220,6 +222,7 @@ export function renderSyncView(ctx) {
         })()}
         ${apk ? `<div class="field-label" style="margin-top:1rem;">手机本地防丢目录（卸载 App 稿子不丢）</div>
           <p class="muted-note">${escapeHtml(globalThis.AndroidBridge?.getBackupDirLabel?.() || '未选择目录，推荐选 Documents/墨笺备份')} ${store.settings.safLastBackupAt ? `· 上次：${formatRelativeTime(store.settings.safLastBackupAt)}` : ''}</p>
+          <label class="setting-row" style="border-bottom:0;padding:0.25rem 0 0.45rem;"><span>退出章节时自动防抖镜像</span><input id="safAutoToggle" type="checkbox" ${s.safAutoBackup !== false ? 'checked' : ''} /></label>
           <div class="btn-row">
             <button type="button" class="btn-secondary" id="chooseSafDirBtn">选择备份目录</button>
             <button type="button" class="btn-secondary" id="runSafBackupBtn">立即全量镜像</button>
@@ -239,12 +242,14 @@ export function renderSyncView(ctx) {
 
       ${isLocalServer ? `
         <details class="details-box" ${info?.webdav?.url ? 'open' : ''}>
-          <summary><span>电脑端云同步 (WebDAV)</span><span class="mono" style="font-size:0.75rem;">+</span></summary>
+          <summary><span>电脑端云同步 (WebDAV · 支持 E2EE 端到端加密)</span><span class="mono" style="font-size:0.75rem;">+</span></summary>
+          <p class="muted-note">若手机端已开启端到端加密口令，请在此填写相同口令，确保双端密文互通且不被明文覆盖。</p>
           <form id="webdavForm" style="padding:0.5rem 0 0.75rem;">
             <label for="wdUrl" class="field-label">服务器地址</label><input type="url" id="wdUrl" class="full-input" value="${escapeHtml(info?.webdav?.url || '')}" placeholder="https://dav.jianguoyun.com/dav/" />
             <label for="wdUser" class="field-label">账号</label><input type="text" id="wdUser" class="full-input" value="${escapeHtml(info?.webdav?.username || '')}" />
-            <label for="wdPass" class="field-label">应用专用密码 ${info?.webdav?.hasPassword ? '(已保存)' : ''}</label><input type="password" id="wdPass" class="full-input" placeholder="应用专用密码" />
+            <label for="wdPass" class="field-label">应用专用密码 ${info?.webdav?.hasPassword ? '(已保存)' : ''}</label><input type="password" id="wdPass" class="full-input" placeholder="${info?.webdav?.hasPassword ? '留空保持已保存密码' : '应用专用密码'}" />
             <label for="wdPath" class="field-label">远端路径</label><input type="text" id="wdPath" class="full-input" value="${escapeHtml(info?.webdav?.remotePath || 'mojian/mojian-sync.json')}" />
+            <label for="wdE2ee" class="field-label">端到端加密口令 ${info?.webdav?.hasE2eeKey ? '(已保存)' : '(可选 · AES-256-GCM)'}</label><input type="password" id="wdE2ee" class="full-input" placeholder="${info?.webdav?.hasE2eeKey ? '留空保持已保存口令；输入 CLEAR 清除' : '与手机端保持一致，留空则不加密'}" />
             <div class="btn-row">
               <button type="submit" class="btn-secondary">保存</button>
               <button type="button" class="btn-secondary" id="wdTestBtn">测试</button>
@@ -263,6 +268,22 @@ export function renderSyncView(ctx) {
     const res = await sync.syncNow({ manual: true });
     toast(res.ok ? (res.conflicts?.length ? `已同步，另存 ${res.conflicts.length} 处冲突副本` : '已同步') : (res.needsPair ? '请输入配对码' : '离线 · 本地已存'));
     if (ui.view === 'sync') rerender();
+  });
+  $('#syncCacheApkBtn')?.addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    btn.textContent = '获取版本并缓存中…';
+    try {
+      const upd = await checkForUpdate({ force: true, store, isLocalServer: true });
+      if (!upd?.apkAsset?.url) throw new Error('未获取到新版 APK 信息');
+      const res = await cacheLatestApkOnPc(upd, store);
+      btn.textContent = `已缓存 v${res.version}`;
+      toast(`已校验并缓存 v${res.version}，手机同 Wi-Fi 点检查更新可秒连更新`);
+    } catch (err) {
+      btn.disabled = false;
+      btn.textContent = '缓存新版 APK 给手机';
+      toast(`缓存失败：${err.message}`);
+    }
   });
   $('#autoDiscoverBtn')?.addEventListener('click', async () => {
     const btn = $('#autoDiscoverBtn');
@@ -340,6 +361,7 @@ export function renderSyncView(ctx) {
     } catch { toast('请长按输入框粘贴 mojian:// 链接'); }
   });
   $('#autoSyncToggle')?.addEventListener('change', (e) => { store.updateSettings({ autoSync: e.target.checked }); toast(e.target.checked ? '已开启自动同步' : '已切换手动同步'); });
+  $('#safAutoToggle')?.addEventListener('change', (e) => { store.updateSettings({ safAutoBackup: e.target.checked }); toast(e.target.checked ? '已开启自动防丢镜像' : '已关闭自动防丢镜像'); });
   $('#editDeviceBtn')?.addEventListener('click', openDeviceDialog);
   $('#syncAppearanceBtn')?.addEventListener('click', openAppearanceDialog);
   $('#appLockBtn')?.addEventListener('click', openAppLockSetupDialog);
@@ -370,33 +392,39 @@ export function renderSyncView(ctx) {
     const bid = $('#syncExportBookSelect', container)?.value;
     const book = bid ? store.state.books[bid] : null;
     if (!book) { toast('请先选择作品'); return; }
-    const fmt = b.dataset.syncExp;
-    const vols = store.listVolumes(bid, 'chapter');
-    const chapters = store.listEntries({ bookId: bid, kind: 'chapter' });
-    const baseName = book.title.replace(/[\\/:*?"<>|]/g, '_');
-    const plat = $('#syncExportPlatform', container)?.value || store.settings.exportPlatform || 'general';
-    if (fmt === 'txt') {
-      const formattedChapters = plat === 'general'
-        ? chapters
-        : chapters.map((c) => ({ ...c, content: formatForPlatform(c.content, plat) }));
-      const txtOut = plat === 'general'
-        ? formatBookAsTxt(book, vols, chapters, { indent: store.settings.autoIndent })
-        : formatBookAsTxt(book, vols, formattedChapters, { indent: false });
-      downloadTextFile(`${baseName}.txt`, txtOut);
-    } else if (fmt === 'md') {
-      downloadTextFile(`${baseName}.md`, formatBookAsMarkdown(book, vols, chapters), 'text/markdown;charset=utf-8');
-    } else if (fmt === 'epub') {
-      downloadBinaryFile(`${baseName}.epub`, buildEpubBytes(book, chapters, { volumes: vols, author: book.author || '' }), 'application/epub+zip');
-    } else if (fmt === 'docx') {
-      downloadBinaryFile(`${baseName}.docx`, buildDocxBytes(book, chapters, { volumes: vols, author: book.author || '', fontFamily: store.settings.fontFamily }), 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
-    } else if (fmt === 'doc') {
-      downloadTextFile(`${baseName}.doc`, buildWordDocHtml(book, chapters), 'application/msword;charset=utf-8');
-    }
-    toast(`已导出 .${fmt.toUpperCase()}`);
+    const doExport = () => {
+      const fmt = b.dataset.syncExp;
+      const vols = store.listVolumes(bid, 'chapter');
+      const chapters = store.listEntries({ bookId: bid, kind: 'chapter' });
+      const baseName = book.title.replace(/[\\/:*?"<>|]/g, '_');
+      const plat = $('#syncExportPlatform', container)?.value || store.settings.exportPlatform || 'general';
+      if (fmt === 'txt') {
+        const formattedChapters = plat === 'general'
+          ? chapters
+          : chapters.map((c) => ({ ...c, content: formatForPlatform(c.content, plat) }));
+        const txtOut = plat === 'general'
+          ? formatBookAsTxt(book, vols, chapters, { indent: store.settings.autoIndent })
+          : formatBookAsTxt(book, vols, formattedChapters, { indent: false });
+        downloadTextFile(`${baseName}.txt`, txtOut);
+      } else if (fmt === 'md') {
+        downloadTextFile(`${baseName}.md`, formatBookAsMarkdown(book, vols, chapters), 'text/markdown;charset=utf-8');
+      } else if (fmt === 'epub') {
+        downloadBinaryFile(`${baseName}.epub`, buildEpubBytes(book, chapters, { volumes: vols, author: book.author || '' }), 'application/epub+zip');
+      } else if (fmt === 'docx') {
+        downloadBinaryFile(`${baseName}.docx`, buildDocxBytes(book, chapters, { volumes: vols, author: book.author || '', fontFamily: store.settings.fontFamily }), 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+      } else if (fmt === 'doc') {
+        downloadTextFile(`${baseName}.doc`, buildWordDocHtml(book, chapters), 'application/msword;charset=utf-8');
+      }
+      toast(`已导出 .${fmt.toUpperCase()}`);
+    };
+    if (checkBookUnlocked && !checkBookUnlocked(bid, doExport)) return;
+    doExport();
   }));
   $('#syncOpenExportModalBtn')?.addEventListener('click', () => {
     const bid = $('#syncExportBookSelect', container)?.value;
-    if (bid) openExportBookModal(bid);
+    if (!bid) return;
+    if (checkBookUnlocked && !checkBookUnlocked(bid, () => openExportBookModal(bid))) return;
+    openExportBookModal(bid);
   });
   $('#syncExportIdeasTxtBtn')?.addEventListener('click', () => {
     const list = store.listEntries({ bookId: null, kind: 'idea' });
@@ -475,7 +503,7 @@ export function renderSyncView(ctx) {
       const list = j.backups || [];
       openModal({
         title: '电脑端历史自动备份',
-        bodyHtml: `<p class="muted-note" style="margin-top:0;">每天自动留档一份（最多保留 30 份）。恢复前会自动额外留存一份当前状态快照。</p>
+        bodyHtml: `<p class="muted-note" style="margin-top:0;">每天自动留档一份（按日留 30 份，恢复前自动备份单池留 10 份）。恢复后所有连接设备自动拉取同步。</p>
           <div style="max-height:42dvh;overflow-y:auto;">
             ${list.length ? list.map((it) => `<div class="setting-row">
               <div><strong class="mono" style="font-size:0.8rem;">${escapeHtml(it.name)}</strong><div class="muted-note" style="margin:0;font-size:0.72rem;">${(it.size / 1024).toFixed(1)} KB · ${formatRelativeTime(it.mtime)}</div></div>
@@ -494,7 +522,7 @@ export function renderSyncView(ctx) {
             const rj = await rr.json();
             if (!rr.ok || !rj.ok) { toast(rj.error || '恢复失败'); return; }
             await sync.syncNow({ manual: true });
-            toast('已恢复历史备份并同步');
+            toast('已恢复历史备份并同步至本机');
             dlg.close(); rerender(); renderSidebarTree();
           }));
         },
@@ -518,9 +546,20 @@ export function renderSyncView(ctx) {
   $('#awdPushBtn')?.addEventListener('click', async () => { try { store.updateSettings({ webdavLocal: getAwd() }); const r = await sync.runLocalWebdav('push', getAwd()); toast(r.message); rerender(); } catch (err) { toast(err.message); } });
   $('#awdPullBtn')?.addEventListener('click', async () => { try { store.updateSettings({ webdavLocal: getAwd() }); const r = await sync.runLocalWebdav('pull', getAwd()); toast(r.message); rerender(); renderSidebarTree(); } catch (err) { toast(err.message); } });
 
-  const getWd = () => ({ url: $('#wdUrl')?.value.trim() || '', username: $('#wdUser')?.value.trim() || '', password: $('#wdPass')?.value || '', remotePath: $('#wdPath')?.value.trim() || 'mojian/mojian-sync.json' });
+  const getWd = () => {
+    const rawKey = $('#wdE2ee')?.value || '';
+    const out = {
+      url: $('#wdUrl')?.value.trim() || '',
+      username: $('#wdUser')?.value.trim() || '',
+      password: $('#wdPass')?.value || '',
+      remotePath: $('#wdPath')?.value.trim() || 'mojian/mojian-sync.json',
+    };
+    if (rawKey === 'CLEAR') out.clearE2eeKey = true;
+    else if (rawKey) out.e2eeKey = rawKey;
+    return out;
+  };
   $('#webdavForm')?.addEventListener('submit', async (e) => { e.preventDefault(); try { await sync.saveWebdavConfig(getWd()); toast('已保存 WebDAV'); rerender(); } catch (err) { toast(err.message); } });
   $('#wdTestBtn')?.addEventListener('click', async () => { try { toast((await sync.runWebdavAction('test', getWd())).message); } catch (err) { toast(err.message); } });
   $('#wdPushBtn')?.addEventListener('click', async () => { try { await sync.saveWebdavConfig(getWd()); toast((await sync.runWebdavAction('push')).message); rerender(); } catch (err) { toast(err.message); } });
-  $('#wdPullBtn')?.addEventListener('click', async () => { try { await sync.saveWebdavConfig(getWd()); toast((await sync.runWebdavAction('pull')).message); rerender(); } catch (err) { toast(err.message); } });
+  $('#wdPullBtn')?.addEventListener('click', async () => { try { await sync.saveWebdavConfig(getWd()); toast((await sync.runWebdavAction('pull')).message); rerender(); renderSidebarTree(); } catch (err) { toast(err.message); } });
 }

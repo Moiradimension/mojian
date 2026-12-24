@@ -1,5 +1,7 @@
-// Conflict-safe bidirectional sync client for 墨笺 (MoJian)
-import { countNovelWords, encryptE2eePayload, decryptE2eePayload } from './utils.js';
+// Conflict-safe bidirectional sync client for 墨笺 v2.0
+// Fixes in-flight baseSeq conflict overwrite (NEW-04), adds chunked sync, lazy media blob sync,
+// WebDAV ETag/If-Match optimistic locking, and serialized debounced SAF mirroring.
+import { countNovelWords, encryptE2eePayload, decryptE2eePayload, isPrivateLanUrl } from './utils.js';
 
 export class SyncEngine {
   constructor(store, onUpdate) {
@@ -15,12 +17,14 @@ export class SyncEngine {
     this.syncAgain = false;
     this.debouncedTimer = null;
     this.lastConflicts = [];
+    this._safBusy = false;
+    this._safTimer = null;
+    this._lastSafAt = 0;
   }
 
   get baseUrl() {
     const custom = (this.store.settings.syncServerUrl || '').trim().replace(/\/+$/, '');
     if (custom) return /^https?:\/\//i.test(custom) ? custom : `http://${custom}`;
-    // Inside bundled Android APK (appassets.androidplatform.net), never treat asset host as sync server
     if (location.hostname === 'appassets.androidplatform.net') return '';
     if (location.protocol === 'http:' || location.protocol === 'https:') return location.origin;
     return '';
@@ -45,7 +49,6 @@ export class SyncEngine {
     if (!pairToken) return false;
     this.store.updateSettings({ syncToken: pairToken.trim() });
     await this.store.flush();
-    // Clean token out of address bar so sharing URL won't leak it
     params.delete('pair');
     const cleanSearch = params.toString();
     const cleanUrl = `${location.pathname}${cleanSearch ? `?${cleanSearch}` : ''}${location.hash}`;
@@ -190,13 +193,9 @@ export class SyncEngine {
           }
         } catch { /* ignore */ }
       });
-      es.onerror = () => {
-        // EventSource auto-reconnects; just don't spam errors
-      };
+      es.onerror = () => {};
       this.eventSource = es;
-    } catch {
-      // Ignore on restricted browsers
-    }
+    } catch { /* ignore */ }
   }
 
   scheduleSync(delayMs = 900) {
@@ -212,6 +211,43 @@ export class SyncEngine {
       this.debouncedTimer = null;
       this.syncNow();
     }, delayMs);
+  }
+
+  // Lazy content-addressed cover media upload / fetch (never blocks or bloats text sync)
+  async syncReferencedMedia() {
+    if (!this.baseUrl) return false;
+    let changed = false;
+    const hashes = this.store.listReferencedMediaHashes();
+    for (const h of hashes) {
+      if (!/^[a-f0-9]{64}$/i.test(h)) continue;
+      const localUrl = this.store.getMediaDataUrl(h);
+      if (localUrl) {
+        // Upload only if server does not already have this immutable hash
+        try {
+          const head = await fetch(`${this.baseUrl}/api/media/${h}`, { method: 'HEAD', headers: this.headers() });
+          if (head.status === 404) {
+            await fetch(`${this.baseUrl}/api/media/${h}`, {
+              method: 'POST',
+              headers: this.headers(),
+              body: JSON.stringify({ dataUrl: localUrl }),
+            });
+          }
+        } catch { /* non-fatal */ }
+      } else {
+        // Fetch missing cover blob from server
+        try {
+          const resp = await fetch(`${this.baseUrl}/api/media/${h}`, { method: 'GET', headers: this.headers() });
+          if (resp.ok) {
+            const j = await resp.json();
+            if (j?.dataUrl) {
+              await this.store.putMediaDataUrl(j.dataUrl);
+              changed = true;
+            }
+          }
+        } catch { /* non-fatal */ }
+      }
+    }
+    return changed;
   }
 
   async syncNow({ manual = false } = {}) {
@@ -232,20 +268,28 @@ export class SyncEngine {
     this.setStatus('syncing', '同步中…');
 
     try {
-      const changes = {};
+      // Chunk large dirty sets (max 80 entities per POST) to guarantee payload stays far under 25 MB cap
+      const MAX_BATCH = 80;
+      const changes = { books: [], volumes: [], entries: [], beams: [] };
       const sentIds = {};
+      let batchCount = 0;
+      let hasMoreDirty = false;
+
       for (const colName of ['books', 'volumes', 'entries', 'beams']) {
         const dirtyMap = this.store.state.dirty[colName] || {};
         const ids = Object.keys(dirtyMap);
         sentIds[colName] = new Map();
-        changes[colName] = ids
-          .map((id) => {
-            const item = this.store.state[colName][id];
-            if (!item) return null;
-            sentIds[colName].set(id, item.rev || 1);
-            return { ...item, baseSeq: item.serverSeq || item.baseSeq || 0 };
-          })
-          .filter(Boolean);
+        for (const id of ids) {
+          const item = this.store.state[colName][id];
+          if (!item) { delete dirtyMap[id]; continue; }
+          if (batchCount >= MAX_BATCH) {
+            hasMoreDirty = true;
+            break;
+          }
+          sentIds[colName].set(id, item.rev || 1);
+          changes[colName].push({ ...item, baseSeq: item.serverSeq || item.baseSeq || 0 });
+          batchCount++;
+        }
       }
 
       const resp = await fetch(`${this.baseUrl}/api/sync`, {
@@ -275,15 +319,19 @@ export class SyncEngine {
       const data = await resp.json();
       let pulledChanged = false;
 
-      // 1) Acknowledge applied items (only clear dirty if rev hasn't advanced while in-flight!)
+      // 1) Acknowledge applied items (FIXED NEW-04: never advance baseSeq/serverSeq on rejected/conflict ack while rev changed in-flight!)
       for (const colName of ['books', 'volumes', 'entries', 'beams']) {
         for (const ack of data.applied?.[colName] || []) {
           const cur = this.store.state[colName][ack.id];
           const sentRev = sentIds[colName]?.get(ack.id);
+          const accepted = ack.accepted !== false && !ack.conflictCopy;
           if (cur) {
-            cur.serverSeq = Math.max(cur.serverSeq || 0, ack.serverSeq || 0);
-            cur.baseSeq = cur.serverSeq;
-            if (sentRev !== undefined && (cur.rev || 1) === sentRev) {
+            const unchangedInFlight = sentRev !== undefined && (cur.rev || 1) === sentRev;
+            if (accepted || unchangedInFlight) {
+              cur.serverSeq = Math.max(cur.serverSeq || 0, ack.serverSeq || 0);
+              cur.baseSeq = cur.serverSeq;
+            }
+            if (unchangedInFlight) {
               delete this.store.state.dirty[colName][ack.id];
             }
             this.store.queuePersist(colName, ack.id);
@@ -299,7 +347,7 @@ export class SyncEngine {
         }
       }
 
-      // 2) Merge pulled remote updates (never clobber locally dirty title/status/content edits!)
+      // 2) Merge pulled remote updates (never clobber locally dirty edits unless remote purged!)
       for (const colName of ['books', 'volumes', 'entries', 'beams']) {
         for (const remote of data.pulled?.[colName] || []) {
           const local = this.store.state[colName][remote.id];
@@ -316,6 +364,8 @@ export class SyncEngine {
             delete this.store.state.dirty[colName][remote.id];
             this.store.queuePersist(colName, remote.id);
             pulledChanged = true;
+            if (remote.purged && colName === 'entries') this.store.deleteSnapshotsForKey(remote.id);
+            if (remote.purged && colName === 'books') this.store.deleteSnapshotsForKey(`booksnap:${remote.id}`);
           }
         }
       }
@@ -329,13 +379,14 @@ export class SyncEngine {
               this.store.state[colName][item.id] = { id: item.id, purged: true, deletedAt: item.deletedAt || Date.now(), updatedAt: Date.now(), serverSeq: item.serverSeq || 0, rev: (item.rev || 1) + 1 };
               delete this.store.state.dirty[colName][item.id];
               this.store.queuePersist(colName, item.id);
+              if (colName === 'entries') this.store.deleteSnapshotsForKey(item.id);
               pulledChanged = true;
             }
           }
         }
       }
 
-      // 3) Merge daily stats
+      // 3) Merge stats
       if (data.dailyStats && typeof data.dailyStats === 'object') {
         for (const [day, val] of Object.entries(data.dailyStats)) {
           const cur = this.store.state.dailyStats[day] || { words: 0, netWords: 0, grossWords: 0, goal: this.store.settings.dailyGoal || 2000 };
@@ -357,12 +408,15 @@ export class SyncEngine {
       this.store.queuePersist('meta');
       await this.store.flush();
 
+      // 4) Lazy sync referenced cover media attachments in background
+      if (await this.syncReferencedMedia()) pulledChanged = true;
+
       const conflicts = data.conflicts || [];
       if (conflicts.length > 0) {
         this.lastConflicts = [...conflicts, ...this.lastConflicts].slice(0, 10);
         this.setStatus('conflict', `已保留 ${conflicts.length} 处冲突副本`);
         this.onUpdate?.({ type: 'conflicts', conflicts });
-      } else if (this.store.hasDirty()) {
+      } else if (hasMoreDirty || this.store.hasDirty()) {
         this.setStatus('pending', '待同步…');
         this.syncAgain = true;
       } else {
@@ -437,20 +491,27 @@ export class SyncEngine {
     return data;
   }
 
-  // Direct Native Android WebDAV Client (zero PC needed, bypasses browser CORS!)
-  nativeWebdavCall(method, url, username, password, body = '') {
+  // Direct Native Android WebDAV Client (zero PC needed, supports real HTTPS MKCOL + ETag/If-Match!)
+  nativeWebdavCall(method, url, username, password, body = '', ifMatch = '') {
     return new Promise((resolve, reject) => {
       if (!globalThis.AndroidBridge?.webdavFetch) {
         return reject(new Error('浏览器直连受跨域限制，请在电脑端或 Android APK 内使用直连 WebDAV'));
       }
+      if (/^http:\/\//i.test(url) && !isPrivateLanUrl(url)) {
+        return reject(new Error('公网 WebDAV 仅支持 HTTPS 加密连接（局域网私网 IP 才允许 HTTP）'));
+      }
       const reqId = `wd_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       globalThis.__mojianWebdavCallbacks = globalThis.__mojianWebdavCallbacks || {};
-      globalThis.__mojianWebdavCallbacks[reqId] = (status, respBody, err) => {
+      globalThis.__mojianWebdavCallbacks[reqId] = (status, respBody, err, etag = '') => {
         delete globalThis.__mojianWebdavCallbacks[reqId];
         if (err) reject(new Error(err));
-        else resolve({ status, body: respBody });
+        else resolve({ status, body: respBody, etag: String(etag || '') });
       };
-      globalThis.AndroidBridge.webdavFetch(reqId, method, url, username, password, body);
+      if (globalThis.AndroidBridge.webdavFetchEx) {
+        globalThis.AndroidBridge.webdavFetchEx(reqId, method, url, username, password, body, ifMatch || '');
+      } else {
+        globalThis.AndroidBridge.webdavFetch(reqId, method, url, username, password, body);
+      }
     });
   }
 
@@ -458,6 +519,9 @@ export class SyncEngine {
     const wd = { ...this.store.settings.webdavLocal, ...(cfg || {}) };
     if (!wd.url || !wd.username || !wd.password) throw new Error('请填写完整的 WebDAV 地址、账号和应用专用密码');
     const base = wd.url.trim().replace(/\/+$/, '');
+    if (/^http:\/\//i.test(base) && !isPrivateLanUrl(base)) {
+      throw new Error('公网 WebDAV 请使用 https:// 地址，防止密码与书稿明文泄露');
+    }
     const rel = (wd.remotePath || 'mojian/mojian-sync.json').trim().replace(/^\/+/, '');
     const targetUrl = `${base}/${rel.split('/').map(encodeURIComponent).join('/')}`;
 
@@ -478,7 +542,13 @@ export class SyncEngine {
       }
       const rawJson = JSON.stringify(this.store.exportBackupObject());
       const payload = wd.e2eeKey ? await encryptE2eePayload(rawJson, wd.e2eeKey) : rawJson;
-      const res = await this.nativeWebdavCall('PUT', targetUrl, wd.username, wd.password, payload);
+      const ifMatch = cfg?.useEtag && wd.lastEtag ? wd.lastEtag : '';
+      const res = await this.nativeWebdavCall('PUT', targetUrl, wd.username, wd.password, payload, ifMatch);
+      if (res.status === 412) {
+        const e = new Error('云端版本已更新（ETag 冲突），请先拉取合并后再上传');
+        e.code = 412;
+        throw e;
+      }
       if (res.status < 200 || res.status >= 300) throw new Error(`上传失败 (HTTP ${res.status})`);
       // Daily rotated remote history snapshot (prevents single-file overwrite disaster!)
       try {
@@ -488,28 +558,26 @@ export class SyncEngine {
         const dayStr = new Date().toISOString().slice(0, 10);
         await this.nativeWebdavCall('PUT', `${histDir}/mojian-${dayStr}.json`, wd.username, wd.password, payload);
       } catch { /* non-fatal */ }
-      this.store.updateSettings({ webdavLocal: { ...wd, lastSyncAt: Date.now() } });
+      this.store.updateSettings({ webdavLocal: { ...wd, lastSyncAt: Date.now(), lastEtag: res.etag || '' } });
       await this.store.flush();
       return { ok: true, message: wd.e2eeKey ? '已端到端加密上传（含今日快照）' : '已直连上传至 WebDAV（含今日快照）' };
     }
 
     if (action === 'pull') {
       const res = await this.nativeWebdavCall('GET', targetUrl, wd.username, wd.password, '');
-      if (res.status === 404) return { ok: true, empty: true, message: '云端尚无备份，请先上传' };
+      if (res.status === 404) return { ok: true, empty: true, etag: '', message: '云端尚无备份，请先上传' };
       if (res.status < 200 || res.status >= 300) throw new Error(`拉取失败 (HTTP ${res.status})`);
-      let bodyText = res.body;
-      const parsed = JSON.parse(bodyText);
+      const parsed = JSON.parse(res.body);
       const remoteData = parsed?.mojianE2EE
         ? JSON.parse(await decryptE2eePayload(parsed, wd.e2eeKey))
         : parsed;
       const merged = this.store.importBackupObject(remoteData);
-      this.store.updateSettings({ webdavLocal: { ...wd, lastSyncAt: Date.now() } });
+      this.store.updateSettings({ webdavLocal: { ...wd, lastSyncAt: Date.now(), lastEtag: res.etag || '' } });
       await this.store.flush();
-      return { ok: true, merged, message: `已从云端合并：+${merged.added} / 更新 ${merged.merged}${merged.conflicts ? ` / 冲突另存 ${merged.conflicts}` : ''}` };
+      return { ok: true, merged, etag: res.etag || '', message: `已从云端合并：+${merged.added} / 更新 ${merged.merged}${merged.conflicts ? ` / 冲突另存 ${merged.conflicts}` : ''}` };
     }
 
     if (action === 'auto-sync') {
-      // Safe incremental pull-merge-push cycle for background WebDAV with cooldown
       if (this._wdAutoBusy) return { ok: true, skipped: true };
       const minGap = cfg?.force ? 0 : 120_000;
       if (minGap && this._lastWdAutoAt && Date.now() - this._lastWdAutoAt < minGap) {
@@ -520,7 +588,17 @@ export class SyncEngine {
       try {
         const pullRes = await this.runLocalWebdav('pull', wd);
         if (pullRes.empty || this.store.hasDirty() || pullRes.merged?.added || pullRes.merged?.merged) {
-          await this.runLocalWebdav('push', wd);
+          try {
+            await this.runLocalWebdav('push', { ...wd, lastEtag: pullRes.etag || '', useEtag: Boolean(pullRes.etag) });
+          } catch (pushErr) {
+            if (pushErr?.code === 412) {
+              // Concurrent remote write detected via ETag — pull once more and retry safely
+              const pull2 = await this.runLocalWebdav('pull', wd);
+              await this.runLocalWebdav('push', { ...wd, lastEtag: pull2.etag || '', useEtag: Boolean(pull2.etag) });
+            } else {
+              throw pushErr;
+            }
+          }
         }
         return { ok: true, message: '云端自动增量同步完成', merged: pullRes.merged };
       } finally {
@@ -531,7 +609,7 @@ export class SyncEngine {
     throw new Error('未知操作');
   }
 
-  // Write local SAF mirror (survives app uninstall!)
+  // Write local SAF mirror (serialized & debounced so rapid chapter turns never race/stutter!)
   safWrite(relPath, content, mimeType = 'text/plain') {
     return new Promise((resolve) => {
       if (!globalThis.AndroidBridge?.writeBackupFile) return resolve(false);
@@ -545,28 +623,46 @@ export class SyncEngine {
     });
   }
 
+  scheduleSafMirror() {
+    if (this.store.settings.safAutoBackup === false) return;
+    if (!globalThis.AndroidBridge?.getBackupDirLabel?.()) return;
+    if (this._safTimer) clearTimeout(this._safTimer);
+    const wait = this._lastSafAt && Date.now() - this._lastSafAt < 15_000 ? 15_000 : 1200;
+    this._safTimer = setTimeout(() => {
+      this._safTimer = null;
+      this.syncSafMirror({ full: false }).catch(() => {});
+    }, wait);
+  }
+
   async syncSafMirror({ full = false } = {}) {
     if (!globalThis.AndroidBridge?.getBackupDirLabel?.()) return { ok: false, noDir: true };
-    const json = JSON.stringify(this.store.exportBackupObject(), null, 0);
-    const dayStr = new Date().toISOString().slice(0, 10);
-    let written = 0;
-    if (await this.safWrite('墨笺全库备份.json', json, 'application/json')) written++;
-    if (full) {
-      if (await this.safWrite(`历史快照/store-${dayStr}.json`, json, 'application/json')) written++;
-      for (const b of this.store.listBooks()) {
-        const bName = b.title.replace(/[\\/:*?"<>|]/g, '_').slice(0, 40) || '未命名作品';
-        const chs = this.store.listEntries({ bookId: b.id, kind: 'chapter' });
-        for (let i = 0; i < chs.length; i++) {
-          const ch = chs[i];
-          const fName = `${String(i + 1).padStart(3, '0')}_${(ch.title || '无题').replace(/[\\/:*?"<>|]/g, '_').slice(0, 40)}.txt`;
-          if (await this.safWrite(`作品文稿/${bName}/${fName}`, `${ch.title || ''}\n\n${ch.content || ''}`, 'text/plain')) written++;
+    if (this._safBusy) return { ok: true, skipped: true };
+    this._safBusy = true;
+    try {
+      const json = JSON.stringify(this.store.exportBackupObject(), null, 0);
+      const dayStr = new Date().toISOString().slice(0, 10);
+      let written = 0;
+      if (await this.safWrite('墨笺全库备份.json', json, 'application/json')) written++;
+      if (full) {
+        if (await this.safWrite(`历史快照/store-${dayStr}.json`, json, 'application/json')) written++;
+        for (const b of this.store.listBooks()) {
+          const bName = b.title.replace(/[\\/:*?"<>|]/g, '_').slice(0, 40) || '未命名作品';
+          const chs = this.store.listEntries({ bookId: b.id, kind: 'chapter' });
+          for (let i = 0; i < chs.length; i++) {
+            const ch = chs[i];
+            const fName = `${String(i + 1).padStart(3, '0')}_${(ch.title || '无题').replace(/[\\/:*?"<>|]/g, '_').slice(0, 40)}.txt`;
+            if (await this.safWrite(`作品文稿/${bName}/${fName}`, `${ch.title || ''}\n\n${ch.content || ''}`, 'text/plain')) written++;
+          }
         }
       }
+      if (written > 0) {
+        this._lastSafAt = Date.now();
+        this.store.updateSettings({ safLastBackupAt: this._lastSafAt });
+        await this.store.flush();
+      }
+      return { ok: written > 0, written };
+    } finally {
+      this._safBusy = false;
     }
-    if (written > 0) {
-      this.store.updateSettings({ safLastBackupAt: Date.now() });
-      await this.store.flush();
-    }
-    return { ok: written > 0, written };
   }
 }

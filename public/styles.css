@@ -7,7 +7,7 @@
 
 @font-face {
   font-family: "LXGW WenKai Lite";
-  src: url("/fonts/LXGWWenKaiLite-Regular.ttf") format("truetype");
+  src: url("/fonts/LXGWWenKaiLite-Regular.woff2") format("woff2");
   font-weight: 400;
   font-style: normal;
   font-display: swap;
@@ -1236,3 +1236,71 @@ body:has(#viewEditor:not([hidden])) .toast-region { bottom: calc(3.8rem + env(sa
 @media (forced-colors: active) {
   .btn-primary, .swatch-btn[aria-pressed="true"] { outline: 2px solid Highlight; }
 }
+
+/* ==========================================================================
+   v2.0 Enhancements (Volume Sidebar Tree, Spine Sheen, Cover Sliders,
+   Author Note Drawer, Corkboard Badges, Reader Scene Dividers)
+   ========================================================================== */
+.tree-vol-group { margin: 0.12rem 0; }
+.tree-vol-summary {
+  display: flex; align-items: center; justify-content: space-between; gap: 0.4rem;
+  padding: 0.28rem 0.65rem 0.28rem 0.95rem; border-radius: 7px;
+  font-size: 0.76rem; font-weight: 600; color: var(--ink-muted); cursor: pointer;
+  list-style: none; user-select: none;
+}
+.tree-vol-summary::-webkit-details-marker { display: none; }
+.tree-vol-summary::before { content: "▸"; font-size: 0.68rem; margin-right: 0.25rem; transition: transform 0.14s ease; }
+.tree-vol-group[open] > .tree-vol-summary::before { content: "▾"; }
+@media (hover: hover) { .tree-vol-summary:hover { background: var(--hover-bg); color: var(--ink); } }
+
+/* Subtle physical book-spine crease sheen (zero color-mix) */
+.book-cover::after {
+  content: ""; position: absolute; inset: 0; pointer-events: none; z-index: 3;
+  background: linear-gradient(90deg, rgba(255,255,255,0.18) 0%, rgba(0,0,0,0.16) 5.5%, rgba(255,255,255,0.12) 7.5%, rgba(255,255,255,0) 16%);
+}
+
+/* Cover Editor Sliders */
+.cover-slider-grid { display: flex; flex-direction: column; gap: 0.38rem; margin-top: 0.4rem; }
+.cover-slider-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 0.55rem;
+  font-size: 0.76rem; color: var(--ink-2);
+}
+.cover-slider-item input[type="range"] { flex: 1; accent-color: var(--ink); max-width: 150px; }
+
+/* Corkboard Badges & Drag Feedback */
+.cork-card.dragging { opacity: 0.45; }
+.cork-card.drag-over { outline: 2px dashed var(--accent); outline-offset: 2px; }
+.cork-card-badges { display: flex; flex-wrap: wrap; gap: 0.25rem; margin-top: 0.15rem; }
+.cork-badge {
+  font-size: 0.66rem; padding: 0.08rem 0.4rem; border-radius: 5px;
+  background: var(--surface); color: var(--ink-muted); max-width: 100%;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+
+/* Author Note Drawer */
+.author-note-box {
+  margin: 0 auto 0.25rem; width: min(100%, var(--editor-max-w));
+  padding: 0 1.25rem; flex: none;
+}
+.author-note-box > summary {
+  display: flex; align-items: center; justify-content: space-between; gap: 0.5rem;
+  padding: 0.4rem 0.65rem; border-radius: 10px; background: var(--ed-pill, var(--surface));
+  font-size: 0.76rem; font-weight: 600; color: var(--ink-2); cursor: pointer; list-style: none;
+}
+.author-note-box > summary::-webkit-details-marker { display: none; }
+.author-note-input {
+  width: 100%; min-block-size: 3.4lh; max-block-size: 10lh; margin-top: 0.35rem;
+  padding: 0.55rem 0.75rem; border-radius: 10px; border: 1px solid var(--rule);
+  background: var(--card); color: var(--ink); font-family: var(--font-sans);
+  font-size: 0.84rem; line-height: 1.65; resize: vertical;
+}
+.app-shell.focus-mode .author-note-box,
+.view-pane.reading-mode .author-note-box,
+.view-pane.keyboard-open .author-note-box { display: none !important; }
+
+/* Reader Mode Scene Divider */
+.editor-reader-view .reader-scene-break {
+  text-indent: 0; text-align: center; color: var(--ink-muted);
+  letter-spacing: 0.5em; margin: 1.3em 0; font-size: 0.88em;
+}
+.issue-tag.style { background: var(--surface); color: var(--warn); }

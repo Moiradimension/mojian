@@ -1,4 +1,7 @@
-﻿$ErrorActionPreference = 'Stop'
+﻿param(
+  [switch]$Lite
+)
+$ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $sdk = Join-Path $root '.tools\android-sdk'
@@ -28,6 +31,10 @@ New-Item -ItemType Directory -Force -Path $assetsWww, $compiledRes, $genDir, $ob
 # 1. Copy latest web app assets
 Write-Host '[1/6] Syncing web assets into APK bundle...'
 Copy-Item -Recurse -Force (Join-Path $root 'public\*') $assetsWww
+if ($Lite) {
+  Write-Host '      [-Lite] Skipping bundled WOFF2 font for ultra-slim APK...'
+  Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $assetsWww 'fonts\*.woff2')
+}
 
 # 2. Compile resources with aapt2
 Write-Host '[2/6] Compiling Android resources...'
@@ -67,12 +74,18 @@ if ($existing) { $existing.Delete() }
 [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, "$dexDir\classes.dex", 'classes.dex', [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
 
 $wwwRoot = (Resolve-Path $assetsWww).Path
+$preCompressed = @('.woff2', '.png', '.jpg', '.jpeg', '.webp')
 Get-ChildItem -Recurse -File -Path $wwwRoot | ForEach-Object {
   $rel = $_.FullName.Substring($wwwRoot.Length).TrimStart('\', '/').Replace('\', '/')
   $entryName = "assets/www/$rel"
   $old = $zip.GetEntry($entryName)
   if ($old) { $old.Delete() }
-  [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $_.FullName, $entryName, [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
+  $lvl = if ($preCompressed -contains $_.Extension.ToLowerInvariant()) {
+    [System.IO.Compression.CompressionLevel]::NoCompression
+  } else {
+    [System.IO.Compression.CompressionLevel]::Optimal
+  }
+  [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $_.FullName, $entryName, $lvl) | Out-Null
 }
 $zip.Dispose()
 
