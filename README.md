@@ -2,8 +2,8 @@
 
 极简和纸 / 纯墨 / 朱红三色美学的 **本地优先手机小说写作工具**，提供原生签名的 Android APK 与零依赖局域网电脑实时同步服务。
 
-- **最新版本**：`v2.0.1`（Android `versionCode 32` + Windows 桌面软件 `墨笺.exe`，强化手机个人热点与多网卡环境下的自动发现、子网直扫与一键重连同步，新增虚拟/隧道网卡提示与同步超时诊断）
-- **下载安装**：前往 [Releases 最新版本](https://github.com/Moiradimension/mojian/releases/latest) 下载 `mojian-v2.0.1.apk`（Android 直接安装）或 `mojian-windows-v2.0.1.zip`（解压后双击 `墨笺.exe` 运行）
+- **最新版本**：`v2.0.2`（Android `versionCode 33` + Windows 桌面软件 `墨笺.exe`，强化手机/Windows 双端热点直连同步、VPN 诊断、SSE 指数退避重连，并补齐电脑端一键自动更新闭环、防嵌套安全覆盖脚本与 `放行防火墙.ps1`）
+- **下载安装**：前往 [Releases 最新版本](https://github.com/Moiradimension/mojian/releases/latest) 下载 `mojian-v2.0.2.apk`（Android 直接安装）或 `mojian-windows-v2.0.2.zip`（解压后双击 `墨笺.exe` 运行）
 
 ---
 
@@ -22,7 +22,7 @@
 - **标准格式导出**：真 OOXML **`.docx`**（含 `w:rFonts` 中文字体声明、居中场景分隔符与分卷独立标题页）、**EPUB 3**（含独立卷扉页、二级嵌套目录、文字叠加/高清自定义图片封面与作者署名）、`.md`、以及支持平台排版规范（通用 / 起点 / 晋江 / 番茄 / 知乎盐选）的 `.txt` 与编辑器内一键按平台规范复制纯净正文。
 - **智能导入**：支持 `.docx / .doc`（OOXML、HTML、RTF 与二进制 Word 97–2003）、`.txt / .md`（自动识别章节预览切分）、`.json` 与加密 `.mjenc` 归档。
 - **三种数据安全同步路径**：
-  1. 局域网与手机热点实时同步（启动 `server.mjs` 后扫码确认配对，支持热点定向广播发现 + 网段直扫兜底、按请求子网自动匹配物理网卡 IP、Gzip 增量分批同步、内容寻址封面媒体库 `/api/media/:hash`，并镜像输出 `.txt` 到 `data/作品文件/`）；
+  1. 局域网与手机热点实时同步（启动 `server.mjs` 后扫码确认配对，支持热点接口绑定定向广播发现 + 网段直扫兜底、VPN 诊断、Windows 移动热点 `192.168.137.1` 自动识别、SSE 指数退避重连、Gzip 增量分批同步、内容寻址封面媒体库 `/api/media/:hash`，可运行 `放行防火墙.ps1` 一键放行 `Private/Public` 双配置文件规则，并镜像输出 `.txt` 到 `data/作品文件/`）；
   2. 手机与电脑双端互通坚果云 / Alist / Nextcloud **WebDAV**（双端均支持 **AES-256-GCM 端到端加密**、`ETag / If-Match` 乐观锁防并发覆盖与按日远端历史快照轮转）；
   3. Android **SAF 本地防丢目录**串行防抖镜像（支持一键启停自动镜像，卸载 App 稿件仍保留在自选手机目录中）。
 - **安全与防误删**：IndexedDB v3 分表与独立 `media` 媒体表、分层保留的单章快照（手动/恢复与自动快照分池保留）+ **整书快照一键回滚**、冲突副本逐段可视化 Diff 合并、回收站彻底删除连带清理快照、`PBKDF2-SHA256` 随机盐应用密码锁 + 单书私密加锁 + 原生指纹/面容解锁、Android **Keystore** 硬件加密保存同步凭据。

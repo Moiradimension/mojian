@@ -327,7 +327,10 @@ export async function encryptE2eePayload(plainText, passphrase) {
   const cipher = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aesKey, new TextEncoder().encode(plainText));
   return JSON.stringify({
     mojianE2EE: 1,
+    format: 'mojian-e2ee-v1',
     alg: 'AES-256-GCM',
+    kdf: 'PBKDF2-SHA256',
+    iter: 100000,
     salt: bytesToBase64(salt),
     iv: bytesToBase64(iv),
     ct: bytesToBase64(new Uint8Array(cipher)),
@@ -336,7 +339,8 @@ export async function encryptE2eePayload(plainText, passphrase) {
 
 export async function decryptE2eePayload(envelopeJson, passphrase) {
   const env = typeof envelopeJson === 'string' ? JSON.parse(envelopeJson) : envelopeJson;
-  if (!env?.mojianE2EE) throw new Error('不是加密备份格式');
+  const isValidEnv = Boolean(env && (env.mojianE2EE || env.format === 'mojian-e2ee-v1') && env.salt && env.iv && env.ct);
+  if (!isValidEnv) throw new Error('不是加密备份格式');
   if (!globalThis.crypto?.subtle) throw new Error('当前环境不支持 Web Crypto 解密');
   if (!passphrase) throw new Error('请填写加密口令以解密云端数据');
   const salt = base64ToBytes(env.salt);
@@ -344,7 +348,7 @@ export async function decryptE2eePayload(envelopeJson, passphrase) {
   const ct = base64ToBytes(env.ct);
   const keyMat = await crypto.subtle.importKey('raw', new TextEncoder().encode(passphrase), 'PBKDF2', false, ['deriveKey']);
   const aesKey = await crypto.subtle.deriveKey(
-    { name: 'PBKDF2', salt, iterations: 100000, hash: 'SHA-256' },
+    { name: 'PBKDF2', salt, iterations: Number(env.iter) || 100000, hash: 'SHA-256' },
     keyMat, { name: 'AES-GCM', length: 256 }, false, ['decrypt']
   );
   try {

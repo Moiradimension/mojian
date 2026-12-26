@@ -16,10 +16,10 @@ function describeFetchError(err, baseUrl) {
   const msg = String(err.message || err);
   const cause = String(err.cause?.code || err.cause?.message || '');
   if (err.name === 'AbortError' || /abort|timeout|etimedout/i.test(`${msg} ${cause}`)) {
-    return `连接超时（${baseUrl}）：电脑 IP 可能已随热点/Wi-Fi 改变，或电脑端墨笺未启动、被防火墙拦截`;
+    return `连接超时（${baseUrl}）：热点/Wi-Fi IP 可能已变化，或 Windows 防火墙未同时放行 Private（专用）与 Public（公用）网络的 TCP 3780 / UDP 3781`;
   }
   if (/failed to fetch|fetch failed|networkerror|load failed|econnrefused|ehostunreach|enetunreach/i.test(`${msg} ${cause}`)) {
-    return `无法连接 ${baseUrl}：请确认电脑端墨笺已运行、两端同网段且未被 VPN/防火墙拦截`;
+    return `无法连接 ${baseUrl}：请确认电脑端墨笺已运行、Windows 防火墙已同时放行 Private 与 Public 入站（TCP 3780 / UDP 3781），且手机未用 VPN 拦截局域网`;
   }
   return `${msg}（${baseUrl}）`;
 }
@@ -41,6 +41,10 @@ export class SyncEngine {
     this._safBusy = false;
     this._safTimer = null;
     this._lastSafAt = 0;
+    this._sseRetryTimer = null;
+    this._sseFailCount = 0;
+    this._lastAutoRediscoverAt = 0;
+    this.lastDiscoverDiag = null;
   }
 
   get baseUrl() {
@@ -182,30 +186,82 @@ export class SyncEngine {
     return data;
   }
 
-  discoverLanServers() {
+  discoverLanServers({ timeoutMs = 15000 } = {}) {
     return new Promise((resolve) => {
-      if (!globalThis.AndroidBridge?.discoverLanServers) return resolve([]);
+      if (!globalThis.AndroidBridge?.discoverLanServers && !globalThis.AndroidBridge?.discoverLanServersEx) {
+        this.lastDiscoverDiag = { vpnActive: false, scannedSubnets: [], diag: '' };
+        return resolve([]);
+      }
       const reqId = `dsc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       globalThis.__mojianDiscoverCb = globalThis.__mojianDiscoverCb || {};
       const timer = setTimeout(() => {
         delete globalThis.__mojianDiscoverCb[reqId];
+        this.lastDiscoverDiag = { vpnActive: false, scannedSubnets: [], diag: '局域网/热点扫描超时，请检查电脑端墨笺是否已启动及防火墙 Private/Public 规则' };
         resolve([]);
-      }, 6800);
+      }, timeoutMs);
       globalThis.__mojianDiscoverCb[reqId] = (jsonStr) => {
         clearTimeout(timer);
         delete globalThis.__mojianDiscoverCb[reqId];
         try {
-          const arr = JSON.parse(jsonStr || '[]');
-          resolve(Array.isArray(arr) ? arr : []);
+          const parsed = JSON.parse(jsonStr || '[]');
+          if (Array.isArray(parsed)) {
+            this.lastDiscoverDiag = { vpnActive: false, scannedSubnets: [], diag: '' };
+            resolve(parsed);
+          } else if (parsed && Array.isArray(parsed.servers)) {
+            this.lastDiscoverDiag = {
+              vpnActive: Boolean(parsed.vpnActive),
+              scannedSubnets: Array.isArray(parsed.scannedSubnets) ? parsed.scannedSubnets : [],
+              diag: String(parsed.diag || ''),
+            };
+            resolve(parsed.servers);
+          } else {
+            this.lastDiscoverDiag = { vpnActive: false, scannedSubnets: [], diag: '' };
+            resolve([]);
+          }
         } catch {
+          this.lastDiscoverDiag = { vpnActive: false, scannedSubnets: [], diag: '' };
           resolve([]);
         }
       };
-      globalThis.AndroidBridge.discoverLanServers(reqId);
+      if (globalThis.AndroidBridge.discoverLanServersEx) {
+        const hint = JSON.stringify({
+          lastUrl: String(this.store.settings.syncServerUrl || '').trim(),
+          ports: [3780, 3782, 3783, 3784, 3785],
+        });
+        globalThis.AndroidBridge.discoverLanServersEx(reqId, hint);
+      } else {
+        globalThis.AndroidBridge.discoverLanServers(reqId);
+      }
     });
   }
 
+  // One-shot throttled auto-rediscovery when a previously paired Android APK loses reachability (e.g. switched to hotspot!)
+  async tryAutoRediscoverAndReconnect() {
+    if (!this.store.settings.syncToken) return false;
+    if (!globalThis.AndroidBridge?.discoverLanServers && !globalThis.AndroidBridge?.discoverLanServersEx) return false;
+    if (this._lastAutoRediscoverAt && Date.now() - this._lastAutoRediscoverAt < 60_000) return false;
+    this._lastAutoRediscoverAt = Date.now();
+    const list = await this.discoverLanServers();
+    if (list.length !== 1 || !list[0]?.url) return false;
+    const prevUrl = this.store.settings.syncServerUrl;
+    const nextUrl = list[0].url;
+    if (nextUrl === prevUrl) return false;
+    this.store.updateSettings({ syncServerUrl: nextUrl });
+    const ping = await this.ping({ timeoutMs: 4000 });
+    if (ping.ok && ping.authed) {
+      await this.fetchInfo();
+      this.connectEvents();
+      return true;
+    }
+    this.store.updateSettings({ syncServerUrl: prevUrl });
+    return false;
+  }
+
   connectEvents() {
+    if (this._sseRetryTimer) {
+      clearTimeout(this._sseRetryTimer);
+      this._sseRetryTimer = null;
+    }
     if (this.eventSource) {
       this.eventSource.close();
       this.eventSource = null;
@@ -215,7 +271,11 @@ export class SyncEngine {
     const url = `${this.baseUrl}/api/events${tok ? `?token=${encodeURIComponent(tok)}` : ''}`;
     try {
       const es = new EventSource(url);
+      es.addEventListener('open', () => {
+        this._sseFailCount = 0;
+      });
       es.addEventListener('sync-update', (ev) => {
+        this._sseFailCount = 0;
         try {
           const msg = JSON.parse(ev.data);
           if (msg.fromDeviceId === this.store.settings.deviceId) return;
@@ -224,7 +284,21 @@ export class SyncEngine {
           }
         } catch { /* ignore */ }
       });
-      es.onerror = () => {};
+      es.onerror = () => {
+        try { es.close(); } catch { /* ignore */ }
+        if (this.eventSource === es) this.eventSource = null;
+        this._sseFailCount = (this._sseFailCount || 0) + 1;
+        if (this._sseFailCount >= 3 && !this.lastError) {
+          this.lastError = '实时连接已连续断开，热点或 Wi-Fi IP 可能已变更；请点「自动发现电脑」重连（或检查防火墙 Private/Public 规则）';
+          this.setStatus('offline', '连接中断·待重连');
+        }
+        // Exponential backoff: 2s, 4s, 8s, 16s, 30s
+        const delay = Math.min(30_000, 1000 * Math.pow(2, Math.min(this._sseFailCount, 5)));
+        this._sseRetryTimer = setTimeout(() => {
+          this._sseRetryTimer = null;
+          if (this.baseUrl) this.connectEvents();
+        }, delay);
+      };
       this.eventSource = es;
     } catch { /* ignore */ }
   }
@@ -461,6 +535,19 @@ export class SyncEngine {
     } catch (err) {
       this.lastError = describeFetchError(err, this.baseUrl);
       this.setStatus('offline', '离线·本地已存');
+      // If manual sync fails on a previously paired Android APK, try one throttled auto-rediscovery!
+      if (manual && this.store.settings.syncToken && !this._inAutoRetry) {
+        this._inAutoRetry = true;
+        try {
+          const reconnected = await this.tryAutoRediscoverAndReconnect();
+          if (reconnected) {
+            this.syncing = false;
+            return await this.syncNow({ manual: false });
+          }
+        } finally {
+          this._inAutoRetry = false;
+        }
+      }
       return { ok: false, error: this.lastError };
     } finally {
       this.syncing = false;
@@ -598,7 +685,7 @@ export class SyncEngine {
       if (res.status === 404) return { ok: true, empty: true, etag: '', message: '云端尚无备份，请先上传' };
       if (res.status < 200 || res.status >= 300) throw new Error(`拉取失败 (HTTP ${res.status})`);
       const parsed = JSON.parse(res.body);
-      const remoteData = parsed?.mojianE2EE
+      const remoteData = (parsed?.mojianE2EE || parsed?.format === 'mojian-e2ee-v1')
         ? JSON.parse(await decryptE2eePayload(parsed, wd.e2eeKey))
         : parsed;
       const merged = this.store.importBackupObject(remoteData);

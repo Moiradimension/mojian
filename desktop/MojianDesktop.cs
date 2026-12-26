@@ -34,6 +34,7 @@ namespace MoJianDesktop
         private static ToolStripMenuItem _autostartItem;
         private static EventWaitHandle _showEvent;
         private static string _lastBeamId = null;
+        private static string _handledUpdateId = "";
         private static volatile bool _exiting;
 
         [STAThread]
@@ -165,11 +166,33 @@ namespace MoJianDesktop
                                     ShowTip("收到快传 · " + dev, preview);
                                 }
                             }
+                            object puObj;
+                            if (dict.TryGetValue("pendingUpdate", out puObj) && puObj is Dictionary<string, object>)
+                            {
+                                var pu = (Dictionary<string, object>)puObj;
+                                string puId = GetDictStr(pu, "id");
+                                if (!string.IsNullOrEmpty(puId) && puId != _handledUpdateId)
+                                {
+                                    _handledUpdateId = puId;
+                                    string zipPath = GetDictStr(pu, "zipPath");
+                                    string sha = GetDictStr(pu, "sha256");
+                                    string scriptPath = GetDictStr(pu, "scriptPath", Path.Combine(_appDir, "更新桌面端.ps1"));
+                                    int port = _serverPort;
+                                    object pObj;
+                                    if (pu.TryGetValue("port", out pObj) && pObj != null)
+                                    {
+                                        int parsedP;
+                                        if (int.TryParse(Convert.ToString(pObj), out parsedP) && parsedP > 0) port = parsedP;
+                                    }
+                                    TriggerBreakawayUpdaterAndExit(scriptPath, zipPath, sha, port);
+                                    return;
+                                }
+                            }
                         }
                     }
                 }
                 catch { /* ignore transient offline ticks */ }
-                for (int i = 0; i < 10 && !_exiting; i++) Thread.Sleep(500);
+                for (int i = 0; i < 6 && !_exiting; i++) Thread.Sleep(500);
             }
         }
 
@@ -312,14 +335,70 @@ namespace MoJianDesktop
                     string cur = GetDictStr(dict, "currentVersion", "?");
                     string latest = GetDictStr(dict, "latestVersion", cur);
                     string htmlUrl = GetDictStr(dict, "htmlUrl", "https://github.com/Moiradimension/mojian/releases/latest");
-                    if (hasUpdate)
+                    string winUrl = "";
+                    string winSha = "";
+                    object winObj;
+                    if (dict != null && dict.TryGetValue("winAsset", out winObj) && winObj is Dictionary<string, object>)
                     {
-                        ShowTip("发现新版本 v" + latest, "当前 v" + cur + "，正在打开下载页面…");
-                        Process.Start(new ProcessStartInfo(htmlUrl) { UseShellExecute = true });
+                        var wd = (Dictionary<string, object>)winObj;
+                        winUrl = GetDictStr(wd, "url");
+                        winSha = GetDictStr(wd, "sha256");
                     }
-                    else
+                    if (!hasUpdate)
                     {
                         ShowTip("已是最新版本", "当前桌面端 v" + cur + "。");
+                        return;
+                    }
+                    DialogResult choice = MessageBox.Show(
+                        "发现墨笺新版本 v" + latest + "（当前 v" + cur + "）。\n\n"
+                        + "点「是」立即自动下载校验并重启更新（自动备份 data/，不丢稿件）；\n"
+                        + "点「否」打开 GitHub 下载页面；\n"
+                        + "点「取消」暂不更新。",
+                        "墨笺 · 发现新版本",
+                        MessageBoxButtons.YesNoCancel,
+                        MessageBoxIcon.Information
+                    );
+                    if (choice == DialogResult.No)
+                    {
+                        Process.Start(new ProcessStartInfo(htmlUrl) { UseShellExecute = true });
+                    }
+                    else if (choice == DialogResult.Yes)
+                    {
+                        if (string.IsNullOrEmpty(winUrl))
+                        {
+                            Process.Start(new ProcessStartInfo(htmlUrl) { UseShellExecute = true });
+                            return;
+                        }
+                        ShowTip("正在准备自动更新", "正在后台下载并校验 v" + latest + " 更新包…");
+                        var reqBody = new Dictionary<string, object>
+                        {
+                            { "url", winUrl },
+                            { "version", latest },
+                            { "sha256", winSha },
+                            { "allowMirror", false },
+                        };
+                        try
+                        {
+                            string applyRaw = HttpPostJson(BaseUrl + "/api/apply-desktop-update", Json.Serialize(reqBody), 130000);
+                            var applyDict = Json.Deserialize<Dictionary<string, object>>(applyRaw);
+                            object okObj;
+                            bool ok = applyDict != null && applyDict.TryGetValue("ok", out okObj) && okObj is bool && (bool)okObj;
+                            if (!ok)
+                            {
+                                string err = GetDictStr(applyDict, "error", "未知错误");
+                                ShowTip("自动更新未成功", err + "，已打开下载页。");
+                                Process.Start(new ProcessStartInfo(htmlUrl) { UseShellExecute = true });
+                            }
+                            else
+                            {
+                                ShowTip("校验通过，正在重启更新", "墨笺将自动退出并在几秒后重启到 v" + latest + "。");
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            ShowTip("自动更新失败", ex.Message + "，正在打开下载页…");
+                            Process.Start(new ProcessStartInfo(htmlUrl) { UseShellExecute = true });
+                        }
                     }
                 }
                 catch (Exception ex)
@@ -383,9 +462,99 @@ namespace MoJianDesktop
             }
         }
 
-        // Win32 Job Object with KILL_ON_JOB_CLOSE so node.exe never becomes an orphan if 墨笺.exe crashes or is killed
+        // Win32 Job Object with KILL_ON_JOB_CLOSE + BREAKAWAY_OK so:
+        // 1) node.exe never becomes an orphan if 墨笺.exe crashes or is killed;
+        // 2) 更新桌面端.ps1 can cleanly break away via CREATE_BREAKAWAY_FROM_JOB and survive exit to replace 墨笺.exe!
         private const int JobObjectExtendedLimitInformation = 9;
+        private const uint JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x00000800;
         private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
+        private const uint CREATE_NEW_CONSOLE = 0x00000010;
+        private const uint CREATE_BREAKAWAY_FROM_JOB = 0x01000000;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct STARTUPINFO
+        {
+            public int cb;
+            public string lpReserved;
+            public string lpDesktop;
+            public string lpTitle;
+            public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+            public short wShowWindow, cbReserved2;
+            public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PROCESS_INFORMATION
+        {
+            public IntPtr hProcess, hThread;
+            public int dwProcessId, dwThreadId;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool CreateProcess(
+            string lpApplicationName,
+            StringBuilder lpCommandLine,
+            IntPtr lpProcessAttributes,
+            IntPtr lpThreadAttributes,
+            bool bInheritHandles,
+            uint dwCreationFlags,
+            IntPtr lpEnvironment,
+            string lpCurrentDirectory,
+            ref STARTUPINFO lpStartupInfo,
+            out PROCESS_INFORMATION lpProcessInformation
+        );
+
+        private static bool LaunchBreakawayProcess(string exePath, string args, string workDir)
+        {
+            try
+            {
+                var si = new STARTUPINFO();
+                si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+                PROCESS_INFORMATION pi;
+                var cmd = new StringBuilder("\"" + exePath + "\" " + args);
+                bool ok = CreateProcess(null, cmd, IntPtr.Zero, IntPtr.Zero, false,
+                    CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_CONSOLE, IntPtr.Zero, workDir, ref si, out pi);
+                if (ok)
+                {
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                    return true;
+                }
+            }
+            catch { /* fall back below */ }
+            try
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = exePath,
+                    Arguments = args,
+                    WorkingDirectory = workDir,
+                    UseShellExecute = true,
+                });
+                return true;
+            }
+            catch { return false; }
+        }
+
+        private static void TriggerBreakawayUpdaterAndExit(string scriptPath, string zipPath, string sha256, int port)
+        {
+            int selfPid = Process.GetCurrentProcess().Id;
+            string psArgs = "-NoProfile -ExecutionPolicy Bypass -File \"" + scriptPath + "\""
+                + " -ZipPath \"" + zipPath + "\""
+                + " -Port " + port
+                + " -WaitPid " + selfPid;
+            if (!string.IsNullOrEmpty(sha256)) psArgs += " -ExpectedSha256 \"" + sha256 + "\"";
+            string psExe = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+            if (!File.Exists(psExe)) psExe = "powershell.exe";
+            LaunchBreakawayProcess(psExe, psArgs, _appDir);
+            _exiting = true;
+            try
+            {
+                Cleanup();
+                Environment.Exit(0);
+            }
+            catch { Application.Exit(); }
+        }
 
         [StructLayout(LayoutKind.Sequential)]
         private struct IO_COUNTERS
@@ -445,7 +614,7 @@ namespace MoJianDesktop
                     if (_jobHandle != IntPtr.Zero)
                     {
                         var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
-                        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
                         int length = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
                         IntPtr ptr = Marshal.AllocHGlobal(length);
                         try
@@ -569,6 +738,7 @@ namespace MoJianDesktop
                     WindowStyle = ProcessWindowStyle.Hidden,
                 };
                 psi.EnvironmentVariables["PORT"] = _serverPort.ToString();
+                psi.EnvironmentVariables["MOJIAN_DESKTOP_MANAGED"] = "1";
                 _nodeProc = Process.Start(psi);
                 _ownsNode = true;
                 AttachChildToKillJob(_nodeProc);
@@ -601,16 +771,21 @@ namespace MoJianDesktop
             }
         }
 
-        private static void HttpPostJson(string url, string jsonBody)
+        private static string HttpPostJson(string url, string jsonBody, int timeoutMs = 3000)
         {
             var req = (HttpWebRequest)WebRequest.Create(url);
             req.Method = "POST";
             req.ContentType = "application/json; charset=utf-8";
-            req.Timeout = 3000;
+            req.Timeout = timeoutMs;
+            req.ReadWriteTimeout = timeoutMs;
             byte[] data = Encoding.UTF8.GetBytes(jsonBody);
             req.ContentLength = data.Length;
             using (var os = req.GetRequestStream()) os.Write(data, 0, data.Length);
-            using (var resp = (HttpWebResponse)req.GetResponse()) { /* drain */ }
+            using (var resp = (HttpWebResponse)req.GetResponse())
+            using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+            {
+                return sr.ReadToEnd();
+            }
         }
 
         private static string FindNodeExe()

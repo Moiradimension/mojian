@@ -82,7 +82,8 @@ export function renderSyncView(ctx) {
         <section class="sync-block">
           <h2>连接电脑局域网同步</h2>
           <p class="muted-note">同一 Wi-Fi 或手机热点下点「自动发现电脑」即可自动识别（含热点定向广播与网段直扫），也可手动填写电脑端显示的地址与 4 位 PIN。</p>
-          ${apk && sync.lastError && s.syncServerUrl ? `<div class="inline-banner" style="margin:0.25rem 0 0.55rem;"><span>提示：切换到手机热点或新 Wi-Fi 后电脑 IP 会变更，点下方「自动发现电脑」即可自动重连。</span></div>` : ''}
+          ${apk && sync.lastError && s.syncServerUrl ? `<div class="inline-banner" style="margin:0.25rem 0 0.55rem;"><span>提示：切到手机热点后电脑 IP 会变，点下方「自动发现电脑」重连；同时请确认电脑防火墙已放行 Private 与 Public 网络（TCP 3780 / UDP 3781，可运行根目录 <code>放行防火墙.ps1</code>）。</span></div>` : ''}
+          ${apk && sync.lastDiscoverDiag?.vpnActive && sync.lastDiscoverDiag?.diag ? `<div class="inline-banner" style="margin:0.25rem 0 0.55rem;"><span>${escapeHtml(sync.lastDiscoverDiag.diag)}</span></div>` : ''}
           ${apk ? `<div class="btn-row" style="margin:0.35rem 0 0.7rem;">
             <button type="button" class="btn-primary" id="autoDiscoverBtn">自动发现电脑（支持热点）</button>
           </div>
@@ -110,8 +111,8 @@ export function renderSyncView(ctx) {
               <div class="qr-plate">${qrSvg}</div>
               <div>
                 <p class="muted-note" style="color:var(--ink);">${ui.qrMode === 'apk' ? '手机 App「同步」可点「自动发现电脑」免输 IP，或扫码直接绑定。' : '手机浏览器扫码直接打开并自动配对；也可点下方下载 APK 局域网直装。'}</p>
-                ${lanList.length > 1 ? `<select id="lanSelect" class="full-input">${lanList.map((it, idx) => `<option value="${idx}" ${idx === ui.selectedLanIdx ? 'selected' : ''}>${escapeHtml(it.name)} — ${escapeHtml(it.url)}${it.isVirtual ? '（虚拟/隧道网卡，通常勿选）' : ''}</option>`).join('')}</select>` : ''}
-                ${selectedLan.isVirtual ? `<div class="inline-banner" style="margin:0.35rem 0 0.55rem;"><span>当前选中的「${escapeHtml(selectedLan.name)}」为虚拟/隧道网卡，手机可能无法直连，请切换为 WLAN / 以太网物理网卡。</span></div>` : ''}
+                ${lanList.length > 1 ? `<select id="lanSelect" class="full-input">${lanList.map((it, idx) => `<option value="${idx}" ${idx === ui.selectedLanIdx ? 'selected' : ''}>${escapeHtml(it.name)} — ${escapeHtml(it.url)}${it.isHotspot ? '（Windows 移动热点）' : (it.isVirtual ? '（虚拟/隧道网卡，通常勿选）' : '')}</option>`).join('')}</select>` : ''}
+                ${selectedLan.isHotspot ? `<div class="inline-banner" style="margin:0.35rem 0 0.55rem;"><span>当前为 Windows 移动热点网卡（192.168.137.1），连接该热点的手机可直接同步。</span></div>` : (selectedLan.isVirtual ? `<div class="inline-banner" style="margin:0.35rem 0 0.55rem;"><span>当前选中的「${escapeHtml(selectedLan.name)}」为虚拟/隧道网卡，手机可能无法直连，请切换为 WLAN / 以太网物理网卡。</span></div>` : '')}
                 <div class="url-box">${escapeHtml(selectedLan.url)}</div>
                 <div style="display:flex;align-items:center;gap:0.75rem;margin-top:0.5rem;flex-wrap:wrap;">
                   <span class="mono muted-note" style="margin:0;">PIN</span>
@@ -294,8 +295,10 @@ export function renderSyncView(ctx) {
     try {
       const list = await sync.discoverLanServers();
       if (!list.length) {
-        toast('未扫描到电脑，请确认电脑端墨笺已运行、防火墙已放行且手机未用 VPN 拦截局域网');
+        const vpnTip = sync.lastDiscoverDiag?.vpnActive ? '（检测到手机 VPN 已开启，请将墨笺或局域网网段设为绕过 VPN）' : '';
+        toast(`未扫描到电脑${vpnTip}；请确认电脑端墨笺已运行、防火墙已放行 Private/Public 规则`);
         if (box) box.hidden = true;
+        rerender();
       } else {
         if (box) {
           box.hidden = false;

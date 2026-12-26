@@ -14,7 +14,8 @@ const pkgVer = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8
 // 1. Static source guarantees
 {
   const manifest = fs.readFileSync(path.join(ROOT, 'android/AndroidManifest.xml'), 'utf8');
-  assert.ok(manifest.includes('android:versionCode="32"'), 'Manifest versionCode must be 32');
+  const vcMatch = manifest.match(/android:versionCode="(\d+)"/);
+  assert.ok(vcMatch && Number(vcMatch[1]) >= 32, 'Manifest versionCode must be >= 32');
   assert.ok(manifest.includes(`android:versionName="${pkgVer}"`), `Manifest versionName must match ${pkgVer}`);
 
   const java = fs.readFileSync(path.join(ROOT, 'android/src/com/mojian/notes/MainActivity.java'), 'utf8');

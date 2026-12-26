@@ -6,7 +6,7 @@ const GITHUB_LATEST_API = 'https://api.github.com/repos/Moiradimension/mojian/re
 const GITHUB_META_URL = 'https://raw.githubusercontent.com/Moiradimension/mojian/main/release.json';
 const GITHUB_RELEASES_URL = 'https://github.com/Moiradimension/mojian/releases/latest';
 const CHECK_INTERVAL_MS = 12 * 3600 * 1000;
-export const FALLBACK_APP_VERSION = '2.0.1';
+export const FALLBACK_APP_VERSION = '2.0.2';
 
 function normalizeLanBase(raw) {
   const s = String(raw || '').trim().replace(/\/+$/, '');
@@ -153,6 +153,8 @@ export async function checkForUpdate({ force = false, store = null, isLocalServe
         const assets = Array.isArray(rel.assets) ? rel.assets : [];
         const apk = assets.find((a) => /\.apk$/i.test(a.name || ''));
         const win = assets.find((a) => /windows.*\.zip$/i.test(a.name || ''));
+        const apkSha = String(apk?.digest || '').replace(/^sha256:/i, '').trim().toLowerCase();
+        const winSha = String(win?.digest || '').replace(/^sha256:/i, '').trim().toLowerCase();
         data = {
           ok: true,
           source: mirror ? 'mirror-api' : 'github-api',
@@ -163,8 +165,8 @@ export async function checkForUpdate({ force = false, store = null, isLocalServe
           htmlUrl: rel.html_url || GITHUB_RELEASES_URL,
           notes: String(rel.body || '').slice(0, 1200),
           publishedAt: rel.published_at || '',
-          apkAsset: apk ? { name: apk.name, url: wrapMirror(apk.browser_download_url), size: Number(apk.size || 0) } : null,
-          winAsset: win ? { name: win.name, url: wrapMirror(win.browser_download_url), size: Number(win.size || 0) } : null,
+          apkAsset: apk ? { name: apk.name, url: wrapMirror(apk.browser_download_url), size: Number(apk.size || 0), sha256: /^[a-f0-9]{64}$/.test(apkSha) ? apkSha : '' } : null,
+          winAsset: win ? { name: win.name, url: wrapMirror(win.browser_download_url), size: Number(win.size || 0), sha256: /^[a-f0-9]{64}$/.test(winSha) ? winSha : '' } : null,
         };
         loaded = true;
       } catch (apiErr) {
@@ -259,15 +261,22 @@ export function openUpdateDialog(info, { store, toast }) {
   `;
 
   let footerHtml;
+  const isLoopbackDesktop = !apk && (globalThis.location.hostname === '127.0.0.1' || globalThis.location.hostname === 'localhost');
+  const canAutoDesktopUpdate = isLoopbackDesktop && Boolean(info.winAsset?.url);
   if (canNativeInstall) {
     footerHtml = `<button type="button" class="btn-secondary" id="updSkipBtn" style="margin-inline-end:auto;">忽略此版</button>
       <button type="button" class="btn-secondary" id="updWebBtn">浏览器打开</button>
       <button type="button" class="btn-primary" id="updInstallBtn">${info.lanFastAsset || info.source === 'lan-pc' ? '局域网极速更新' : '下载并更新'}</button>`;
+  } else if (canAutoDesktopUpdate) {
+    footerHtml = `<button type="button" class="btn-secondary" id="updSkipBtn" style="margin-inline-end:auto;">忽略此版</button>
+      ${info.apkAsset?.url ? `<button type="button" class="btn-secondary" id="updCacheLanBtn">缓存给手机局域网更新</button>` : ''}
+      <a class="btn-secondary" href="${escapeHtml(info.winAsset.url)}" target="_blank" rel="noopener">手动下载 Windows 包</a>
+      <button type="button" class="btn-primary" id="updDesktopAutoBtn">一键自动更新</button>`;
   } else {
     const dlUrl = (!apk && info.winAsset?.url) ? info.winAsset.url : (info.apkAsset?.url || info.htmlUrl);
     const dlLbl = (!apk && info.winAsset?.url) ? '下载 Windows 包' : '下载新版 APK';
     footerHtml = `<button type="button" class="btn-secondary" id="updSkipBtn" style="margin-inline-end:auto;">忽略此版</button>
-      ${(!apk && info.apkAsset?.url && (globalThis.location.hostname === '127.0.0.1' || globalThis.location.hostname === 'localhost')) ? `<button type="button" class="btn-secondary" id="updCacheLanBtn">缓存给手机局域网更新</button>` : ''}
+      ${(isLoopbackDesktop && info.apkAsset?.url) ? `<button type="button" class="btn-secondary" id="updCacheLanBtn">缓存给手机局域网更新</button>` : ''}
       <a class="btn-secondary" href="${escapeHtml(info.htmlUrl || GITHUB_RELEASES_URL)}" target="_blank" rel="noopener">查看说明</a>
       <a class="btn-primary" href="${escapeHtml(dlUrl)}" target="_blank" rel="noopener">${dlLbl}</a>`;
   }
@@ -277,6 +286,65 @@ export function openUpdateDialog(info, { store, toast }) {
     bodyHtml,
     footerHtml,
     onMount: (form, dlg) => {
+      $('#updDesktopAutoBtn', form)?.addEventListener('click', async (ev) => {
+        const b = ev.currentTarget;
+        const wrap = $('#updProgWrap', form);
+        const fill = $('#updProgFill', form);
+        const txt = $('#updProgText', form);
+        b.disabled = true;
+        b.textContent = '下载校验中…';
+        if (wrap) wrap.hidden = false;
+        if (fill) fill.style.width = '30%';
+        if (txt) txt.textContent = `正在下载并校验 v${info.latestVersion} Windows 更新包…`;
+        try {
+          const resp = await fetch('/api/apply-desktop-update', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              url: info.winAsset.url,
+              version: info.latestVersion,
+              sha256: info.winAsset.sha256 || '',
+              allowMirror: Boolean(mirrorHost),
+              mirrorHost,
+            }),
+          });
+          const j = await resp.json().catch(() => ({}));
+          if (!resp.ok || !j.ok) throw new Error(j.error || `更新失败 (HTTP ${resp.status})`);
+          if (fill) fill.style.width = '85%';
+          if (txt) txt.textContent = j.message || `已校验通过，正在自动重启更新到 v${info.latestVersion}…`;
+          b.textContent = '正在重启更新…';
+          toast(`正在自动更新到 v${info.latestVersion}，请稍候…`, 6000);
+          // Poll /api/ping until the upgraded server comes back online, then reload
+          let tries = 0;
+          const poll = setInterval(async () => {
+            tries++;
+            try {
+              const pr = await fetch('/api/ping', { cache: 'no-store', signal: AbortSignal.timeout(1500) });
+              if (pr.ok) {
+                const pj = await pr.json().catch(() => null);
+                if (pj?.version && compareSemver(pj.version, info.latestVersion) >= 0) {
+                  clearInterval(poll);
+                  if (fill) fill.style.width = '100%';
+                  if (txt) txt.textContent = `已更新至 v${pj.version}，正在刷新界面…`;
+                  setTimeout(() => globalThis.location.reload(), 500);
+                }
+              }
+            } catch { /* server restarting */ }
+            if (tries >= 45) {
+              clearInterval(poll);
+              b.disabled = false;
+              b.textContent = '重新检测';
+              if (txt) txt.textContent = '等待重启超时，请检查弹出的 PowerShell 更新窗口或手动重启 墨笺.exe。';
+            }
+          }, 1200);
+        } catch (err) {
+          b.disabled = false;
+          b.textContent = '重试自动更新';
+          if (fill) fill.style.width = '0%';
+          if (txt) txt.textContent = err.message || '自动更新失败，请点「手动下载 Windows 包」。';
+          toast(err.message || '自动更新失败');
+        }
+      });
       $('#updCacheLanBtn', form)?.addEventListener('click', async (ev) => {
         const b = ev.currentTarget;
         b.disabled = true; b.textContent = '缓存中…';

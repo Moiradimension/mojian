@@ -12,6 +12,9 @@ import android.database.Cursor;
 import android.graphics.Color;
 import android.hardware.biometrics.BiometricManager;
 import android.hardware.biometrics.BiometricPrompt;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -79,6 +82,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.json.JSONArray;
 import org.json.JSONObject;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -954,17 +958,79 @@ public class MainActivity extends Activity {
             getSharedPreferences("mojian_secure", Context.MODE_PRIVATE).edit().remove(key).apply();
         }
 
-        // Zero-config LAN & Personal Hotspot auto-discovery:
-        // 1) Directed UDP broadcast to EVERY active Wi-Fi/hotspot/USB-tether subnet (fixes Android SoftAP routing 255.255.255.255 out cellular/VPN!)
-        // 2) Fast bounded parallel HTTP /api/ping fallback scan on private /24 hotspot/LAN subnets when UDP 3781 is dropped
+        // Zero-config LAN & Personal Hotspot auto-discovery (v2.0.2):
+        // - Separates hotspot/USB-tether interfaces (ap*/swlan*/softap*/rndis*/ncm*/usb*/bt-pan*) strictly from wlan*/eth*
+        // - Binds a dedicated DatagramSocket(0, ia.getAddress()) per private interface so broadcasts leave SoftAP instead of rmnet/tun0
+        // - Falls back to /24 broadcast when OEM returns null broadcast and invalid prefixLen <= 0
+        // - Prefers reachable responder source IP in UDP reply while keeping alternate URLs
+        // - Bounded HTTP /api/ping fallback scan: 550ms connect / 700ms read, no redirects, tries lastUrl IP & .1 gateway first, probes fallback ports on priority hosts
+        // - Detects active VPN (TRANSPORT_VPN) and reports explicit diagnostic info when discovery finds nothing
         @JavascriptInterface
         public void discoverLanServers(String reqId) {
+            discoverLanServersInternal(reqId, "", false);
+        }
+
+        @JavascriptInterface
+        public void discoverLanServersEx(String reqId, String hintJson) {
+            discoverLanServersInternal(reqId, hintJson == null ? "" : hintJson, true);
+        }
+
+        private boolean isVpnTransportActive() {
+            try {
+                ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm == null) return false;
+                Network[] nets = cm.getAllNetworks();
+                if (nets == null) return false;
+                for (Network net : nets) {
+                    NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                    if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                        return true;
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+            return false;
+        }
+
+        private void discoverLanServersInternal(String reqId, String hintJson, boolean wrappedResult) {
             new Thread(() -> {
+                String lastHost = "";
+                int lastPort = 0;
+                List<Integer> extraPorts = new ArrayList<>();
+                try {
+                    if (!hintJson.isEmpty()) {
+                        JSONObject hint = new JSONObject(hintJson);
+                        String lastUrl = hint.optString("lastUrl", "").trim();
+                        if (!lastUrl.isEmpty()) {
+                            URL lu = new URL(lastUrl.startsWith("http") ? lastUrl : ("http://" + lastUrl));
+                            String lh = lu.getHost();
+                            if (lh != null && isPrivateLanHost(lh)) {
+                                lastHost = lh;
+                                int lp = lu.getPort();
+                                if (lp > 0 && lp < 65536) lastPort = lp;
+                            }
+                        }
+                        JSONArray pa = hint.optJSONArray("ports");
+                        if (pa != null) {
+                            for (int i = 0; i < pa.length() && extraPorts.size() < 12; i++) {
+                                int p = pa.optInt(i, 0);
+                                if (p > 0 && p < 65536 && !extraPorts.contains(p)) extraPorts.add(p);
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+
                 Map<String, String> foundByUrl = new LinkedHashMap<>();
-                Set<String> broadcastTargets = new LinkedHashSet<>();
-                List<String> scanPrefixes = new ArrayList<>();
-                Set<String> selfIps = new LinkedHashSet<>();
+                // Strictly separated priority groups: hotspot/USB-tether FIRST, then wlan/eth, then other private NICs
+                Map<String, InetAddress> hotspotBindMap = new LinkedHashMap<>();
+                Map<String, InetAddress> wifiBindMap = new LinkedHashMap<>();
+                Map<String, InetAddress> otherBindMap = new LinkedHashMap<>();
                 Set<String> hotspotPrefixes = new LinkedHashSet<>();
+                Set<String> wifiPrefixes = new LinkedHashSet<>();
+                Set<String> otherPrefixes = new LinkedHashSet<>();
+                Set<String> selfIps = new LinkedHashSet<>();
+                boolean vpnActive = isVpnTransportActive();
 
                 try {
                     Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
@@ -972,15 +1038,16 @@ public class MainActivity extends Activity {
                         NetworkInterface nif = ifaces.nextElement();
                         if (!nif.isUp() || nif.isLoopback()) continue;
                         String nLower = nif.getName() == null ? "" : nif.getName().toLowerCase(Locale.US);
-                        // Skip cellular & VPN/tunnel interfaces so probes never leak out mobile data or TUN
                         if (nLower.startsWith("rmnet") || nLower.startsWith("ccmni") || nLower.startsWith("pdp")
                                 || nLower.startsWith("tun") || nLower.startsWith("ppp") || nLower.startsWith("wg")
                                 || nLower.startsWith("dummy") || nLower.startsWith("lo")) {
                             continue;
                         }
-                        boolean isHotspotLike = nLower.startsWith("ap") || nLower.startsWith("swlan")
+                        boolean isHotspot = nLower.startsWith("ap") || nLower.startsWith("swlan")
                                 || nLower.startsWith("softap") || nLower.startsWith("rndis")
-                                || nLower.startsWith("wlan") || nLower.startsWith("eth");
+                                || nLower.startsWith("ncm") || nLower.startsWith("usb")
+                                || nLower.startsWith("bt-pan");
+                        boolean isWifiOrEth = !isHotspot && (nLower.startsWith("wlan") || nLower.startsWith("eth"));
                         for (InterfaceAddress ia : nif.getInterfaceAddresses()) {
                             InetAddress addr = ia.getAddress();
                             if (!(addr instanceof Inet4Address) || addr.isLoopbackAddress()) continue;
@@ -988,160 +1055,268 @@ public class MainActivity extends Activity {
                             if (!isPrivateLanHost(ipStr)) continue;
                             selfIps.add(ipStr);
 
-                            // Collect directed broadcast address (compute fallback if OEM returns null on SoftAP!)
+                            // Directed broadcast address (fallback to /24 if OEM returns null AND prefixLen <= 0 or invalid)
                             InetAddress bcast = ia.getBroadcast();
                             int prefixLen = ia.getNetworkPrefixLength();
+                            String bcStr;
                             if (bcast != null) {
-                                broadcastTargets.add(bcast.getHostAddress());
-                            } else if (prefixLen >= 16 && prefixLen <= 30) {
+                                bcStr = bcast.getHostAddress();
+                            } else {
+                                int effectivePrefix = (prefixLen >= 16 && prefixLen <= 30) ? prefixLen : 24;
                                 byte[] ipBytes = addr.getAddress();
                                 int ipInt = ((ipBytes[0] & 0xff) << 24) | ((ipBytes[1] & 0xff) << 16)
                                         | ((ipBytes[2] & 0xff) << 8) | (ipBytes[3] & 0xff);
-                                int mask = prefixLen == 0 ? 0 : (-1 << (32 - prefixLen));
+                                int mask = -1 << (32 - effectivePrefix);
                                 int bcInt = ipInt | (~mask);
-                                broadcastTargets.add(((bcInt >>> 24) & 0xff) + "." + ((bcInt >>> 16) & 0xff)
-                                        + "." + ((bcInt >>> 8) & 0xff) + "." + (bcInt & 0xff));
+                                bcStr = ((bcInt >>> 24) & 0xff) + "." + ((bcInt >>> 16) & 0xff)
+                                        + "." + ((bcInt >>> 8) & 0xff) + "." + (bcInt & 0xff);
                             }
 
-                            // Collect /24 candidate prefix for HTTP fallback scan (prioritize hotspot/Wi-Fi interfaces)
-                            if (prefixLen >= 20 && prefixLen <= 29) {
+                            if (isHotspot) {
+                                if (!hotspotBindMap.containsKey(bcStr)) hotspotBindMap.put(bcStr, addr);
+                            } else if (isWifiOrEth) {
+                                if (!wifiBindMap.containsKey(bcStr)) wifiBindMap.put(bcStr, addr);
+                            } else {
+                                if (!otherBindMap.containsKey(bcStr)) otherBindMap.put(bcStr, addr);
+                            }
+
+                            if (prefixLen <= 0 || (prefixLen >= 20 && prefixLen <= 29)) {
                                 String[] oct = ipStr.split("\\.");
                                 if (oct.length == 4) {
                                     String pfx = oct[0] + "." + oct[1] + "." + oct[2] + ".";
-                                    if (isHotspotLike && !hotspotPrefixes.contains(pfx)) hotspotPrefixes.add(pfx);
-                                    else if (!scanPrefixes.contains(pfx) && !hotspotPrefixes.contains(pfx)) scanPrefixes.add(pfx);
+                                    if (isHotspot) hotspotPrefixes.add(pfx);
+                                    else if (isWifiOrEth) wifiPrefixes.add(pfx);
+                                    else otherPrefixes.add(pfx);
                                 }
                             }
                         }
                     }
                 } catch (Exception ignored) {
                 }
-                // Always keep limited broadcast as an extra attempt for standard Wi-Fi routers
-                broadcastTargets.add("255.255.255.255");
 
-                DatagramSocket socket = null;
-                try {
-                    socket = new DatagramSocket();
-                    socket.setBroadcast(true);
-                    socket.setSoTimeout(300);
-                    byte[] probe = "MOJIAN_DISCOVER_V1".getBytes(StandardCharsets.UTF_8);
-                    for (int round = 0; round < 2; round++) {
-                        for (String target : broadcastTargets) {
-                            try {
-                                DatagramPacket out = new DatagramPacket(
-                                        probe, probe.length, InetAddress.getByName(target), 3781);
-                                socket.send(out);
-                            } catch (Exception ignored) {
-                                // Keep trying remaining interfaces even if one rejects broadcast
-                            }
-                        }
-                        long waitUntil = System.currentTimeMillis() + 550;
+                // 1) Interface-bound UDP directed broadcast (hotspot first, then wlan/eth, then other), plus unbound 255.255.255.255
+                byte[] probe = "MOJIAN_DISCOVER_V1".getBytes(StandardCharsets.UTF_8);
+                Map<String, InetAddress> orderedBcast = new LinkedHashMap<>();
+                orderedBcast.putAll(hotspotBindMap);
+                orderedBcast.putAll(wifiBindMap);
+                orderedBcast.putAll(otherBindMap);
+
+                for (Map.Entry<String, InetAddress> entry : orderedBcast.entrySet()) {
+                    if (!foundByUrl.isEmpty()) break;
+                    String targetBc = entry.getKey();
+                    InetAddress srcAddr = entry.getValue();
+                    DatagramSocket boundSock = null;
+                    try {
+                        boundSock = new DatagramSocket(0, srcAddr);
+                        boundSock.setBroadcast(true);
+                        boundSock.setSoTimeout(260);
+                        DatagramPacket out = new DatagramPacket(
+                                probe, probe.length, InetAddress.getByName(targetBc), 3781);
+                        boundSock.send(out);
+                        long waitUntil = System.currentTimeMillis() + 520;
                         byte[] buf = new byte[2048];
                         while (System.currentTimeMillis() < waitUntil) {
                             try {
                                 DatagramPacket in = new DatagramPacket(buf, buf.length);
-                                socket.receive(in);
-                                String text = new String(in.getData(), in.getOffset(), in.getLength(), StandardCharsets.UTF_8).trim();
-                                if (text.contains("\"mojian\"")) {
-                                    try {
-                                        JSONObject obj = new JSONObject(text);
-                                        String u = obj.optString("url", "");
-                                        if (u.isEmpty()) u = "http://" + in.getAddress().getHostAddress() + ":3780";
-                                        obj.put("url", u);
-                                        obj.put("via", "udp");
-                                        foundByUrl.put(u, obj.toString());
-                                    } catch (Exception ignored) {
-                                        foundByUrl.put(in.getAddress().getHostAddress(), text);
-                                    }
-                                }
+                                boundSock.receive(in);
+                                recordUdpReply(in, foundByUrl);
                             } catch (java.net.SocketTimeoutException ignored) {
                             }
                         }
-                        if (!foundByUrl.isEmpty()) break;
+                    } catch (Exception ignored) {
+                    } finally {
+                        if (boundSock != null) boundSock.close();
                     }
-                } catch (Exception ignored) {
-                } finally {
-                    if (socket != null) socket.close();
                 }
 
-                // Fallback HTTP /api/ping scan when UDP broadcast returns nothing (e.g. Android hotspot isolation or firewall dropping UDP 3781)
                 if (foundByUrl.isEmpty()) {
-                    List<String> targets = new ArrayList<>(hotspotPrefixes);
-                    targets.addAll(scanPrefixes);
-                    int scannedSubnets = 0;
-                    for (String pfx : targets) {
-                        if (++scannedSubnets > 2 || !foundByUrl.isEmpty()) break;
-                        ExecutorService pool = Executors.newFixedThreadPool(32);
-                        AtomicInteger nextHost = new AtomicInteger(1);
-                        long deadline = System.currentTimeMillis() + 3600;
-                        final Map<String, String> foundRef = foundByUrl;
+                    DatagramSocket globalSock = null;
+                    try {
+                        globalSock = new DatagramSocket();
+                        globalSock.setBroadcast(true);
+                        globalSock.setSoTimeout(260);
+                        for (String bc : new String[]{"255.255.255.255"}) {
+                            try {
+                                globalSock.send(new DatagramPacket(probe, probe.length, InetAddress.getByName(bc), 3781));
+                            } catch (Exception ignored) {}
+                        }
+                        long waitUntil = System.currentTimeMillis() + 520;
+                        byte[] buf = new byte[2048];
+                        while (System.currentTimeMillis() < waitUntil) {
+                            try {
+                                DatagramPacket in = new DatagramPacket(buf, buf.length);
+                                globalSock.receive(in);
+                                recordUdpReply(in, foundByUrl);
+                            } catch (java.net.SocketTimeoutException ignored) {
+                            }
+                        }
+                    } catch (Exception ignored) {
+                    } finally {
+                        if (globalSock != null) globalSock.close();
+                    }
+                }
+
+                // 2) Fallback bounded HTTP /api/ping scan (hotspot prefixes strictly ahead of wlan/eth)
+                List<String> scannedSubnets = new ArrayList<>();
+                if (foundByUrl.isEmpty()) {
+                    Set<Integer> priorityPorts = new LinkedHashSet<>();
+                    if (lastPort > 0) priorityPorts.add(lastPort);
+                    priorityPorts.add(3780);
+                    priorityPorts.addAll(extraPorts);
+                    for (int fb = 3782; fb <= 3785; fb++) priorityPorts.add(fb);
+
+                    Set<Integer> bulkPorts = new LinkedHashSet<>();
+                    if (lastPort > 0) bulkPorts.add(lastPort);
+                    bulkPorts.add(3780);
+
+                    // Fast probe on last saved IP across priority ports BEFORE full subnet scan
+                    if (!lastHost.isEmpty()) {
+                        for (int p : priorityPorts) {
+                            if (probeHttpPing(lastHost, p, foundByUrl)) break;
+                        }
+                    }
+
+                    List<String> orderedPrefixes = new ArrayList<>();
+                    orderedPrefixes.addAll(hotspotPrefixes);
+                    for (String p : wifiPrefixes) if (!orderedPrefixes.contains(p)) orderedPrefixes.add(p);
+                    for (String p : otherPrefixes) if (!orderedPrefixes.contains(p)) orderedPrefixes.add(p);
+
+                    int scannedCount = 0;
+                    for (String pfx : orderedPrefixes) {
+                        if (!foundByUrl.isEmpty() || ++scannedCount > 2) break;
+                        scannedSubnets.add(pfx + "0/24");
+
+                        // Priority probe gateway .1 across all priority ports
+                        String gwIp = pfx + "1";
+                        if (!selfIps.contains(gwIp)) {
+                            for (int p : priorityPorts) {
+                                if (probeHttpPing(gwIp, p, foundByUrl)) break;
+                            }
+                        }
+                        if (!foundByUrl.isEmpty()) break;
+
+                        ExecutorService pool = Executors.newFixedThreadPool(28);
+                        AtomicInteger nextHost = new AtomicInteger(2);
+                        long deadline = System.currentTimeMillis() + 4500;
                         final String curPfx = pfx;
-                        for (int t = 0; t < 32; t++) {
+                        final String skipLast = lastHost;
+                        final List<Integer> curBulkPorts = new ArrayList<>(bulkPorts);
+                        for (int t = 0; t < 28; t++) {
                             pool.execute(() -> {
-                                while (System.currentTimeMillis() < deadline) {
+                                while (System.currentTimeMillis() < deadline && foundByUrl.isEmpty()) {
                                     int h = nextHost.getAndIncrement();
                                     if (h > 254) break;
                                     String ip = curPfx + h;
-                                    if (selfIps.contains(ip)) continue;
-                                    HttpURLConnection conn = null;
-                                    try {
-                                        String candUrl = "http://" + ip + ":3780";
-                                        conn = (HttpURLConnection) new URL(candUrl + "/api/ping").openConnection();
-                                        conn.setConnectTimeout(260);
-                                        conn.setReadTimeout(350);
-                                        conn.setRequestMethod("GET");
-                                        if (conn.getResponseCode() == 200) {
-                                            InputStream is = conn.getInputStream();
-                                            ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                                            byte[] b = new byte[512];
-                                            int n;
-                                            while ((n = is.read(b)) != -1 && baos.size() < 4096) baos.write(b, 0, n);
-                                            String respText = baos.toString(StandardCharsets.UTF_8.name());
-                                            if (respText.contains("\"mojian\"")) {
-                                                JSONObject pingObj = new JSONObject(respText);
-                                                JSONObject outObj = new JSONObject();
-                                                outObj.put("app", "mojian");
-                                                outObj.put("version", pingObj.optString("version", ""));
-                                                outObj.put("hostname", pingObj.optString("hostname", "电脑"));
-                                                outObj.put("port", 3780);
-                                                outObj.put("url", candUrl);
-                                                outObj.put("via", "scan");
-                                                synchronized (foundRef) {
-                                                    foundRef.put(candUrl, outObj.toString());
-                                                }
-                                            }
-                                        }
-                                    } catch (Exception ignored) {
-                                    } finally {
-                                        if (conn != null) conn.disconnect();
+                                    if (selfIps.contains(ip) || ip.equals(skipLast)) continue;
+                                    for (int p : curBulkPorts) {
+                                        if (probeHttpPing(ip, p, foundByUrl)) break;
                                     }
                                 }
                             });
                         }
                         pool.shutdown();
                         try {
-                            pool.awaitTermination(3800, TimeUnit.MILLISECONDS);
+                            pool.awaitTermination(4700, TimeUnit.MILLISECONDS);
                         } catch (InterruptedException ignored) {
                         }
                         pool.shutdownNow();
                     }
                 }
 
-                StringBuilder sb = new StringBuilder("[");
-                boolean first = true;
+                JSONArray arr = new JSONArray();
                 for (String item : foundByUrl.values()) {
-                    if (!first) sb.append(',');
-                    sb.append(item);
-                    first = false;
+                    try { arr.put(new JSONObject(item)); } catch (Exception ignored) {}
                 }
-                sb.append(']');
-                String jsonArr = sb.toString();
+                String payloadStr;
+                if (wrappedResult) {
+                    JSONObject wrap = new JSONObject();
+                    try {
+                        wrap.put("servers", arr);
+                        wrap.put("vpnActive", vpnActive);
+                        JSONArray subArr = new JSONArray();
+                        for (String s : scannedSubnets) subArr.put(s);
+                        wrap.put("scannedSubnets", subArr);
+                        if (foundByUrl.isEmpty() && vpnActive) {
+                            wrap.put("diag", "检测到手机已开启 VPN，可能拦截了热点或局域网连接；请将墨笺或局域网网段设为绕过 VPN 后重试。");
+                        }
+                    } catch (Exception ignored) {}
+                    payloadStr = wrap.toString();
+                } else {
+                    payloadStr = arr.toString();
+                }
                 runOnUiThread(() -> {
                     if (webView == null) return;
                     evalJs("(function(){var cb=window.__mojianDiscoverCb&&window.__mojianDiscoverCb["
-                            + jsQuote(reqId) + "];if(cb)cb(" + jsQuote(jsonArr) + ");})()");
+                            + jsQuote(reqId) + "];if(cb)cb(" + jsQuote(payloadStr) + ");})()");
                 });
             }).start();
+        }
+
+        private void recordUdpReply(DatagramPacket in, Map<String, String> foundByUrl) {
+            try {
+                String text = new String(in.getData(), in.getOffset(), in.getLength(), StandardCharsets.UTF_8).trim();
+                if (!text.contains("\"mojian\"")) return;
+                JSONObject obj = new JSONObject(text);
+                int port = obj.optInt("port", 3780);
+                String srcIp = in.getAddress() != null ? in.getAddress().getHostAddress() : "";
+                String altUrls = "";
+                JSONArray urlsArr = obj.optJSONArray("urls");
+                if (urlsArr != null) altUrls = urlsArr.toString();
+                String preferredUrl;
+                if (srcIp != null && isPrivateLanHost(srcIp)) {
+                    // Always prefer the actual reachable UDP responder source address when private LAN
+                    preferredUrl = "http://" + srcIp + ":" + port;
+                } else {
+                    preferredUrl = obj.optString("url", "");
+                }
+                if (preferredUrl.isEmpty()) return;
+                obj.put("url", preferredUrl);
+                if (!altUrls.isEmpty()) obj.put("altUrls", new JSONArray(altUrls));
+                obj.put("via", "udp");
+                synchronized (foundByUrl) {
+                    foundByUrl.put(preferredUrl, obj.toString());
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
+        private boolean probeHttpPing(String ip, int port, Map<String, String> foundByUrl) {
+            HttpURLConnection conn = null;
+            try {
+                String candUrl = "http://" + ip + ":" + port;
+                conn = (HttpURLConnection) new URL(candUrl + "/api/ping").openConnection();
+                conn.setInstanceFollowRedirects(false);
+                conn.setConnectTimeout(550);
+                conn.setReadTimeout(700);
+                conn.setRequestMethod("GET");
+                if (conn.getResponseCode() == 200) {
+                    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                    try (InputStream is = conn.getInputStream()) {
+                        byte[] b = new byte[512];
+                        int n;
+                        while ((n = is.read(b)) != -1 && baos.size() < 4096) baos.write(b, 0, n);
+                    }
+                    String respText = baos.toString(StandardCharsets.UTF_8.name());
+                    if (respText.contains("\"mojian\"")) {
+                        JSONObject pingObj = new JSONObject(respText);
+                        JSONObject outObj = new JSONObject();
+                        outObj.put("app", "mojian");
+                        outObj.put("version", pingObj.optString("version", ""));
+                        outObj.put("hostname", pingObj.optString("hostname", "电脑"));
+                        outObj.put("port", port);
+                        outObj.put("url", candUrl);
+                        outObj.put("via", "scan");
+                        synchronized (foundByUrl) {
+                            foundByUrl.put(candUrl, outObj.toString());
+                        }
+                        return true;
+                    }
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+            return false;
         }
 
         // Direct native HTTP WebDAV client — zero reflection, HTTPS-enforced for public hosts, supports If-Match / ETag!
@@ -1184,7 +1359,7 @@ public class MainActivity extends Activity {
                 long code = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P ? pi.getLongVersionCode() : pi.versionCode;
                 return "{\"version\":" + jsQuote(pi.versionName) + ",\"versionCode\":" + code + "}";
             } catch (Exception e) {
-                return "{\"version\":\"2.0.1\",\"versionCode\":32}";
+                return "{\"version\":\"2.0.2\",\"versionCode\":33}";
             }
         }
 

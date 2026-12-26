@@ -630,14 +630,14 @@ function isPrivateLanIp(rawIp) {
     || /^172\.(1[6-9]|2\d|3[01])\./.test(addr);
 }
 
-function getLanUrls(opts = {}) {
+export function classifyAndRankLanInterfaces(ifaces, port, pairToken = '', opts = {}) {
   const clientIp = String(opts.clientIp || '').replace(/^::ffff:/i, '').trim();
-  const ifaces = os.networkInterfaces();
   const candidates = [];
-  for (const [name, list] of Object.entries(ifaces)) {
+  for (const [name, list] of Object.entries(ifaces || {})) {
     if (!list) continue;
     const lower = name.toLowerCase();
-    const nameVirtual = /wsl|docker|hyper-v|vethernet|vmware|vbox|loopback|tunnel|teredo|bluetooth|clash|mihomo|sing-?box|\btun\b|\btap\b|\bwg\d*|wireguard|tailscale|zerotier|hamachi|radmin|sangfor|vpn|easyconnect|本地连接\*/.test(lower);
+    const isWinHostedName = /本地连接\*|local area connection\*/i.test(name);
+    const nameVirtual = !isWinHostedName && /wsl|docker|hyper-v|vethernet|vmware|vbox|loopback|tunnel|teredo|bluetooth|clash|mihomo|sing-?box|\btun\b|\btap\b|\bwg\d*|wireguard|tailscale|zerotier|hamachi|radmin|sangfor|vpn|easyconnect/.test(lower);
     for (const info of list) {
       if (info.family !== 'IPv4' || info.internal) continue;
       const addr = info.address;
@@ -646,19 +646,22 @@ function getLanUrls(opts = {}) {
         addr.startsWith('10.') ||
         /^172\.(1[6-9]|2\d|3[01])\./.test(addr);
       if (!isPrivate) continue;
+      // Windows Mobile Hotspot (ICS) uses 192.168.137.1 on 本地连接* / Local Area Connection* — treat as usable hotspot NIC, NOT virtual!
+      const isWinHotspot = addr === '192.168.137.1' || (isWinHostedName && addr.startsWith('192.168.137.'));
       // Detect point-to-point /32 VPN tunnels (e.g. custom-named WireGuard) & known VPN ranges
       const isP2pTunnel = info.netmask === '255.255.255.255';
       const isVpnRange = addr.startsWith('198.18.') || /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(addr);
-      const isVirtual = nameVirtual || isP2pTunnel || isVpnRange;
+      const isVirtual = !isWinHotspot && (nameVirtual || (isWinHostedName && !addr.startsWith('192.168.137.')) || isP2pTunnel || isVpnRange);
       let score = 0;
       if (addr.startsWith('192.168.')) score += 10;
       if (addr.startsWith('192.168.56.')) score -= 18;
-      if (addr.startsWith('192.168.137.')) score -= 10;
+      if (isWinHotspot) score += 4; // 14: right below primary WLAN (16), far above virtual tunnels (-30)
+      else if (addr.startsWith('192.168.137.')) score += 1;
       if (/wi-?fi|wlan|无线/.test(lower)) score += 6;
       if (/ethernet|以太网|en\d/.test(lower)) score += 4;
       if (isVirtual) score -= 30;
       if (clientIp && isSameSubnet(addr, info.netmask, clientIp)) score += 100;
-      candidates.push({ name, address: addr, score, isVirtual });
+      candidates.push({ name, address: addr, score, isVirtual, isHotspot: isWinHotspot });
     }
   }
   candidates.sort((a, b) => b.score - a.score);
@@ -666,10 +669,15 @@ function getLanUrls(opts = {}) {
     name: c.name,
     ip: c.address,
     isVirtual: c.isVirtual,
-    url: `http://${c.address}:${PORT}`,
-    pairUrl: `http://${c.address}:${PORT}/?pair=${encodeURIComponent(config.pairToken)}`,
-    apkDeepLink: `mojian://pair?url=${encodeURIComponent(`http://${c.address}:${PORT}`)}&token=${encodeURIComponent(config.pairToken)}`,
+    isHotspot: c.isHotspot,
+    url: `http://${c.address}:${port}`,
+    pairUrl: `http://${c.address}:${port}/?pair=${encodeURIComponent(pairToken)}`,
+    apkDeepLink: `mojian://pair?url=${encodeURIComponent(`http://${c.address}:${port}`)}&token=${encodeURIComponent(pairToken)}`,
   }));
+}
+
+function getLanUrls(opts = {}) {
+  return classifyAndRankLanInterfaces(os.networkInterfaces(), PORT, config.pairToken, opts);
 }
 
 function isLoopback(req) {
@@ -1243,8 +1251,9 @@ async function encryptE2eePayloadServer(plainStr, passphrase) {
   );
   const ct = await subtle.encrypt({ name: 'AES-GCM', iv }, key, enc.encode(plainStr));
   return JSON.stringify({
+    mojianE2EE: 1,
     format: 'mojian-e2ee-v1',
-    alg: 'AES-GCM',
+    alg: 'AES-256-GCM',
     kdf: 'PBKDF2-SHA256',
     iter: 100000,
     salt: Buffer.from(salt).toString('base64'),
@@ -1255,7 +1264,8 @@ async function encryptE2eePayloadServer(plainStr, passphrase) {
 
 async function decryptE2eePayloadServer(rawStr, passphrase) {
   const env = typeof rawStr === 'string' ? JSON.parse(rawStr) : rawStr;
-  if (!env || env.format !== 'mojian-e2ee-v1' || !env.salt || !env.iv || !env.ct) {
+  const isValidEnv = Boolean(env && (env.format === 'mojian-e2ee-v1' || env.mojianE2EE) && env.salt && env.iv && env.ct);
+  if (!isValidEnv) {
     throw new Error('不是有效的墨笺加密归档');
   }
   const subtle = crypto.webcrypto.subtle;
@@ -1421,7 +1431,7 @@ async function webdavRequest(action, override, _retry412 = false) {
     const rawText = await resp.text();
     let parsed;
     try { parsed = JSON.parse(rawText); } catch { throw new Error('云端备份文件不是有效 JSON'); }
-    if (parsed && parsed.format === 'mojian-e2ee-v1') {
+    if (parsed && (parsed.format === 'mojian-e2ee-v1' || parsed.mojianE2EE)) {
       if (!wd.e2eeKey) {
         throw new Error('云端备份已启用端到端加密，请先填写「云端加密口令」后再拉取');
       }
@@ -1500,6 +1510,23 @@ if (cascadePurgedBooks()) {
   syncMirrorToDisk();
 }
 
+let pendingDesktopUpdate = null;
+
+function isTrustedUpdateAssetUrl(urlStr, { allowMirror = false, mirrorHost = '', expectedSha = '' } = {}) {
+  let u;
+  try { u = new URL(urlStr); } catch { return { ok: false, error: '无效的更新地址' }; }
+  if (u.protocol !== 'https:') return { ok: false, error: '更新地址必须使用 https://' };
+  const h = u.hostname.toLowerCase();
+  const isOfficial = h === 'github.com' || h.endsWith('.githubusercontent.com');
+  const mh = String(mirrorHost || '').trim().toLowerCase();
+  const isMirror = Boolean(allowMirror) && (!mh || h === mh);
+  if (!isOfficial && !isMirror) return { ok: false, error: '不支持的下载源' };
+  if (!isOfficial && isMirror && !/^[a-f0-9]{64}$/.test(expectedSha)) {
+    return { ok: false, error: '镜像源下载必须提供 64 位 SHA-256 校验值' };
+  }
+  return { ok: true, isOfficial, isMirror };
+}
+
 const server = http.createServer(async (req, res) => {
   const urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
   const pathname = urlObj.pathname;
@@ -1565,13 +1592,12 @@ const server = http.createServer(async (req, res) => {
       const ver = String(body.version || '').trim();
       const expectedSha = String(body.sha256 || '').trim().toLowerCase();
       if (!urlStr || !ver) return json(400, { ok: false, error: '缺少下载参数' });
-      const u = new URL(urlStr);
-      const isOfficial = u.protocol === 'https:' && (u.hostname === 'github.com' || u.hostname.endsWith('.githubusercontent.com'));
-      const isMirror = u.protocol === 'https:' && body.allowMirror === true;
-      if (!isOfficial && !isMirror) return json(400, { ok: false, error: '不支持的下载源' });
-      if (isMirror && !/^[a-f0-9]{64}$/.test(expectedSha)) {
-        return json(400, { ok: false, error: '镜像源下载必须提供 64 位 SHA-256 校验值' });
-      }
+      const urlCheck = isTrustedUpdateAssetUrl(urlStr, {
+        allowMirror: body.allowMirror === true,
+        mirrorHost: body.mirrorHost || '',
+        expectedSha,
+      });
+      if (!urlCheck.ok) return json(400, { ok: false, error: urlCheck.error });
       const resp = await fetch(urlStr, { signal: AbortSignal.timeout(90000) });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const buf = Buffer.from(await resp.arrayBuffer());
@@ -1589,6 +1615,99 @@ const server = http.createServer(async (req, res) => {
       return json(200, { ok: true, version: ver, size: buf.length, sha256: actualSha });
     } catch (err) {
       return json(502, { ok: false, error: `缓存安装包失败：${err.message}` });
+    }
+  }
+
+  // Loopback-only: download & verify Windows portable zip and hand off cleanly to 更新桌面端.ps1
+  if (pathname === '/api/apply-desktop-update' && req.method === 'POST') {
+    if (!isStrictLoopback(req)) return json(403, { ok: false, error: '仅限本机访问' });
+    try {
+      const body = await readBody(req).catch(() => ({}));
+      const urlStr = String(body.url || '').trim();
+      const ver = String(body.version || '').replace(/^v/i, '').trim();
+      const expectedSha = String(body.sha256 || '').trim().toLowerCase();
+      if (!urlStr || !ver) return json(400, { ok: false, error: '缺少更新参数（url/version）' });
+      if (!/^\d+\.\d+\.\d+$/.test(ver)) return json(400, { ok: false, error: '版本号格式无效' });
+      if (compareSemverSimple(APP_VERSION, ver) >= 0) {
+        return json(400, { ok: false, error: `拒绝降级或重复安装（当前 v${APP_VERSION}，目标 v${ver}）` });
+      }
+      const urlCheck = isTrustedUpdateAssetUrl(urlStr, {
+        allowMirror: body.allowMirror === true,
+        mirrorHost: body.mirrorHost || '',
+        expectedSha,
+      });
+      if (!urlCheck.ok) return json(400, { ok: false, error: urlCheck.error });
+
+      const resp = await fetch(urlStr, { signal: AbortSignal.timeout(120000) });
+      if (!resp.ok) throw new Error(`下载失败 HTTP ${resp.status}`);
+      const buf = Buffer.from(await resp.arrayBuffer());
+      if (buf.length < 100000 || buf[0] !== 0x50 || buf[1] !== 0x4b || buf[2] !== 0x03 || buf[3] !== 0x04) {
+        throw new Error('更新包格式或大小校验失败');
+      }
+      const actualSha = sha256HexBuf(buf);
+      if (/^[a-f0-9]{64}$/.test(expectedSha) && actualSha !== expectedSha) {
+        throw new Error('更新包 SHA-256 校验不匹配，已中止更新');
+      }
+
+      const tmpZip = path.join(os.tmpdir(), `mojian-win-update-${ver}.zip`);
+      fs.writeFileSync(tmpZip, buf);
+      const scriptPath = path.join(__dirname, '更新桌面端.ps1');
+      if (!fs.existsSync(scriptPath)) {
+        throw new Error('找不到 更新桌面端.ps1，请改为手动解压覆盖');
+      }
+
+      const desktopManaged = process.env.MOJIAN_DESKTOP_MANAGED === '1';
+      if (desktopManaged) {
+        // MojianDesktop.exe polls /api/desktop-status and launches 更新桌面端.ps1 with CREATE_BREAKAWAY_FROM_JOB!
+        pendingDesktopUpdate = {
+          id: `dupd-${Date.now()}`,
+          version: ver,
+          zipPath: tmpZip,
+          sha256: actualSha,
+          port: PORT,
+          scriptPath,
+          at: Date.now(),
+        };
+        return json(200, {
+          ok: true,
+          mode: 'desktop-breakaway',
+          version: ver,
+          sha256: actualSha,
+          size: buf.length,
+          message: `已下载并校验 v${ver}，桌面端正在自动退出并替换重启…`,
+        });
+      }
+
+      // Standalone node server.mjs: directly spawn detached PowerShell updater & shut down gracefully
+      if (process.platform === 'win32') {
+        const psArgs = [
+          '-NoProfile', '-ExecutionPolicy', 'Bypass',
+          '-File', scriptPath,
+          '-ZipPath', tmpZip,
+          '-Port', String(PORT),
+          '-WaitPid', String(process.pid),
+        ];
+        if (/^[a-f0-9]{64}$/.test(actualSha)) psArgs.push('-ExpectedSha256', actualSha);
+        const child = spawn('powershell.exe', psArgs, {
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: false,
+        });
+        child.unref();
+        json(200, {
+          ok: true,
+          mode: 'standalone-script',
+          version: ver,
+          sha256: actualSha,
+          size: buf.length,
+          message: `已校验 v${ver} 并启动自动更新脚本，即将重启…`,
+        });
+        setTimeout(() => gracefulExit(0), 250);
+        return;
+      }
+      return json(400, { ok: false, error: '自动更新脚本仅适用于 Windows，请下载压缩包手动覆盖' });
+    } catch (err) {
+      return json(502, { ok: false, error: `桌面端自动更新失败：${err.message}` });
     }
   }
 
@@ -1777,9 +1896,9 @@ const server = http.createServer(async (req, res) => {
     } catch (err) {
       errors.push(`meta:${err.message}`);
     }
-    // 3) Fallback: zero-rate-limit web redirect /releases/latest + expanded_assets
+    // 3) Fallback: zero-rate-limit web redirect /releases/latest + expanded_assets (respects mirror + backfills sha256 from release.json)
     try {
-      const redir = await fetch('https://github.com/Moiradimension/mojian/releases/latest', {
+      const redir = await fetch(wrapUrl('https://github.com/Moiradimension/mojian/releases/latest'), {
         redirect: 'manual',
         headers: { 'User-Agent': `Mojian-Desktop/${APP_VERSION}` },
         signal: AbortSignal.timeout(6000),
@@ -1791,8 +1910,19 @@ const server = http.createServer(async (req, res) => {
       const latestVersion = tag.replace(/^v/i, '');
       let apkAsset = null;
       let winAsset = null;
+      let metaHint = null;
       try {
-        const exp = await fetch(`https://github.com/Moiradimension/mojian/releases/expanded_assets/${encodeURIComponent(tag)}`, {
+        const mr = await fetch(wrapUrl(`https://raw.githubusercontent.com/Moiradimension/mojian/main/release.json?t=${now}`), {
+          headers: { 'User-Agent': `Mojian-Desktop/${APP_VERSION}` },
+          signal: AbortSignal.timeout(4000),
+        });
+        if (mr.ok) {
+          const mj = await mr.json();
+          if (String(mj?.version || '').replace(/^v/i, '').trim() === latestVersion) metaHint = mj;
+        }
+      } catch { /* optional sha256 backfill */ }
+      try {
+        const exp = await fetch(wrapUrl(`https://github.com/Moiradimension/mojian/releases/expanded_assets/${encodeURIComponent(tag)}`), {
           headers: { 'User-Agent': `Mojian-Desktop/${APP_VERSION}` },
           signal: AbortSignal.timeout(6000),
         });
@@ -1801,20 +1931,20 @@ const server = http.createServer(async (req, res) => {
           const links = [...new Set([...html.matchAll(/\/Moiradimension\/mojian\/releases\/download\/[^"'\s<>]+/g)].map((x) => x[0]))];
           const apkRel = links.find((l) => /\.apk$/i.test(l));
           const winRel = links.find((l) => /windows.*\.zip$/i.test(l));
-          if (apkRel) apkAsset = { name: path.basename(apkRel), url: `https://github.com${apkRel}`, size: 0 };
-          if (winRel) winAsset = { name: path.basename(winRel), url: `https://github.com${winRel}`, size: 0 };
+          if (apkRel) apkAsset = { name: path.basename(apkRel), url: `https://github.com${apkRel}`, size: Number(metaHint?.apkAsset?.size || 0), sha256: String(metaHint?.apkAsset?.sha256 || '') };
+          if (winRel) winAsset = { name: path.basename(winRel), url: `https://github.com${winRel}`, size: Number(metaHint?.winAsset?.size || 0), sha256: String(metaHint?.winAsset?.sha256 || '') };
         }
       } catch { /* optional assets scrape */ }
       const payload = buildPayload({
         source: 'web-redirect',
         latestVersion,
         htmlUrl: `https://github.com/Moiradimension/mojian/releases/tag/${tag}`,
-        notes: '',
-        publishedAt: '',
-        apkAsset,
-        winAsset,
+        notes: metaHint?.notes || '',
+        publishedAt: metaHint?.publishedAt || '',
+        apkAsset: apkAsset || metaHint?.apkAsset || null,
+        winAsset: winAsset || metaHint?.winAsset || null,
       });
-      updateCache = { at: now, data: payload };
+      if (!mirror) updateCache = { at: now, data: payload };
       return json(200, payload);
     } catch (err) {
       errors.push(`web:${err.message}`);
@@ -1840,6 +1970,7 @@ const server = http.createServer(async (req, res) => {
       latestBeamAt: latestBeam?.createdAt || 0,
       lastEntryId: latestEntry?.id || '',
       lastEntryTitle: latestEntry?.title || '',
+      pendingUpdate: pendingDesktopUpdate,
     });
   }
 
@@ -2072,23 +2203,27 @@ server.on('error', (err) => {
   process.exit(1);
 });
 
-server.listen(PORT, HOST, () => {
-  const lan = getLanUrls();
-  console.log('╔════════════════════════════════════════════════════╗');
-  console.log('║          墨笺 (MoJian) · 小说笔记同步服务          ║');
-  console.log('╚════════════════════════════════════════════════════╝');
-  console.log(`  电脑访问:  http://localhost:${PORT}`);
-  if (lan.length > 0) {
-    console.log(`  手机访问:  ${lan[0].url}  （或直接用手机扫电脑页面里的二维码）`);
-  } else {
-    console.log(`  手机访问:  请确保电脑已连接 Wi-Fi 局域网（端口 ${PORT}）`);
-  }
-  console.log(`  配对码:    ${config.pairPin}`);
-  console.log(`  文稿镜像:  ${MIRROR_DIR}`);
-  console.log(`  局域网发现: UDP ${DISCOVER_PORT}`);
-  console.log('');
-  startDiscoveryResponder();
-});
+const IS_MAIN_MODULE = Boolean(process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename));
+
+if (IS_MAIN_MODULE) {
+  server.listen(PORT, HOST, () => {
+    const lan = getLanUrls();
+    console.log('╔════════════════════════════════════════════════════╗');
+    console.log('║          墨笺 (MoJian) · 小说笔记同步服务          ║');
+    console.log('╚════════════════════════════════════════════════════╝');
+    console.log(`  电脑访问:  http://localhost:${PORT}`);
+    if (lan.length > 0) {
+      console.log(`  手机访问:  ${lan[0].url}  （或直接用手机扫电脑页面里的二维码）`);
+    } else {
+      console.log(`  手机访问:  请确保电脑已连接 Wi-Fi 局域网（端口 ${PORT}）`);
+    }
+    console.log(`  配对码:    ${config.pairPin}`);
+    console.log(`  文稿镜像:  ${MIRROR_DIR}`);
+    console.log(`  局域网发现: UDP ${DISCOVER_PORT}`);
+    console.log('');
+    startDiscoveryResponder();
+  });
+}
 
 // Zero-config LAN UDP auto-discovery so phones never have to type IP addresses
 function startDiscoveryResponder() {
