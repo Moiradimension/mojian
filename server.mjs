@@ -601,13 +601,43 @@ function scheduleMirror() {
 // ---------------------------------------------------------------------------
 // Network / Auth Helpers
 // ---------------------------------------------------------------------------
-function getLanUrls() {
+function ipv4ToUint32(ip) {
+  const parts = String(ip || '').replace(/^::ffff:/i, '').trim().split('.');
+  if (parts.length !== 4) return null;
+  let val = 0;
+  for (const p of parts) {
+    if (!/^\d{1,3}$/.test(p)) return null;
+    const n = Number(p);
+    if (n < 0 || n > 255) return null;
+    val = ((val << 8) | n) >>> 0;
+  }
+  return val;
+}
+
+function isSameSubnet(ipA, maskStr, ipB) {
+  const a = ipv4ToUint32(ipA);
+  const m = ipv4ToUint32(maskStr);
+  const b = ipv4ToUint32(ipB);
+  if (a === null || m === null || b === null || m === 0 || m === 0xffffffff) return false;
+  return ((a & m) >>> 0) === ((b & m) >>> 0);
+}
+
+function isPrivateLanIp(rawIp) {
+  const addr = String(rawIp || '').replace(/^::ffff:/i, '').trim().toLowerCase();
+  return addr === 'localhost' || addr === '127.0.0.1' || addr === '::1'
+    || addr.startsWith('192.168.')
+    || addr.startsWith('10.')
+    || /^172\.(1[6-9]|2\d|3[01])\./.test(addr);
+}
+
+function getLanUrls(opts = {}) {
+  const clientIp = String(opts.clientIp || '').replace(/^::ffff:/i, '').trim();
   const ifaces = os.networkInterfaces();
   const candidates = [];
   for (const [name, list] of Object.entries(ifaces)) {
     if (!list) continue;
     const lower = name.toLowerCase();
-    const isVirtual = /wsl|docker|hyper-v|vethernet|vmware|vbox|loopback|tunnel|teredo|bluetooth|clash|mihomo|sing-?box|\btun\b|\btap\b|\bwg\d*|wireguard|tailscale|zerotier|hamachi|radmin|sangfor|vpn|easyconnect|本地连接\*/.test(lower);
+    const nameVirtual = /wsl|docker|hyper-v|vethernet|vmware|vbox|loopback|tunnel|teredo|bluetooth|clash|mihomo|sing-?box|\btun\b|\btap\b|\bwg\d*|wireguard|tailscale|zerotier|hamachi|radmin|sangfor|vpn|easyconnect|本地连接\*/.test(lower);
     for (const info of list) {
       if (info.family !== 'IPv4' || info.internal) continue;
       const addr = info.address;
@@ -616,12 +646,18 @@ function getLanUrls() {
         addr.startsWith('10.') ||
         /^172\.(1[6-9]|2\d|3[01])\./.test(addr);
       if (!isPrivate) continue;
+      // Detect point-to-point /32 VPN tunnels (e.g. custom-named WireGuard) & known VPN ranges
+      const isP2pTunnel = info.netmask === '255.255.255.255';
+      const isVpnRange = addr.startsWith('198.18.') || /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(addr);
+      const isVirtual = nameVirtual || isP2pTunnel || isVpnRange;
       let score = 0;
       if (addr.startsWith('192.168.')) score += 10;
-      if (addr.startsWith('192.168.56.') || addr.startsWith('192.168.137.')) score -= 18;
+      if (addr.startsWith('192.168.56.')) score -= 18;
+      if (addr.startsWith('192.168.137.')) score -= 10;
       if (/wi-?fi|wlan|无线/.test(lower)) score += 6;
       if (/ethernet|以太网|en\d/.test(lower)) score += 4;
-      if (isVirtual) score -= 24;
+      if (isVirtual) score -= 30;
+      if (clientIp && isSameSubnet(addr, info.netmask, clientIp)) score += 100;
       candidates.push({ name, address: addr, score, isVirtual });
     }
   }
@@ -629,6 +665,7 @@ function getLanUrls() {
   return candidates.map((c) => ({
     name: c.name,
     ip: c.address,
+    isVirtual: c.isVirtual,
     url: `http://${c.address}:${PORT}`,
     pairUrl: `http://${c.address}:${PORT}/?pair=${encodeURIComponent(config.pairToken)}`,
     apkDeepLink: `mojian://pair?url=${encodeURIComponent(`http://${c.address}:${PORT}`)}&token=${encodeURIComponent(config.pairToken)}`,
@@ -1647,10 +1684,12 @@ const server = http.createServer(async (req, res) => {
   // Health / discovery (no sensitive secrets; strict loopback check prevents DNS rebinding!)
   if (pathname === '/api/ping' && req.method === 'GET') {
     const authed = isAuthorized(req, urlObj);
+    const localClient = isStrictLoopback(req) || isPrivateLanIp(req.socket?.remoteAddress || '');
     return json(200, {
       ok: true,
       app: 'mojian',
       version: APP_VERSION,
+      ...(localClient ? { hostname: os.hostname() } : {}),
       authed,
       isLocal: isStrictLoopback(req),
       globalSeq: store.globalSeq,
@@ -2059,7 +2098,7 @@ function startDiscoveryResponder() {
     udp.on('message', (msg, rinfo) => {
       const s = msg.toString('utf8').trim();
       if (!s.startsWith('MOJIAN_DISCOVER_V1')) return;
-      const lan = getLanUrls();
+      const lan = getLanUrls({ clientIp: rinfo.address });
       const payload = JSON.stringify({
         app: 'mojian',
         version: APP_VERSION,

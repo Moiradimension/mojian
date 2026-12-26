@@ -3,6 +3,27 @@
 // WebDAV ETag/If-Match optimistic locking, and serialized debounced SAF mirroring.
 import { countNovelWords, encryptE2eePayload, decryptE2eePayload, isPrivateLanUrl } from './utils.js';
 
+// WebView-safe fetch timeout wrapper (compatible with older Chromium/WebView without AbortSignal.timeout)
+function fetchWithTimeout(url, options = {}, timeoutMs = 10000) {
+  if (typeof AbortController === 'undefined' || !timeoutMs) return fetch(url, options);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  return fetch(url, { ...options, signal: ctrl.signal }).finally(() => clearTimeout(timer));
+}
+
+function describeFetchError(err, baseUrl) {
+  if (!err) return `无法连接 ${baseUrl}`;
+  const msg = String(err.message || err);
+  const cause = String(err.cause?.code || err.cause?.message || '');
+  if (err.name === 'AbortError' || /abort|timeout|etimedout/i.test(`${msg} ${cause}`)) {
+    return `连接超时（${baseUrl}）：电脑 IP 可能已随热点/Wi-Fi 改变，或电脑端墨笺未启动、被防火墙拦截`;
+  }
+  if (/failed to fetch|fetch failed|networkerror|load failed|econnrefused|ehostunreach|enetunreach/i.test(`${msg} ${cause}`)) {
+    return `无法连接 ${baseUrl}：请确认电脑端墨笺已运行、两端同网段且未被 VPN/防火墙拦截`;
+  }
+  return `${msg}（${baseUrl}）`;
+}
+
 export class SyncEngine {
   constructor(store, onUpdate) {
     this.store = store;
@@ -56,28 +77,33 @@ export class SyncEngine {
     return true;
   }
 
-  async ping() {
+  async ping({ timeoutMs = 4500 } = {}) {
     if (!this.baseUrl) {
+      this.lastError = '';
       this.setStatus('offline', '仅本地保存');
-      return { ok: false, offline: true };
+      return { ok: false, offline: true, reason: 'no-url' };
     }
     try {
-      const resp = await fetch(`${this.baseUrl}/api/ping`, {
+      const resp = await fetchWithTimeout(`${this.baseUrl}/api/ping`, {
         method: 'GET',
         headers: this.headers(),
         cache: 'no-store',
-      });
+      }, timeoutMs);
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
       this.isLocal = Boolean(data.isLocal);
       if (!data.authed) {
+        this.lastError = '';
         this.setStatus('needs-pair', '需要配对码');
         return { ok: true, authed: false, isLocal: this.isLocal };
       }
+      this.lastError = '';
       return { ok: true, authed: true, isLocal: this.isLocal, globalSeq: data.globalSeq };
-    } catch {
+    } catch (err) {
+      this.lastError = describeFetchError(err, this.baseUrl);
       this.setStatus('offline', '离线·本地已存');
-      return { ok: false, offline: true };
+      const reason = (err?.name === 'AbortError' || /abort|timeout/i.test(String(err?.message || ''))) ? 'timeout' : 'network';
+      return { ok: false, offline: true, reason, error: this.lastError };
     }
   }
 
@@ -89,11 +115,16 @@ export class SyncEngine {
       this.store.updateSettings({ syncServerUrl: normalized });
     }
     if (!this.baseUrl) throw new Error('请先填写电脑端同步地址（例如 http://192.168.1.100:3780）');
-    const resp = await fetch(`${this.baseUrl}/api/pair`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ pin: String(pin || '').trim() }),
-    });
+    let resp;
+    try {
+      resp = await fetchWithTimeout(`${this.baseUrl}/api/pair`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: String(pin || '').trim() }),
+      }, 6500);
+    } catch (err) {
+      throw new Error(describeFetchError(err, this.baseUrl));
+    }
     const data = await resp.json();
     if (!resp.ok || !data.ok) {
       throw new Error(data.error || '配对失败');
@@ -109,10 +140,10 @@ export class SyncEngine {
   async fetchInfo() {
     if (!this.baseUrl) return null;
     try {
-      const resp = await fetch(`${this.baseUrl}/api/info`, {
+      const resp = await fetchWithTimeout(`${this.baseUrl}/api/info`, {
         headers: this.headers(),
         cache: 'no-store',
-      });
+      }, 5000);
       if (resp.status === 401) {
         this.setStatus('needs-pair', '需要配对码');
         return null;
@@ -159,7 +190,7 @@ export class SyncEngine {
       const timer = setTimeout(() => {
         delete globalThis.__mojianDiscoverCb[reqId];
         resolve([]);
-      }, 2800);
+      }, 6800);
       globalThis.__mojianDiscoverCb[reqId] = (jsonStr) => {
         clearTimeout(timer);
         delete globalThis.__mojianDiscoverCb[reqId];
@@ -224,19 +255,19 @@ export class SyncEngine {
       if (localUrl) {
         // Upload only if server does not already have this immutable hash
         try {
-          const head = await fetch(`${this.baseUrl}/api/media/${h}`, { method: 'HEAD', headers: this.headers() });
+          const head = await fetchWithTimeout(`${this.baseUrl}/api/media/${h}`, { method: 'HEAD', headers: this.headers() }, 6000);
           if (head.status === 404) {
-            await fetch(`${this.baseUrl}/api/media/${h}`, {
+            await fetchWithTimeout(`${this.baseUrl}/api/media/${h}`, {
               method: 'POST',
               headers: this.headers(),
               body: JSON.stringify({ dataUrl: localUrl }),
-            });
+            }, 20000);
           }
         } catch { /* non-fatal */ }
       } else {
         // Fetch missing cover blob from server
         try {
-          const resp = await fetch(`${this.baseUrl}/api/media/${h}`, { method: 'GET', headers: this.headers() });
+          const resp = await fetchWithTimeout(`${this.baseUrl}/api/media/${h}`, { method: 'GET', headers: this.headers() }, 8000);
           if (resp.ok) {
             const j = await resp.json();
             if (j?.dataUrl) {
@@ -292,7 +323,7 @@ export class SyncEngine {
         }
       }
 
-      const resp = await fetch(`${this.baseUrl}/api/sync`, {
+      const resp = await fetchWithTimeout(`${this.baseUrl}/api/sync`, {
         method: 'POST',
         headers: this.headers(),
         body: JSON.stringify({
@@ -304,7 +335,7 @@ export class SyncEngine {
           hourlyStats: this.store.state.hourlyStats,
           bookDailyStats: this.store.state.bookDailyStats,
         }),
-      });
+      }, 15000);
 
       if (resp.status === 401) {
         this.setStatus('needs-pair', '需要配对码');
@@ -399,9 +430,8 @@ export class SyncEngine {
         }
       }
 
-      this.store.mergeHourlyStats?.(data.hourlyStats);
-      this.store.mergeBookDailyStats?.(data.bookDailyStats);
-      if (data.hourlyStats || data.bookDailyStats) pulledChanged = true;
+      if (this.store.mergeHourlyStats?.(data.hourlyStats)) pulledChanged = true;
+      if (this.store.mergeBookDailyStats?.(data.bookDailyStats)) pulledChanged = true;
 
       this.store.state.lastPullSeq = Math.max(this.store.state.lastPullSeq || 0, Number(data.globalSeq || 0));
       this.store.state.lastSyncAt = Date.now();
@@ -429,7 +459,7 @@ export class SyncEngine {
       }
       return { ok: true, pulledChanged, conflicts };
     } catch (err) {
-      this.lastError = err.message || String(err);
+      this.lastError = describeFetchError(err, this.baseUrl);
       this.setStatus('offline', '离线·本地已存');
       return { ok: false, error: this.lastError };
     } finally {

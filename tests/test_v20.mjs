@@ -54,9 +54,11 @@ const { proofreadChapter } = await import('../public/js/proofread.js');
   assert.ok(html.includes('data-ed-action="copy-platform"'), 'index.html missing copy-platform action');
 
   // Android native constraints
+  const pkgVer = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
   const manifest = fs.readFileSync(path.join(ROOT, 'android/AndroidManifest.xml'), 'utf8');
-  assert.ok(manifest.includes('android:versionCode="31"'), 'Manifest versionCode must be 31');
-  assert.ok(manifest.includes('android:versionName="2.0.0"'), 'Manifest versionName must be 2.0.0');
+  const vcMatch = manifest.match(/android:versionCode="(\d+)"/);
+  assert.ok(vcMatch && Number(vcMatch[1]) >= 31, 'Manifest versionCode must be >= 31');
+  assert.ok(manifest.includes(`android:versionName="${pkgVer}"`), `Manifest versionName must match package.json (${pkgVer})`);
   const java = fs.readFileSync(path.join(ROOT, 'android/src/com/mojian/notes/MainActivity.java'), 'utf8');
   assert.ok(!java.includes('getDeclaredField("method")'), 'MainActivity must not use hidden HttpURLConnection reflection');
   assert.ok(java.includes('downloadAndInstallApkEx'), 'MainActivity missing downloadAndInstallApkEx');
@@ -303,7 +305,8 @@ try {
   // 3b. Doc #1 + NEW-04 + Doc #6 + NEW-12: Sync metadata, accepted:false on conflict, edit beats delete, snapshot cleanup on purge
   const infoRes = await (await fetch(`${base}/api/info`)).json();
   assert.equal(infoRes.ok, true);
-  assert.equal(infoRes.version, '2.0.0');
+  const expectedVer = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
+  assert.equal(infoRes.version, expectedVer);
 
   // Create book + entry with v2.0 fields
   const s1 = await (await fetch(`${base}/api/sync`, {

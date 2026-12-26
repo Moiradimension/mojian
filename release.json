@@ -1,19 +1,19 @@
 {
-  "version": "2.0.0",
-  "versionCode": 31,
-  "publishedAt": "2026-12-24T02:40:00Z",
-  "htmlUrl": "https://github.com/Moiradimension/mojian/releases/tag/v2.0.0",
-  "notes": "墨笺 v2.0.0：全新模块化架构与本地优先体验升级。支持 WOFF2 轻量化字体瘦身（安装包缩小 38%）、内容寻址封面媒体库与 800×1120 高清书封导出、封面暗角/构图/字号滑块微调、作者有话说折叠抽屉、智能跳出引号换行与成对退格、全量分卷可折叠侧栏与批量重排章号、卡片墙拖拽排序、断片多选合章导出、EPUB 3 独立卷扉页与二级嵌套目录、电脑端 WebDAV 端到端加密与乐观锁同步、局域网 Gzip 加速同步及全链路 SHA-256 更新校验。",
+  "version": "2.0.1",
+  "versionCode": 32,
+  "publishedAt": "2026-12-26T11:00:00Z",
+  "htmlUrl": "https://github.com/Moiradimension/mojian/releases/tag/v2.0.1",
+  "notes": "墨笺 v2.0.1：手机个人热点与多网卡直连同步增强版。支持热点子网定向广播自动发现与网段直扫、按请求子网自动匹配物理网卡地址、虚拟/隧道网卡状态提示、一键自动重连同步、连接超时与诊断提示。",
   "apkAsset": {
-    "name": "mojian-v2.0.0.apk",
-    "url": "https://github.com/Moiradimension/mojian/releases/download/v2.0.0/mojian-v2.0.0.apk",
-    "size": 5541016,
-    "sha256": "0fbe8ed06fd21bb243b718102eddd181b78fb5df22e4655dc0cbb0008765efac"
+    "name": "mojian-v2.0.1.apk",
+    "url": "https://github.com/Moiradimension/mojian/releases/download/v2.0.1/mojian-v2.0.1.apk",
+    "size": 5545112,
+    "sha256": "5c4991dae81cfde6702d5f9f093c06de25efa66943c3fb8db2386197a50be1e8"
   },
   "winAsset": {
-    "name": "mojian-windows-v2.0.0.zip",
-    "url": "https://github.com/Moiradimension/mojian/releases/download/v2.0.0/mojian-windows-v2.0.0.zip",
-    "size": 5582595,
-    "sha256": "45005e9e773f0c66ea8368bdc384c5c7ecde7f55caa75a2ec9f54d6d6581a0f5"
+    "name": "mojian-windows-v2.0.1.zip",
+    "url": "https://github.com/Moiradimension/mojian/releases/download/v2.0.1/mojian-windows-v2.0.1.zip",
+    "size": 5584199,
+    "sha256": "43c85d1523255aea3ce250abb00b1e76be10a3849e7536960f125c70f738e732"
   }
 }

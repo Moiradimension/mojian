@@ -81,9 +81,10 @@ export function renderSyncView(ctx) {
       ${!isLocalServer ? `
         <section class="sync-block">
           <h2>连接电脑局域网同步</h2>
-          <p class="muted-note">同一 Wi-Fi 下点「自动发现」即可秒连运行中的电脑版「墨笺」，也可手动填写地址与 4 位 PIN。</p>
+          <p class="muted-note">同一 Wi-Fi 或手机热点下点「自动发现电脑」即可自动识别（含热点定向广播与网段直扫），也可手动填写电脑端显示的地址与 4 位 PIN。</p>
+          ${apk && sync.lastError && s.syncServerUrl ? `<div class="inline-banner" style="margin:0.25rem 0 0.55rem;"><span>提示：切换到手机热点或新 Wi-Fi 后电脑 IP 会变更，点下方「自动发现电脑」即可自动重连。</span></div>` : ''}
           ${apk ? `<div class="btn-row" style="margin:0.35rem 0 0.7rem;">
-            <button type="button" class="btn-primary" id="autoDiscoverBtn">自动发现同 Wi-Fi 电脑</button>
+            <button type="button" class="btn-primary" id="autoDiscoverBtn">自动发现电脑（支持热点）</button>
           </div>
           <div id="discoverResults" class="device-list" hidden></div>` : ''}
           <form id="apkPairForm">
@@ -109,7 +110,8 @@ export function renderSyncView(ctx) {
               <div class="qr-plate">${qrSvg}</div>
               <div>
                 <p class="muted-note" style="color:var(--ink);">${ui.qrMode === 'apk' ? '手机 App「同步」可点「自动发现电脑」免输 IP，或扫码直接绑定。' : '手机浏览器扫码直接打开并自动配对；也可点下方下载 APK 局域网直装。'}</p>
-                ${lanList.length > 1 ? `<select id="lanSelect" class="full-input">${lanList.map((it, idx) => `<option value="${idx}" ${idx === ui.selectedLanIdx ? 'selected' : ''}>${escapeHtml(it.name)} — ${escapeHtml(it.url)}</option>`).join('')}</select>` : ''}
+                ${lanList.length > 1 ? `<select id="lanSelect" class="full-input">${lanList.map((it, idx) => `<option value="${idx}" ${idx === ui.selectedLanIdx ? 'selected' : ''}>${escapeHtml(it.name)} — ${escapeHtml(it.url)}${it.isVirtual ? '（虚拟/隧道网卡，通常勿选）' : ''}</option>`).join('')}</select>` : ''}
+                ${selectedLan.isVirtual ? `<div class="inline-banner" style="margin:0.35rem 0 0.55rem;"><span>当前选中的「${escapeHtml(selectedLan.name)}」为虚拟/隧道网卡，手机可能无法直连，请切换为 WLAN / 以太网物理网卡。</span></div>` : ''}
                 <div class="url-box">${escapeHtml(selectedLan.url)}</div>
                 <div style="display:flex;align-items:center;gap:0.75rem;margin-top:0.5rem;flex-wrap:wrap;">
                   <span class="mono muted-note" style="margin:0;">PIN</span>
@@ -288,22 +290,23 @@ export function renderSyncView(ctx) {
   $('#autoDiscoverBtn')?.addEventListener('click', async () => {
     const btn = $('#autoDiscoverBtn');
     const box = $('#discoverResults');
-    if (btn) { btn.disabled = true; btn.textContent = '正在扫描同 Wi-Fi…'; }
+    if (btn) { btn.disabled = true; btn.textContent = '正在扫描局域网/热点…'; }
     try {
       const list = await sync.discoverLanServers();
       if (!list.length) {
-        toast('未扫描到电脑，请确认电脑版「墨笺」已打开且在同一 Wi-Fi');
+        toast('未扫描到电脑，请确认电脑端墨笺已运行、防火墙已放行且手机未用 VPN 拦截局域网');
         if (box) box.hidden = true;
       } else {
         if (box) {
           box.hidden = false;
           box.innerHTML = list.map((it) => `<div class="device-row">
-            <span class="device-row-main"><span class="online-dot is-live"></span><strong>${escapeHtml(it.hostname || '电脑')}</strong><span class="muted-note mono" style="margin:0;font-size:0.72rem;">${escapeHtml(it.url)}</span></span>
+            <span class="device-row-main"><span class="online-dot is-live"></span><strong>${escapeHtml(it.hostname || '电脑')}</strong><span class="muted-note mono" style="margin:0;font-size:0.72rem;">${escapeHtml(it.url)}${it.via === 'scan' ? ' · 热点直扫' : ''}</span></span>
             <button type="button" class="mini-btn active" data-pick-server="${escapeHtml(it.url)}">填入连接</button>
           </div>`).join('');
           $$('[data-pick-server]', box).forEach((pb) => pb.addEventListener('click', async () => {
             const url = pb.dataset.pickServer;
             $('#apkServerInput').value = url;
+            const prevUrl = store.settings.syncServerUrl;
             store.updateSettings({ syncServerUrl: url });
             const ping = await sync.ping();
             if (ping.ok && ping.authed) {
@@ -312,20 +315,37 @@ export function renderSyncView(ctx) {
               await sync.syncNow({ manual: true });
               toast('已自动重连并同步完成');
               rerender(); renderSidebarTree();
-            } else {
+            } else if (ping.ok && !ping.authed) {
               toast('已填入地址，请输入电脑上显示的 4 位 PIN');
               $('#apkPinInput')?.focus();
+            } else {
+              store.updateSettings({ syncServerUrl: prevUrl });
+              toast(ping.error || '暂时无法连接到该地址');
             }
           }));
         }
         const firstUrl = list[0].url;
         if (firstUrl) {
           $('#apkServerInput').value = firstUrl;
+          if (list.length === 1 && store.settings.syncToken) {
+            const prevUrl = store.settings.syncServerUrl;
+            store.updateSettings({ syncServerUrl: firstUrl });
+            const ping = await sync.ping({ timeoutMs: 3500 });
+            if (ping.ok && ping.authed) {
+              await sync.fetchInfo();
+              sync.connectEvents();
+              await sync.syncNow({ manual: true });
+              toast(`已自动发现 ${list[0].hostname || firstUrl} 并同步完成`);
+              rerender(); renderSidebarTree();
+              return;
+            }
+            store.updateSettings({ syncServerUrl: prevUrl });
+          }
           toast(`发现 ${list.length} 台电脑：${list[0].hostname || firstUrl}`);
         }
       }
     } finally {
-      if (btn) { btn.disabled = false; btn.textContent = '自动发现同 Wi-Fi 电脑'; }
+      if (btn) { btn.disabled = false; btn.textContent = '自动发现电脑（支持热点）'; }
     }
   });
   $('#openMirrorDirBtn')?.addEventListener('click', async () => {
