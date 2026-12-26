@@ -8,14 +8,37 @@ if (-not $isAdmin) {
   exit 0
 }
 
-$nodeExe = (Get-Command node.exe -ErrorAction SilentlyContinue).Source
+# 1) 优先读取正在运行 server.mjs 的 node.exe 实际路径（兼容自定义盘符如 D:\Program Files\nodejs\node.exe）
+$nodeExe = ''
+try {
+  $runningNode = Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -and $_.CommandLine -match 'server\.mjs' -and $_.ExecutablePath } |
+    Select-Object -First 1
+  if ($runningNode -and (Test-Path -LiteralPath $runningNode.ExecutablePath)) {
+    $nodeExe = $runningNode.ExecutablePath
+    Write-Host "已从运行中的墨笺服务检测到 Node: $nodeExe"
+  }
+} catch { }
+
+# 2) 回退到 PATH 与常见安装目录（含 C:\ 与 D:\）
 if (-not $nodeExe) {
-  foreach ($cand in @('C:\App\nodejs\node.exe', 'C:\Program Files\nodejs\node.exe', 'C:\Program Files (x86)\nodejs\node.exe')) {
+  $cmdNode = Get-Command node.exe -ErrorAction SilentlyContinue
+  if ($cmdNode -and $cmdNode.Source) { $nodeExe = $cmdNode.Source }
+}
+if (-not $nodeExe) {
+  $candidates = @(
+    'C:\App\nodejs\node.exe',
+    'C:\Program Files\nodejs\node.exe',
+    'C:\Program Files (x86)\nodejs\node.exe',
+    'D:\Program Files\nodejs\node.exe',
+    'D:\nodejs\node.exe'
+  )
+  foreach ($cand in $candidates) {
     if (Test-Path -LiteralPath $cand) { $nodeExe = $cand; break }
   }
 }
 if (-not $nodeExe) {
-  throw '未找到 node.exe，请先安装 Node.js 18+。'
+  throw '未找到 node.exe，请先安装 Node.js 18+（或先启动墨笺再运行本脚本）。'
 }
 
 Write-Host "使用 Node 可执行文件: $nodeExe"

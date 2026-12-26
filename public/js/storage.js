@@ -210,6 +210,7 @@ export class LocalStore {
       bookDailyStats: {},  // { "YYYY-MM-DD": { [bookId]: net delta } }
       dirty: { books: {}, volumes: {}, entries: {}, beams: {} },
       lastPullSeq: 0,
+      lastServerStoreId: '',
       lastSyncAt: null,
       lastBackupAt: null,
       lastBookId: null,
@@ -237,6 +238,7 @@ export class LocalStore {
       this.state.bookDailyStats = meta.bookDailyStats || {};
       this.state.dirty = { books: {}, volumes: {}, entries: {}, beams: {}, ...(meta.dirty || {}) };
       this.state.lastPullSeq = meta.lastPullSeq || 0;
+      this.state.lastServerStoreId = String(meta.lastServerStoreId || '');
       this.state.lastSyncAt = meta.lastSyncAt || null;
       this.state.lastBackupAt = meta.lastBackupAt || null;
       this.state.lastBookId = meta.lastBookId || null;
@@ -461,6 +463,7 @@ export class LocalStore {
       bookDailyStats: this.state.bookDailyStats,
       dirty: this.state.dirty,
       lastPullSeq: this.state.lastPullSeq,
+      lastServerStoreId: this.state.lastServerStoreId || '',
       lastSyncAt: this.state.lastSyncAt,
       lastBackupAt: this.state.lastBackupAt,
       lastBookId: this.state.lastBookId,
@@ -569,6 +572,52 @@ export class LocalStore {
 
   dirtyCount() {
     return Object.values(this.state.dirty).reduce((acc, m) => acc + Object.keys(m).length, 0);
+  }
+
+  // Reset sync cursor when switching servers, re-pairing, or detecting a different server storeId / globalSeq rollback
+  resetSyncCursorForNewStore(newStoreId = '') {
+    this.state.lastPullSeq = 0;
+    this.state.lastServerStoreId = String(newStoreId || '');
+    for (const colName of ['books', 'volumes', 'entries', 'beams']) {
+      const col = this.state[colName] || {};
+      if (!this.state.dirty[colName]) this.state.dirty[colName] = {};
+      for (const [id, item] of Object.entries(col)) {
+        if (!item || typeof item !== 'object') continue;
+        item.serverSeq = 0;
+        item.baseSeq = 0;
+        if (!item.purged) {
+          this.state.dirty[colName][id] = true;
+          this.pendingWrites[colName].add(id);
+        }
+      }
+    }
+    this.pendingWrites.meta = true;
+  }
+
+  // Manual full resync against the same store (keeps serverSeq intact so genuine conflicts still spawn conflict copies)
+  markAllForFullResync() {
+    this.state.lastPullSeq = 0;
+    for (const colName of ['books', 'volumes', 'entries', 'beams']) {
+      const col = this.state[colName] || {};
+      if (!this.state.dirty[colName]) this.state.dirty[colName] = {};
+      for (const [id, item] of Object.entries(col)) {
+        if (!item || typeof item !== 'object' || item.purged) continue;
+        this.state.dirty[colName][id] = true;
+        this.pendingWrites[colName].add(id);
+      }
+    }
+    this.pendingWrites.meta = true;
+  }
+
+  // Distinguish missing parent record (!book) from explicitly deleted/purged parent book
+  isOrphanEntry(e) {
+    return Boolean(e && !e.purged && !e.deletedAt && e.bookId && !this.state.books[e.bookId]);
+  }
+
+  listOrphanEntries() {
+    return Object.values(this.state.entries)
+      .filter((e) => this.isOrphanEntry(e))
+      .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
   }
 
   // --- Books ---
@@ -917,7 +966,8 @@ export class LocalStore {
     if (!e || e.purged || e.deletedAt) return false;
     if (e.bookId) {
       const b = this.state.books[e.bookId];
-      if (!b || b.deletedAt || b.purged) return false;
+      // Explicitly deleted/purged parent hides entry; completely missing parent record stays visible for recovery!
+      if (b && (b.deletedAt || b.purged)) return false;
     }
     return true;
   }

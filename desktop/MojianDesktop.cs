@@ -135,6 +135,47 @@ namespace MoJianDesktop
             return fallback;
         }
 
+        private static string UpdateLogPath
+        {
+            get { return Path.Combine(Path.GetTempPath(), "mojian-update.log"); }
+        }
+
+        private static void LogUpdate(string msg)
+        {
+            try
+            {
+                string line = "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "] [launcher] " + msg + Environment.NewLine;
+                File.AppendAllText(UpdateLogPath, line, new UTF8Encoding(false));
+            }
+            catch { /* never fail on logging */ }
+        }
+
+        private static string ReadConfiguredMirrorUrl(Dictionary<string, object> statusDict)
+        {
+            string mirror = GetDictStr(statusDict, "updateMirrorUrl", "").Trim().TrimEnd('/');
+            if (string.IsNullOrEmpty(mirror))
+            {
+                try
+                {
+                    string cfgPath = Path.Combine(_appDir, "data", "config.json");
+                    if (File.Exists(cfgPath))
+                    {
+                        var cfg = Json.Deserialize<Dictionary<string, object>>(File.ReadAllText(cfgPath, Encoding.UTF8));
+                        mirror = GetDictStr(cfg, "updateMirrorUrl", "").Trim().TrimEnd('/');
+                    }
+                }
+                catch { /* optional */ }
+            }
+            if (string.IsNullOrEmpty(mirror)) return "";
+            try
+            {
+                var u = new Uri(mirror);
+                if (!string.Equals(u.Scheme, "https", StringComparison.OrdinalIgnoreCase)) return "";
+                return mirror;
+            }
+            catch { return ""; }
+        }
+
         private static void WatchIncomingBeams()
         {
             while (!_exiting)
@@ -184,8 +225,13 @@ namespace MoJianDesktop
                                         int parsedP;
                                         if (int.TryParse(Convert.ToString(pObj), out parsedP) && parsedP > 0) port = parsedP;
                                     }
-                                    TriggerBreakawayUpdaterAndExit(scriptPath, zipPath, sha, port);
-                                    return;
+                                    bool cleanupZip = true;
+                                    object czObj;
+                                    if (pu.TryGetValue("cleanupZip", out czObj) && czObj is bool) cleanupZip = (bool)czObj;
+                                    if (TriggerBreakawayUpdaterAndExit(scriptPath, zipPath, sha, port, cleanupZip))
+                                    {
+                                        return;
+                                    }
                                 }
                             }
                         }
@@ -328,7 +374,28 @@ namespace MoJianDesktop
             {
                 try
                 {
-                    string raw = HttpGet(BaseUrl + "/api/check-update?force=1", 9000);
+                    Dictionary<string, object> statusDict = null;
+                    try
+                    {
+                        string stRaw = HttpGet(BaseUrl + "/api/desktop-status", 2000);
+                        if (!string.IsNullOrEmpty(stRaw)) statusDict = Json.Deserialize<Dictionary<string, object>>(stRaw);
+                    }
+                    catch { /* fallback to config.json */ }
+
+                    string mirrorUrl = ReadConfiguredMirrorUrl(statusDict);
+                    string mirrorHost = "";
+                    if (!string.IsNullOrEmpty(mirrorUrl))
+                    {
+                        try { mirrorHost = new Uri(mirrorUrl).Host.ToLowerInvariant(); } catch { mirrorUrl = ""; }
+                    }
+
+                    string checkUrl = BaseUrl + "/api/check-update?force=1";
+                    if (!string.IsNullOrEmpty(mirrorUrl))
+                    {
+                        checkUrl += "&mirror=" + Uri.EscapeDataString(mirrorUrl);
+                    }
+                    LogUpdate("Tray CheckDesktopUpdate start: " + checkUrl);
+                    string raw = HttpGet(checkUrl, 12000);
                     var dict = Json.Deserialize<Dictionary<string, object>>(raw);
                     object huObj;
                     bool hasUpdate = dict != null && dict.TryGetValue("hasUpdate", out huObj) && huObj is bool && (bool)huObj;
@@ -369,16 +436,24 @@ namespace MoJianDesktop
                             Process.Start(new ProcessStartInfo(htmlUrl) { UseShellExecute = true });
                             return;
                         }
+                        bool hasSha64 = System.Text.RegularExpressions.Regex.IsMatch(winSha ?? "", "^[a-fA-F0-9]{64}$");
+                        bool useMirror = !string.IsNullOrEmpty(mirrorHost) && hasSha64;
+                        if (!string.IsNullOrEmpty(mirrorHost) && !hasSha64)
+                        {
+                            LogUpdate("Mirror configured (" + mirrorHost + ") but sha256 missing; refusing insecure mirror auto-update.");
+                        }
                         ShowTip("正在准备自动更新", "正在后台下载并校验 v" + latest + " 更新包…");
                         var reqBody = new Dictionary<string, object>
                         {
                             { "url", winUrl },
                             { "version", latest },
                             { "sha256", winSha },
-                            { "allowMirror", false },
+                            { "allowMirror", useMirror },
+                            { "mirrorHost", useMirror ? mirrorHost : "" },
                         };
                         try
                         {
+                            LogUpdate("POST /api/apply-desktop-update v" + latest + " allowMirror=" + useMirror + " url=" + winUrl);
                             string applyRaw = HttpPostJson(BaseUrl + "/api/apply-desktop-update", Json.Serialize(reqBody), 130000);
                             var applyDict = Json.Deserialize<Dictionary<string, object>>(applyRaw);
                             object okObj;
@@ -386,16 +461,19 @@ namespace MoJianDesktop
                             if (!ok)
                             {
                                 string err = GetDictStr(applyDict, "error", "未知错误");
+                                LogUpdate("apply-desktop-update returned error: " + err);
                                 ShowTip("自动更新未成功", err + "，已打开下载页。");
                                 Process.Start(new ProcessStartInfo(htmlUrl) { UseShellExecute = true });
                             }
                             else
                             {
+                                LogUpdate("apply-desktop-update ok; waiting for breakaway trigger.");
                                 ShowTip("校验通过，正在重启更新", "墨笺将自动退出并在几秒后重启到 v" + latest + "。");
                             }
                         }
                         catch (Exception ex)
                         {
+                            LogUpdate("apply-desktop-update exception: " + ex.Message);
                             ShowTip("自动更新失败", ex.Message + "，正在打开下载页…");
                             Process.Start(new ProcessStartInfo(htmlUrl) { UseShellExecute = true });
                         }
@@ -403,6 +481,7 @@ namespace MoJianDesktop
                 }
                 catch (Exception ex)
                 {
+                    LogUpdate("CheckDesktopUpdate exception: " + ex.Message);
                     ShowTip("检查更新失败", ex.Message);
                 }
             }) { IsBackground = true }.Start();
@@ -504,8 +583,10 @@ namespace MoJianDesktop
             out PROCESS_INFORMATION lpProcessInformation
         );
 
-        private static bool LaunchBreakawayProcess(string exePath, string args, string workDir)
+        private static bool LaunchBreakawayProcess(string exePath, string args, string workDir, out int win32Error, out string fallbackError)
         {
+            win32Error = 0;
+            fallbackError = "";
             try
             {
                 var si = new STARTUPINFO();
@@ -520,8 +601,14 @@ namespace MoJianDesktop
                     CloseHandle(pi.hProcess);
                     return true;
                 }
+                win32Error = Marshal.GetLastWin32Error();
+                LogUpdate("CreateProcess breakaway failed, Win32Error=" + win32Error);
             }
-            catch { /* fall back below */ }
+            catch (Exception ex)
+            {
+                win32Error = Marshal.GetLastWin32Error();
+                LogUpdate("CreateProcess breakaway exception: " + ex.Message + " Win32Error=" + win32Error);
+            }
             try
             {
                 Process.Start(new ProcessStartInfo
@@ -531,12 +618,18 @@ namespace MoJianDesktop
                     WorkingDirectory = workDir,
                     UseShellExecute = true,
                 });
+                LogUpdate("Fallback Process.Start succeeded.");
                 return true;
             }
-            catch { return false; }
+            catch (Exception ex)
+            {
+                fallbackError = ex.Message;
+                LogUpdate("Fallback Process.Start failed: " + ex.Message);
+                return false;
+            }
         }
 
-        private static void TriggerBreakawayUpdaterAndExit(string scriptPath, string zipPath, string sha256, int port)
+        private static bool TriggerBreakawayUpdaterAndExit(string scriptPath, string zipPath, string sha256, int port, bool cleanupZip)
         {
             int selfPid = Process.GetCurrentProcess().Id;
             string psArgs = "-NoProfile -ExecutionPolicy Bypass -File \"" + scriptPath + "\""
@@ -544,9 +637,28 @@ namespace MoJianDesktop
                 + " -Port " + port
                 + " -WaitPid " + selfPid;
             if (!string.IsNullOrEmpty(sha256)) psArgs += " -ExpectedSha256 \"" + sha256 + "\"";
+            if (cleanupZip) psArgs += " -CleanupZip";
             string psExe = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
             if (!File.Exists(psExe)) psExe = "powershell.exe";
-            LaunchBreakawayProcess(psExe, psArgs, _appDir);
+            LogUpdate("Launching updater: " + psExe + " " + psArgs);
+            int win32Err;
+            string fbErr;
+            bool launched = LaunchBreakawayProcess(psExe, psArgs, _appDir, out win32Err, out fbErr);
+            if (!launched)
+            {
+                string msg = "未能启动桌面更新脚本 更新桌面端.ps1。\n"
+                    + "Win32 错误码: " + win32Err + "\n"
+                    + (string.IsNullOrEmpty(fbErr) ? "" : ("回退启动错误: " + fbErr + "\n"))
+                    + "日志文件: " + UpdateLogPath + "\n\n当前程序未退出，你的稿件不受影响。";
+                LogUpdate("ABORT exit because updater launch failed.");
+                try
+                {
+                    MessageBox.Show(msg, "墨笺 · 更新启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+                catch { ShowTip("更新启动失败", "请查看日志：" + UpdateLogPath); }
+                return false;
+            }
+            LogUpdate("Updater launched successfully; exiting launcher.");
             _exiting = true;
             try
             {
@@ -554,6 +666,7 @@ namespace MoJianDesktop
                 Environment.Exit(0);
             }
             catch { Application.Exit(); }
+            return true;
         }
 
         [StructLayout(LayoutKind.Sequential)]

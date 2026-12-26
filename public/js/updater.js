@@ -6,7 +6,7 @@ const GITHUB_LATEST_API = 'https://api.github.com/repos/Moiradimension/mojian/re
 const GITHUB_META_URL = 'https://raw.githubusercontent.com/Moiradimension/mojian/main/release.json';
 const GITHUB_RELEASES_URL = 'https://github.com/Moiradimension/mojian/releases/latest';
 const CHECK_INTERVAL_MS = 12 * 3600 * 1000;
-export const FALLBACK_APP_VERSION = '2.0.2';
+export const FALLBACK_APP_VERSION = '2.0.3';
 
 function normalizeLanBase(raw) {
   const s = String(raw || '').trim().replace(/\/+$/, '');
@@ -261,7 +261,8 @@ export function openUpdateDialog(info, { store, toast }) {
   `;
 
   let footerHtml;
-  const isLoopbackDesktop = !apk && (globalThis.location.hostname === '127.0.0.1' || globalThis.location.hostname === 'localhost');
+  const host = String(globalThis.location?.hostname || '').toLowerCase();
+  const isLoopbackDesktop = !apk && (host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1');
   const canAutoDesktopUpdate = isLoopbackDesktop && Boolean(info.winAsset?.url);
   if (canNativeInstall) {
     footerHtml = `<button type="button" class="btn-secondary" id="updSkipBtn" style="margin-inline-end:auto;">忽略此版</button>
@@ -292,10 +293,51 @@ export function openUpdateDialog(info, { store, toast }) {
         const fill = $('#updProgFill', form);
         const txt = $('#updProgText', form);
         b.disabled = true;
-        b.textContent = '下载校验中…';
+        b.textContent = '准备下载…';
         if (wrap) wrap.hidden = false;
-        if (fill) fill.style.width = '30%';
-        if (txt) txt.textContent = `正在下载并校验 v${info.latestVersion} Windows 更新包…`;
+        if (fill) fill.style.width = '2%';
+        if (txt) txt.textContent = `正在连接并下载 v${info.latestVersion} Windows 更新包…`;
+
+        // Poll real streaming download progress from /api/desktop-update-progress
+        let progStop = false;
+        const progTimer = setInterval(async () => {
+          if (progStop) return;
+          try {
+            const pr = await fetch('/api/desktop-update-progress', { cache: 'no-store', signal: AbortSignal.timeout(1500) });
+            if (!pr.ok) return;
+            const pj = await pr.json().catch(() => null);
+            if (!pj?.ok || progStop) return;
+            if (pj.phase === 'downloading') {
+              const pct = Math.max(2, Math.min(99, Number(pj.percent || 0)));
+              if (fill) fill.style.width = `${pct}%`;
+              if (txt) txt.textContent = pj.message || `正在下载 ${pct}%…`;
+              b.textContent = `下载中 ${pct}%`;
+            } else if (pj.phase === 'verifying') {
+              if (fill) fill.style.width = '99%';
+              if (txt) txt.textContent = pj.message || '正在校验 SHA-256 完整性…';
+              b.textContent = '校验中…';
+            } else if (pj.phase === 'launching') {
+              if (fill) fill.style.width = '100%';
+              if (txt) txt.textContent = pj.message || '正在启动更新脚本并重启…';
+              b.textContent = '正在重启更新…';
+            }
+          } catch { /* server may already be restarting */ }
+        }, 250);
+
+        const classifyUpdateErr = (errorType, message) => {
+          const msg = String(message || '自动更新失败');
+          if (errorType === 'sha256' || /sha-?256|校验不匹配/i.test(msg)) {
+            return `SHA-256 完整性校验未通过，已中止更新以保护本机文件。详情：${msg}`;
+          }
+          if (errorType === 'launch' || /更新桌面端\.ps1|启动/i.test(msg)) {
+            return `更新脚本启动失败（请查看日志 %TEMP%\\mojian-update.log）。详情：${msg}`;
+          }
+          if (errorType === 'network' || /超时|timeout|proxy|代理|connect|econn|fetch/i.test(msg)) {
+            return `网络超时或代理异常：${msg}（可在「设置 → 更新加速镜像前缀」填写 HTTPS 镜像或改用手动下载）`;
+          }
+          return msg;
+        };
+
         try {
           const resp = await fetch('/api/apply-desktop-update', {
             method: 'POST',
@@ -309,8 +351,14 @@ export function openUpdateDialog(info, { store, toast }) {
             }),
           });
           const j = await resp.json().catch(() => ({}));
-          if (!resp.ok || !j.ok) throw new Error(j.error || `更新失败 (HTTP ${resp.status})`);
-          if (fill) fill.style.width = '85%';
+          if (!resp.ok || !j.ok) {
+            const errObj = new Error(classifyUpdateErr(j.errorType, j.error || `更新失败 (HTTP ${resp.status})`));
+            errObj.classified = true;
+            throw errObj;
+          }
+          progStop = true;
+          clearInterval(progTimer);
+          if (fill) fill.style.width = '100%';
           if (txt) txt.textContent = j.message || `已校验通过，正在自动重启更新到 v${info.latestVersion}…`;
           b.textContent = '正在重启更新…';
           toast(`正在自动更新到 v${info.latestVersion}，请稍候…`, 6000);
@@ -330,19 +378,22 @@ export function openUpdateDialog(info, { store, toast }) {
                 }
               }
             } catch { /* server restarting */ }
-            if (tries >= 45) {
+            if (tries >= 50) {
               clearInterval(poll);
               b.disabled = false;
               b.textContent = '重新检测';
-              if (txt) txt.textContent = '等待重启超时，请检查弹出的 PowerShell 更新窗口或手动重启 墨笺.exe。';
+              if (txt) txt.textContent = '等待重启超时：请查看 PowerShell 更新窗口与日志 %TEMP%\\mojian-update.log，或手动重启 墨笺.exe。';
             }
           }, 1200);
         } catch (err) {
+          progStop = true;
+          clearInterval(progTimer);
           b.disabled = false;
           b.textContent = '重试自动更新';
           if (fill) fill.style.width = '0%';
-          if (txt) txt.textContent = err.message || '自动更新失败，请点「手动下载 Windows 包」。';
-          toast(err.message || '自动更新失败');
+          const shown = err.classified ? err.message : classifyUpdateErr('', err.message);
+          if (txt) txt.textContent = shown;
+          toast(shown, 6000);
         }
       });
       $('#updCacheLanBtn', form)?.addEventListener('click', async (ev) => {

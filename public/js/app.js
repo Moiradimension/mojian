@@ -636,6 +636,11 @@ function installPlatformFallbacks() {
           !isPriv && parsedSrv.protocol === 'http:'
         );
         if (!ok) return;
+        const prevSrv = String(store.settings.syncServerUrl || '').trim().replace(/\/+$/, '');
+        const prevTok = String(store.settings.syncToken || '');
+        if (srv !== prevSrv || tok !== prevTok) {
+          store.resetSyncCursorForNewStore('');
+        }
         store.updateSettings({ syncServerUrl: srv, syncToken: tok });
         await store.flush();
         await sync.fetchInfo();

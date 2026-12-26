@@ -45,6 +45,35 @@ export class SyncEngine {
     this._sseFailCount = 0;
     this._lastAutoRediscoverAt = 0;
     this.lastDiscoverDiag = null;
+    this.lastMissingParents = { books: [], volumes: [] };
+    this._reuploadTriedParents = new Set();
+    this.lastResyncSummary = null;
+  }
+
+  _normalizeServerUrl(raw) {
+    const clean = String(raw || '').trim().replace(/\/+$/, '');
+    if (!clean) return '';
+    return /^https?:\/\//i.test(clean) ? clean : `http://${clean}`;
+  }
+
+  _maybeHandleServerStoreSwitch(serverStoreId, serverGlobalSeq) {
+    const prevStoreId = String(this.store.state.lastServerStoreId || '');
+    const prevPullSeq = Number(this.store.state.lastPullSeq || 0);
+    const nextStoreId = String(serverStoreId || '');
+    const hasGlobalSeq = serverGlobalSeq !== undefined && serverGlobalSeq !== null;
+    const nextGlobalSeq = Number(serverGlobalSeq || 0);
+    const storeChanged = Boolean(nextStoreId && prevStoreId && nextStoreId !== prevStoreId);
+    const seqRegressed = hasGlobalSeq && prevPullSeq > 0 && nextGlobalSeq < prevPullSeq;
+    if (storeChanged || seqRegressed) {
+      this.store.resetSyncCursorForNewStore(nextStoreId);
+      this._reuploadTriedParents.clear();
+      return true;
+    }
+    if (nextStoreId && !prevStoreId) {
+      this.store.state.lastServerStoreId = nextStoreId;
+      this.store.queuePersist('meta');
+    }
+    return false;
   }
 
   get baseUrl() {
@@ -72,7 +101,13 @@ export class SyncEngine {
     const params = new URLSearchParams(location.search);
     const pairToken = params.get('pair');
     if (!pairToken) return false;
-    this.store.updateSettings({ syncToken: pairToken.trim() });
+    const nextTok = pairToken.trim();
+    const prevTok = String(this.store.settings.syncToken || '');
+    if (nextTok && nextTok !== prevTok) {
+      this.store.resetSyncCursorForNewStore('');
+      this._reuploadTriedParents.clear();
+    }
+    this.store.updateSettings({ syncToken: nextTok });
     await this.store.flush();
     params.delete('pair');
     const cleanSearch = params.toString();
@@ -99,10 +134,11 @@ export class SyncEngine {
       if (!data.authed) {
         this.lastError = '';
         this.setStatus('needs-pair', '需要配对码');
-        return { ok: true, authed: false, isLocal: this.isLocal };
+        return { ok: true, authed: false, isLocal: this.isLocal, storeId: data.storeId || '' };
       }
+      const storeSwitched = this._maybeHandleServerStoreSwitch(data.storeId, data.globalSeq);
       this.lastError = '';
-      return { ok: true, authed: true, isLocal: this.isLocal, globalSeq: data.globalSeq };
+      return { ok: true, authed: true, isLocal: this.isLocal, globalSeq: data.globalSeq, storeId: data.storeId || '', storeSwitched };
     } catch (err) {
       this.lastError = describeFetchError(err, this.baseUrl);
       this.setStatus('offline', '离线·本地已存');
@@ -112,10 +148,10 @@ export class SyncEngine {
   }
 
   async pairWithPin(pin, serverUrlOverride = '') {
+    const prevUrl = this._normalizeServerUrl(this.baseUrl);
+    const prevTok = String(this.store.settings.syncToken || '');
     if (serverUrlOverride) {
-      const normalized = /^https?:\/\//i.test(serverUrlOverride.trim())
-        ? serverUrlOverride.trim().replace(/\/+$/, '')
-        : `http://${serverUrlOverride.trim().replace(/\/+$/, '')}`;
+      const normalized = this._normalizeServerUrl(serverUrlOverride);
       this.store.updateSettings({ syncServerUrl: normalized });
     }
     if (!this.baseUrl) throw new Error('请先填写电脑端同步地址（例如 http://192.168.1.100:3780）');
@@ -133,7 +169,13 @@ export class SyncEngine {
     if (!resp.ok || !data.ok) {
       throw new Error(data.error || '配对失败');
     }
-    this.store.updateSettings({ syncToken: data.token });
+    const nextUrl = this._normalizeServerUrl(this.baseUrl);
+    const nextTok = String(data.token || '');
+    if (nextUrl !== prevUrl || nextTok !== prevTok) {
+      this.store.resetSyncCursorForNewStore('');
+      this._reuploadTriedParents.clear();
+    }
+    this.store.updateSettings({ syncToken: nextTok });
     await this.store.flush();
     await this.fetchInfo();
     this.connectEvents();
@@ -186,7 +228,7 @@ export class SyncEngine {
     return data;
   }
 
-  discoverLanServers({ timeoutMs = 15000 } = {}) {
+  discoverLanServers({ timeoutMs = 20000 } = {}) {
     return new Promise((resolve) => {
       if (!globalThis.AndroidBridge?.discoverLanServers && !globalThis.AndroidBridge?.discoverLanServersEx) {
         this.lastDiscoverDiag = { vpnActive: false, scannedSubnets: [], diag: '' };
@@ -355,7 +397,12 @@ export class SyncEngine {
     return changed;
   }
 
-  async syncNow({ manual = false } = {}) {
+  async forceFullResync() {
+    this._reuploadTriedParents.clear();
+    return this.syncNow({ manual: true, fullResync: true });
+  }
+
+  async syncNow({ manual = false, fullResync = false } = {}) {
     if (this.debouncedTimer) {
       clearTimeout(this.debouncedTimer);
       this.debouncedTimer = null;
@@ -369,169 +416,269 @@ export class SyncEngine {
       return { ok: true, queued: true };
     }
 
+    if (manual) this._reuploadTriedParents.clear();
+    if (fullResync) this.store.markAllForFullResync();
+
     this.syncing = true;
-    this.setStatus('syncing', '同步中…');
+    this.setStatus('syncing', fullResync ? '全量核对中…' : '同步中…');
+
+    const MAX_BATCH = 80;
+    const MAX_PASSES = 25;
+    const pushedIds = new Set();
+    const pulledIds = new Set();
+    let allConflicts = [];
+    let anyPulledChanged = false;
+    let storeSwitchedAny = false;
+    let lastMissing = { books: [], volumes: [] };
+    let hasMorePending = false;
 
     try {
-      // Chunk large dirty sets (max 80 entities per POST) to guarantee payload stays far under 25 MB cap
-      const MAX_BATCH = 80;
-      const changes = { books: [], volumes: [], entries: [], beams: [] };
-      const sentIds = {};
-      let batchCount = 0;
-      let hasMoreDirty = false;
+      for (let pass = 0; pass < MAX_PASSES; pass++) {
+        const changes = { books: [], volumes: [], entries: [], beams: [] };
+        const sentIds = {};
+        let batchCount = 0;
+        let hasMoreDirty = false;
 
-      for (const colName of ['books', 'volumes', 'entries', 'beams']) {
-        const dirtyMap = this.store.state.dirty[colName] || {};
-        const ids = Object.keys(dirtyMap);
-        sentIds[colName] = new Map();
-        for (const id of ids) {
-          const item = this.store.state[colName][id];
-          if (!item) { delete dirtyMap[id]; continue; }
-          if (batchCount >= MAX_BATCH) {
-            hasMoreDirty = true;
-            break;
-          }
-          sentIds[colName].set(id, item.rev || 1);
-          changes[colName].push({ ...item, baseSeq: item.serverSeq || item.baseSeq || 0 });
-          batchCount++;
-        }
-      }
-
-      const resp = await fetchWithTimeout(`${this.baseUrl}/api/sync`, {
-        method: 'POST',
-        headers: this.headers(),
-        body: JSON.stringify({
-          deviceId: this.store.settings.deviceId,
-          deviceLabel: this.store.settings.deviceName || '设备',
-          lastPullSeq: this.store.state.lastPullSeq || 0,
-          changes,
-          dailyStats: this.store.state.dailyStats,
-          hourlyStats: this.store.state.hourlyStats,
-          bookDailyStats: this.store.state.bookDailyStats,
-        }),
-      }, 15000);
-
-      if (resp.status === 401) {
-        this.setStatus('needs-pair', '需要配对码');
-        this.onUpdate?.({ type: 'needs-pair' });
-        return { ok: false, needsPair: true };
-      }
-      if (!resp.ok) {
-        const errData = await resp.json().catch(() => ({}));
-        throw new Error(errData.error || `HTTP ${resp.status}`);
-      }
-
-      const data = await resp.json();
-      let pulledChanged = false;
-
-      // 1) Acknowledge applied items (FIXED NEW-04: never advance baseSeq/serverSeq on rejected/conflict ack while rev changed in-flight!)
-      for (const colName of ['books', 'volumes', 'entries', 'beams']) {
-        for (const ack of data.applied?.[colName] || []) {
-          const cur = this.store.state[colName][ack.id];
-          const sentRev = sentIds[colName]?.get(ack.id);
-          const accepted = ack.accepted !== false && !ack.conflictCopy;
-          if (cur) {
-            const unchangedInFlight = sentRev !== undefined && (cur.rev || 1) === sentRev;
-            if (accepted || unchangedInFlight) {
-              cur.serverSeq = Math.max(cur.serverSeq || 0, ack.serverSeq || 0);
-              cur.baseSeq = cur.serverSeq;
+        for (const colName of ['books', 'volumes', 'entries', 'beams']) {
+          const dirtyMap = this.store.state.dirty[colName] || {};
+          const ids = Object.keys(dirtyMap);
+          sentIds[colName] = new Map();
+          for (const id of ids) {
+            const item = this.store.state[colName][id];
+            if (!item) { delete dirtyMap[id]; continue; }
+            if (batchCount >= MAX_BATCH) {
+              hasMoreDirty = true;
+              break;
             }
-            if (unchangedInFlight) {
-              delete this.store.state.dirty[colName][ack.id];
+            sentIds[colName].set(id, item.rev || 1);
+            changes[colName].push({ ...item, baseSeq: item.serverSeq || item.baseSeq || 0 });
+            batchCount++;
+          }
+        }
+
+        const prevStoreId = String(this.store.state.lastServerStoreId || '');
+        const prevPullSeq = Number(this.store.state.lastPullSeq || 0);
+
+        const resp = await fetchWithTimeout(`${this.baseUrl}/api/sync`, {
+          method: 'POST',
+          headers: this.headers(),
+          body: JSON.stringify({
+            deviceId: this.store.settings.deviceId,
+            deviceLabel: this.store.settings.deviceName || '设备',
+            lastPullSeq: prevPullSeq,
+            changes,
+            dailyStats: this.store.state.dailyStats,
+            hourlyStats: this.store.state.hourlyStats,
+            bookDailyStats: this.store.state.bookDailyStats,
+          }),
+        }, 15000);
+
+        if (resp.status === 401) {
+          this.setStatus('needs-pair', '需要配对码');
+          this.onUpdate?.({ type: 'needs-pair' });
+          return { ok: false, needsPair: true };
+        }
+        if (!resp.ok) {
+          const errData = await resp.json().catch(() => ({}));
+          throw new Error(errData.error || `HTTP ${resp.status}`);
+        }
+
+        const data = await resp.json();
+
+        // Detect switched server storeId or regressed globalSeq BEFORE advancing cursor or applying stale acks!
+        const nextStoreId = String(data.storeId || '');
+        const storeChanged = Boolean(nextStoreId && prevStoreId && nextStoreId !== prevStoreId);
+        const seqRegressed = Number(data.globalSeq || 0) < prevPullSeq;
+        if ((storeChanged || seqRegressed) && pass < 2) {
+          storeSwitchedAny = true;
+          this.store.resetSyncCursorForNewStore(nextStoreId);
+          this._reuploadTriedParents.clear();
+          continue; // Immediately re-sync everything cleanly with lastPullSeq=0 and baseSeq=0!
+        }
+
+        let pulledChanged = false;
+
+        // 1) Acknowledge applied items (FIXED NEW-04: never advance baseSeq/serverSeq on rejected/conflict ack while rev changed in-flight!)
+        for (const colName of ['books', 'volumes', 'entries', 'beams']) {
+          for (const ack of data.applied?.[colName] || []) {
+            const cur = this.store.state[colName][ack.id];
+            const sentRev = sentIds[colName]?.get(ack.id);
+            const accepted = ack.accepted !== false && !ack.conflictCopy;
+            if (accepted) pushedIds.add(`${colName}:${ack.id}`);
+            if (cur) {
+              const unchangedInFlight = sentRev !== undefined && (cur.rev || 1) === sentRev;
+              if (accepted || unchangedInFlight) {
+                cur.serverSeq = Math.max(cur.serverSeq || 0, ack.serverSeq || 0);
+                cur.baseSeq = cur.serverSeq;
+              }
+              if (unchangedInFlight) {
+                delete this.store.state.dirty[colName][ack.id];
+              }
+              this.store.queuePersist(colName, ack.id);
             }
-            this.store.queuePersist(colName, ack.id);
-          }
-          if (ack.conflictCopy && colName === 'entries') {
-            this.store.state.entries[ack.conflictCopy.id] = {
-              ...ack.conflictCopy,
-              baseSeq: ack.conflictCopy.serverSeq || 0,
-            };
-            this.store.queuePersist('entries', ack.conflictCopy.id);
-            pulledChanged = true;
-          }
-        }
-      }
-
-      // 2) Merge pulled remote updates (never clobber locally dirty edits unless remote purged!)
-      for (const colName of ['books', 'volumes', 'entries', 'beams']) {
-        for (const remote of data.pulled?.[colName] || []) {
-          const local = this.store.state[colName][remote.id];
-          const isLocalDirty = Boolean(this.store.state.dirty[colName]?.[remote.id]);
-          if (isLocalDirty && local && !remote.purged) {
-            continue;
-          }
-          if (!local || (remote.serverSeq || 0) >= (local.serverSeq || 0)) {
-            this.store.state[colName][remote.id] = {
-              ...remote,
-              baseSeq: remote.serverSeq || 0,
-              ...(colName === 'entries' && !remote.purged ? { wordCount: countNovelWords(remote.content) } : {}),
-            };
-            delete this.store.state.dirty[colName][remote.id];
-            this.store.queuePersist(colName, remote.id);
-            pulledChanged = true;
-            if (remote.purged && colName === 'entries') this.store.deleteSnapshotsForKey(remote.id);
-            if (remote.purged && colName === 'books') this.store.deleteSnapshotsForKey(`booksnap:${remote.id}`);
-          }
-        }
-      }
-
-      // 2b) Cascade purge locally for any purged books so zero ghost chapters remain
-      const deadBooks = new Set(Object.values(this.store.state.books).filter((b) => b && b.purged).map((b) => b.id));
-      if (deadBooks.size) {
-        for (const colName of ['volumes', 'entries']) {
-          for (const item of Object.values(this.store.state[colName])) {
-            if (item && !item.purged && item.bookId && deadBooks.has(item.bookId)) {
-              this.store.state[colName][item.id] = { id: item.id, purged: true, deletedAt: item.deletedAt || Date.now(), updatedAt: Date.now(), serverSeq: item.serverSeq || 0, rev: (item.rev || 1) + 1 };
-              delete this.store.state.dirty[colName][item.id];
-              this.store.queuePersist(colName, item.id);
-              if (colName === 'entries') this.store.deleteSnapshotsForKey(item.id);
+            if (ack.conflictCopy && colName === 'entries') {
+              this.store.state.entries[ack.conflictCopy.id] = {
+                ...ack.conflictCopy,
+                baseSeq: ack.conflictCopy.serverSeq || 0,
+              };
+              this.store.queuePersist('entries', ack.conflictCopy.id);
+              pulledIds.add(`entries:${ack.conflictCopy.id}`);
               pulledChanged = true;
             }
           }
         }
-      }
 
-      // 3) Merge stats
-      if (data.dailyStats && typeof data.dailyStats === 'object') {
-        for (const [day, val] of Object.entries(data.dailyStats)) {
-          const cur = this.store.state.dailyStats[day] || { words: 0, netWords: 0, grossWords: 0, goal: this.store.settings.dailyGoal || 2000 };
-          const maxW = Math.max(Number(cur.netWords ?? cur.words ?? 0), Number(val?.netWords ?? val?.words ?? 0));
-          const maxG = Math.max(Number(cur.grossWords || 0), Number(val?.grossWords || 0));
-          if (maxW !== cur.words || maxG !== cur.grossWords) {
-            this.store.state.dailyStats[day] = { words: maxW, netWords: maxW, grossWords: maxG, goal: Number(val?.goal || cur.goal || 2000), updatedAt: Date.now() };
-            pulledChanged = true;
+        // 2) Merge pulled remote updates (never clobber locally dirty edits unless remote purged,
+        //    and never let a fresh server's untouched seed resurrect a locally purged tombstone!)
+        for (const colName of ['books', 'volumes', 'entries', 'beams']) {
+          for (const remote of data.pulled?.[colName] || []) {
+            const local = this.store.state[colName][remote.id];
+            const isLocalDirty = Boolean(this.store.state.dirty[colName]?.[remote.id]);
+            if (isLocalDirty && local && !remote.purged) {
+              continue;
+            }
+            if (local?.purged && !remote.purged && remote.deviceId === 'seed') {
+              continue;
+            }
+            if (!local || (remote.serverSeq || 0) >= (local.serverSeq || 0)) {
+              const isNewOrChanged = !local || remote.serverSeq !== local.serverSeq || Boolean(remote.purged) !== Boolean(local.purged);
+              this.store.state[colName][remote.id] = {
+                ...remote,
+                baseSeq: remote.serverSeq || 0,
+                ...(colName === 'entries' && !remote.purged ? { wordCount: countNovelWords(remote.content) } : {}),
+              };
+              delete this.store.state.dirty[colName][remote.id];
+              this.store.queuePersist(colName, remote.id);
+              if (isNewOrChanged) pulledIds.add(`${colName}:${remote.id}`);
+              pulledChanged = true;
+              if (remote.purged && colName === 'entries') this.store.deleteSnapshotsForKey(remote.id);
+              if (remote.purged && colName === 'books') this.store.deleteSnapshotsForKey(`booksnap:${remote.id}`);
+            }
           }
         }
+
+        // 2b) Cascade purge locally for any purged books so zero ghost chapters remain
+        const deadBooks = new Set(Object.values(this.store.state.books).filter((b) => b && b.purged).map((b) => b.id));
+        if (deadBooks.size) {
+          for (const colName of ['volumes', 'entries']) {
+            for (const item of Object.values(this.store.state[colName])) {
+              if (item && !item.purged && item.bookId && deadBooks.has(item.bookId)) {
+                this.store.state[colName][item.id] = { id: item.id, purged: true, deletedAt: item.deletedAt || Date.now(), updatedAt: Date.now(), serverSeq: item.serverSeq || 0, rev: (item.rev || 1) + 1 };
+                delete this.store.state.dirty[colName][item.id];
+                this.store.queuePersist(colName, item.id);
+                if (colName === 'entries') this.store.deleteSnapshotsForKey(item.id);
+                pulledChanged = true;
+              }
+            }
+          }
+        }
+
+        // 2c) Auto-reupload missing parent books/volumes reported by server (loop-guarded by _reuploadTriedParents)
+        const mp = data.missingParents || { books: [], volumes: [] };
+        lastMissing = {
+          books: Array.isArray(mp.books) ? mp.books : [],
+          volumes: Array.isArray(mp.volumes) ? mp.volumes : [],
+        };
+        this.lastMissingParents = lastMissing;
+        let queuedMissing = false;
+        for (const bid of lastMissing.books) {
+          const k = `b:${bid}`;
+          if (this._reuploadTriedParents.has(k)) continue;
+          const b = this.store.state.books[bid];
+          if (b && !b.purged) {
+            this.store.markDirty('books', bid);
+            this._reuploadTriedParents.add(k);
+            queuedMissing = true;
+          }
+        }
+        for (const vid of lastMissing.volumes) {
+          const k = `v:${vid}`;
+          if (this._reuploadTriedParents.has(k)) continue;
+          const v = this.store.state.volumes[vid];
+          if (v && !v.purged) {
+            this.store.markDirty('volumes', vid);
+            this._reuploadTriedParents.add(k);
+            queuedMissing = true;
+          }
+        }
+
+        // 3) Merge stats
+        if (data.dailyStats && typeof data.dailyStats === 'object') {
+          for (const [day, val] of Object.entries(data.dailyStats)) {
+            const cur = this.store.state.dailyStats[day] || { words: 0, netWords: 0, grossWords: 0, goal: this.store.settings.dailyGoal || 2000 };
+            const maxW = Math.max(Number(cur.netWords ?? cur.words ?? 0), Number(val?.netWords ?? val?.words ?? 0));
+            const maxG = Math.max(Number(cur.grossWords || 0), Number(val?.grossWords || 0));
+            if (maxW !== cur.words || maxG !== cur.grossWords) {
+              this.store.state.dailyStats[day] = { words: maxW, netWords: maxW, grossWords: maxG, goal: Number(val?.goal || cur.goal || 2000), updatedAt: Date.now() };
+              pulledChanged = true;
+            }
+          }
+        }
+
+        if (this.store.mergeHourlyStats?.(data.hourlyStats)) pulledChanged = true;
+        if (this.store.mergeBookDailyStats?.(data.bookDailyStats)) pulledChanged = true;
+
+        if (nextStoreId) this.store.state.lastServerStoreId = nextStoreId;
+        this.store.state.lastPullSeq = Math.max(this.store.state.lastPullSeq || 0, Number(data.globalSeq || 0));
+        this.store.state.lastSyncAt = Date.now();
+        this.store.queuePersist('meta');
+
+        if (pulledChanged) anyPulledChanged = true;
+        if (Array.isArray(data.conflicts) && data.conflicts.length > 0) {
+          allConflicts = [...data.conflicts, ...allConflicts];
+        }
+
+        hasMorePending = hasMoreDirty || queuedMissing;
+        if (hasMorePending && pass + 1 < MAX_PASSES && (queuedMissing || fullResync || storeSwitchedAny || manual)) {
+          continue;
+        }
+        break;
       }
 
-      if (this.store.mergeHourlyStats?.(data.hourlyStats)) pulledChanged = true;
-      if (this.store.mergeBookDailyStats?.(data.bookDailyStats)) pulledChanged = true;
-
-      this.store.state.lastPullSeq = Math.max(this.store.state.lastPullSeq || 0, Number(data.globalSeq || 0));
-      this.store.state.lastSyncAt = Date.now();
-      this.store.queuePersist('meta');
       await this.store.flush();
 
       // 4) Lazy sync referenced cover media attachments in background
-      if (await this.syncReferencedMedia()) pulledChanged = true;
+      if (await this.syncReferencedMedia()) anyPulledChanged = true;
 
-      const conflicts = data.conflicts || [];
-      if (conflicts.length > 0) {
-        this.lastConflicts = [...conflicts, ...this.lastConflicts].slice(0, 10);
-        this.setStatus('conflict', `已保留 ${conflicts.length} 处冲突副本`);
-        this.onUpdate?.({ type: 'conflicts', conflicts });
-      } else if (hasMoreDirty || this.store.hasDirty()) {
+      const missingParentsCount = (lastMissing.books?.length || 0) + (lastMissing.volumes?.length || 0);
+      this.lastResyncSummary = {
+        pushed: pushedIds.size,
+        pulled: pulledIds.size,
+        conflicts: allConflicts.length,
+        missingParents: missingParentsCount,
+        storeSwitched: storeSwitchedAny,
+        fullResync: Boolean(fullResync || storeSwitchedAny),
+        at: Date.now(),
+      };
+
+      if (allConflicts.length > 0) {
+        this.lastConflicts = [...allConflicts, ...this.lastConflicts].slice(0, 10);
+        this.setStatus('conflict', `已保留 ${allConflicts.length} 处冲突副本`);
+        this.onUpdate?.({ type: 'conflicts', conflicts: allConflicts });
+      } else if (hasMorePending || this.store.hasDirty()) {
         this.setStatus('pending', '待同步…');
         this.syncAgain = true;
+      } else if (missingParentsCount > 0) {
+        this.lastError = '';
+        this.setStatus('synced', `已同步（缺父 ${missingParentsCount} 项）`);
       } else {
         this.lastError = '';
         this.setStatus('synced', '已同步');
       }
 
-      if (pulledChanged || manual) {
-        this.onUpdate?.({ type: 'data-changed', pulledChanged, conflicts });
+      if (anyPulledChanged || manual) {
+        this.onUpdate?.({ type: 'data-changed', pulledChanged: anyPulledChanged, conflicts: allConflicts, missingParents: lastMissing });
       }
-      return { ok: true, pulledChanged, conflicts };
+      return {
+        ok: true,
+        pushed: pushedIds.size,
+        pulled: pulledIds.size,
+        pulledChanged: anyPulledChanged,
+        conflicts: allConflicts,
+        missingParents: lastMissing,
+        missingParentsCount,
+        storeSwitched: storeSwitchedAny,
+      };
     } catch (err) {
       this.lastError = describeFetchError(err, this.baseUrl);
       this.setStatus('offline', '离线·本地已存');
@@ -542,7 +689,7 @@ export class SyncEngine {
           const reconnected = await this.tryAutoRediscoverAndReconnect();
           if (reconnected) {
             this.syncing = false;
-            return await this.syncNow({ manual: false });
+            return await this.syncNow({ manual: false, fullResync });
           }
         } finally {
           this._inAutoRetry = false;

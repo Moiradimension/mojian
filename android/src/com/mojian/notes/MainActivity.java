@@ -13,6 +13,8 @@ import android.graphics.Color;
 import android.hardware.biometrics.BiometricManager;
 import android.hardware.biometrics.BiometricPrompt;
 import android.net.ConnectivityManager;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.Uri;
@@ -992,6 +994,49 @@ public class MainActivity extends Activity {
             return false;
         }
 
+        private Map<String, Network> getLanNetworksByPrefix(List<Network> lanNetworksOut) {
+            Map<String, Network> byPrefix = new LinkedHashMap<>();
+            try {
+                ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm == null) return byPrefix;
+                Network[] nets = cm.getAllNetworks();
+                if (nets == null) return byPrefix;
+                for (Network net : nets) {
+                    NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                    if (caps == null) continue;
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue;
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) continue;
+                    boolean isLanTransport = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                            || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET);
+                    if (!isLanTransport && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        isLanTransport = caps.hasTransport(NetworkCapabilities.TRANSPORT_USB);
+                    }
+                    LinkProperties lp = cm.getLinkProperties(net);
+                    if (lp != null) {
+                        for (LinkAddress la : lp.getLinkAddresses()) {
+                            InetAddress a = la.getAddress();
+                            if (a instanceof Inet4Address && !a.isLoopbackAddress()) {
+                                String ip = a.getHostAddress();
+                                if (isPrivateLanHost(ip)) {
+                                    String[] oct = ip.split("\\.");
+                                    if (oct.length == 4) {
+                                        String pfx = oct[0] + "." + oct[1] + "." + oct[2] + ".";
+                                        byPrefix.put(pfx, net);
+                                        isLanTransport = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (isLanTransport && !lanNetworksOut.contains(net)) {
+                        lanNetworksOut.add(net);
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+            return byPrefix;
+        }
+
         private void discoverLanServersInternal(String reqId, String hintJson, boolean wrappedResult) {
             new Thread(() -> {
                 String lastHost = "";
@@ -1031,6 +1076,8 @@ public class MainActivity extends Activity {
                 Set<String> otherPrefixes = new LinkedHashSet<>();
                 Set<String> selfIps = new LinkedHashSet<>();
                 boolean vpnActive = isVpnTransportActive();
+                List<Network> lanNetworks = new ArrayList<>();
+                Map<String, Network> subnetNetworks = getLanNetworksByPrefix(lanNetworks);
 
                 try {
                     Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
@@ -1046,7 +1093,8 @@ public class MainActivity extends Activity {
                         boolean isHotspot = nLower.startsWith("ap") || nLower.startsWith("swlan")
                                 || nLower.startsWith("softap") || nLower.startsWith("rndis")
                                 || nLower.startsWith("ncm") || nLower.startsWith("usb")
-                                || nLower.startsWith("bt-pan");
+                                || nLower.startsWith("bt-pan")
+                                || nLower.startsWith("wlan1") || nLower.startsWith("wlan2");
                         boolean isWifiOrEth = !isHotspot && (nLower.startsWith("wlan") || nLower.startsWith("eth"));
                         for (InterfaceAddress ia : nif.getInterfaceAddresses()) {
                             InetAddress addr = ia.getAddress();
@@ -1171,8 +1219,11 @@ public class MainActivity extends Activity {
 
                     // Fast probe on last saved IP across priority ports BEFORE full subnet scan
                     if (!lastHost.isEmpty()) {
+                        Network lastNet = null;
+                        String[] loct = lastHost.split("\\.");
+                        if (loct.length == 4) lastNet = subnetNetworks.get(loct[0] + "." + loct[1] + "." + loct[2] + ".");
                         for (int p : priorityPorts) {
-                            if (probeHttpPing(lastHost, p, foundByUrl)) break;
+                            if (probeHttpPing(lastHost, p, foundByUrl, lastNet)) break;
                         }
                     }
 
@@ -1182,22 +1233,25 @@ public class MainActivity extends Activity {
                     for (String p : otherPrefixes) if (!orderedPrefixes.contains(p)) orderedPrefixes.add(p);
 
                     int scannedCount = 0;
+                    int maxSubnets = Math.min(orderedPrefixes.size(), 6);
+                    long perSubnetBudgetMs = maxSubnets > 2 ? 3200 : 4500;
                     for (String pfx : orderedPrefixes) {
-                        if (!foundByUrl.isEmpty() || ++scannedCount > 2) break;
+                        if (!foundByUrl.isEmpty() || ++scannedCount > maxSubnets) break;
                         scannedSubnets.add(pfx + "0/24");
+                        final Network boundNet = subnetNetworks.get(pfx);
 
                         // Priority probe gateway .1 across all priority ports
                         String gwIp = pfx + "1";
                         if (!selfIps.contains(gwIp)) {
                             for (int p : priorityPorts) {
-                                if (probeHttpPing(gwIp, p, foundByUrl)) break;
+                                if (probeHttpPing(gwIp, p, foundByUrl, boundNet)) break;
                             }
                         }
                         if (!foundByUrl.isEmpty()) break;
 
                         ExecutorService pool = Executors.newFixedThreadPool(28);
                         AtomicInteger nextHost = new AtomicInteger(2);
-                        long deadline = System.currentTimeMillis() + 4500;
+                        long deadline = System.currentTimeMillis() + perSubnetBudgetMs;
                         final String curPfx = pfx;
                         final String skipLast = lastHost;
                         final List<Integer> curBulkPorts = new ArrayList<>(bulkPorts);
@@ -1209,14 +1263,14 @@ public class MainActivity extends Activity {
                                     String ip = curPfx + h;
                                     if (selfIps.contains(ip) || ip.equals(skipLast)) continue;
                                     for (int p : curBulkPorts) {
-                                        if (probeHttpPing(ip, p, foundByUrl)) break;
+                                        if (probeHttpPing(ip, p, foundByUrl, boundNet)) break;
                                     }
                                 }
                             });
                         }
                         pool.shutdown();
                         try {
-                            pool.awaitTermination(4700, TimeUnit.MILLISECONDS);
+                            pool.awaitTermination(perSubnetBudgetMs + 250, TimeUnit.MILLISECONDS);
                         } catch (InterruptedException ignored) {
                         }
                         pool.shutdownNow();
@@ -1280,11 +1334,20 @@ public class MainActivity extends Activity {
             }
         }
 
-        private boolean probeHttpPing(String ip, int port, Map<String, String> foundByUrl) {
+        private boolean probeHttpPing(String ip, int port, Map<String, String> foundByUrl, Network boundNet) {
             HttpURLConnection conn = null;
             try {
                 String candUrl = "http://" + ip + ":" + port;
-                conn = (HttpURLConnection) new URL(candUrl + "/api/ping").openConnection();
+                URL url = new URL(candUrl + "/api/ping");
+                if (boundNet != null) {
+                    try {
+                        conn = (HttpURLConnection) boundNet.openConnection(url);
+                    } catch (Exception ignored) {
+                        conn = (HttpURLConnection) url.openConnection();
+                    }
+                } else {
+                    conn = (HttpURLConnection) url.openConnection();
+                }
                 conn.setInstanceFollowRedirects(false);
                 conn.setConnectTimeout(550);
                 conn.setReadTimeout(700);
@@ -1359,7 +1422,7 @@ public class MainActivity extends Activity {
                 long code = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P ? pi.getLongVersionCode() : pi.versionCode;
                 return "{\"version\":" + jsQuote(pi.versionName) + ",\"versionCode\":" + code + "}";
             } catch (Exception e) {
-                return "{\"version\":\"2.0.2\",\"versionCode\":33}";
+                return "{\"version\":\"2.0.3\",\"versionCode\":34}";
             }
         }
 

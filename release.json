@@ -1,19 +1,19 @@
 {
-  "version": "2.0.2",
-  "versionCode": 33,
-  "publishedAt": "2026-12-26T11:15:00Z",
-  "htmlUrl": "https://github.com/Moiradimension/mojian/releases/tag/v2.0.2",
-  "notes": "墨笺 v2.0.2：全场景热点直连同步与桌面端一键自动更新版本。新增接口绑定定向广播、热点优先扫描与 VPN 状态检测提示、Windows 移动热点网卡自动识别、SSE 指数退避自动重连、桌面端应用内与托盘一键自动更新（含脱离进程安全替换、SHA-256 校验与自动回滚）、双端互通 WebDAV 加密格式及 `放行防火墙.ps1` 辅助脚本。",
+  "version": "2.0.3",
+  "versionCode": 34,
+  "publishedAt": "2026-12-26T11:36:00Z",
+  "htmlUrl": "https://github.com/Moiradimension/mojian/releases/tag/v2.0.3",
+  "notes": "墨笺 v2.0.3：跨库安全同步、找回章节保护与增强型桌面端一键更新版本。新增服务端书库唯一标识 `storeId` 与自动全量核对重同步、缺失父书章节自动补传与书架「未关联作品的找回章节」恢复区、磁盘镜像 `_未归属待恢复/` 目录、热点 `wlan1`/`wlan2` 与局域网网络绑定探测、`放行防火墙.ps1` 自动定位运行中 Node 路径，以及支持系统代理、实时流式进度、日志留档、文件锁重试与重启健康检查回滚的 Windows 桌面端一键自动更新。",
   "apkAsset": {
-    "name": "mojian-v2.0.2.apk",
-    "url": "https://github.com/Moiradimension/mojian/releases/download/v2.0.2/mojian-v2.0.2.apk",
-    "size": 5549208,
-    "sha256": "5adb528a628c122994258ff0db422880df2d88101872d3d7f58a164fbd7488c4"
+    "name": "mojian-v2.0.3.apk",
+    "url": "https://github.com/Moiradimension/mojian/releases/download/v2.0.3/mojian-v2.0.3.apk",
+    "size": 5553304,
+    "sha256": "bf4953dfc7f8b242a72eccb7c5de67a8bf0a00a7fd501323bd9a72de69f8a985"
   },
   "winAsset": {
-    "name": "mojian-windows-v2.0.2.zip",
-    "url": "https://github.com/Moiradimension/mojian/releases/download/v2.0.2/mojian-windows-v2.0.2.zip",
-    "size": 5594851,
-    "sha256": "1575b5b02a1fbafdda106a17710164b5a0799b5dc03916dd617714cf05d5534f"
+    "name": "mojian-windows-v2.0.3.zip",
+    "url": "https://github.com/Moiradimension/mojian/releases/download/v2.0.3/mojian-windows-v2.0.3.zip",
+    "size": 5607978,
+    "sha256": "e8a6206a73e902d62132efd9d140d54e3f0cb1a58855614a41ef68e5889551ee"
   }
 }

@@ -1,11 +1,13 @@
 import http from 'node:http';
+import https from 'node:https';
+import tls from 'node:tls';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import dgram from 'node:dgram';
 import zlib from 'node:zlib';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -203,6 +205,10 @@ function loadConfig() {
     cfg.webdav.e2eeKey = '';
     changed = true;
   }
+  if (cfg.updateMirrorUrl === undefined) {
+    cfg.updateMirrorUrl = '';
+    changed = true;
+  }
   if (changed) atomicWrite(CONFIG_PATH, JSON.stringify(cfg, null, 2));
   return cfg;
 }
@@ -244,6 +250,7 @@ function deleteEntrySnapshotsFile(entryId) {
 function defaultStore() {
   return {
     schemaVersion: 1,
+    storeId: randomId(),
     globalSeq: 0,
     seeded: false,
     books: {},
@@ -252,8 +259,8 @@ function defaultStore() {
     beams: {},
     snapshots: {},
     dailyStats: {},
-  hourlyStats: {},
-  bookDailyStats: {},
+    hourlyStats: {},
+    bookDailyStats: {},
     devices: {},
     lastWebdavSyncAt: null,
     lastWebdavStatus: null,
@@ -261,9 +268,15 @@ function defaultStore() {
 }
 
 const config = loadConfig();
-let store = { ...defaultStore(), ...readJson(STORE_PATH, {}) };
+const rawLoadedStore = readJson(STORE_PATH, null);
+const needsStoreIdMigration = Boolean(rawLoadedStore && typeof rawLoadedStore === 'object' && (!rawLoadedStore.storeId || typeof rawLoadedStore.storeId !== 'string'));
+let store = { ...defaultStore(), ...(rawLoadedStore && typeof rawLoadedStore === 'object' ? rawLoadedStore : {}) };
+if (!store.storeId || typeof store.storeId !== 'string') store.storeId = randomId();
 for (const key of ['books', 'volumes', 'entries', 'beams', 'dailyStats', 'hourlyStats', 'bookDailyStats', 'devices']) {
   if (!store[key] || typeof store[key] !== 'object') store[key] = {};
+}
+if (needsStoreIdMigration) {
+  atomicWrite(STORE_PATH, JSON.stringify(store));
 }
 
 // Per-entry snapshot file helpers (keeps store.json tiny & fast even at 2M words!)
@@ -446,6 +459,7 @@ function seedIfEmpty() {
     id: 'beam-demo-1',
     text: '欢迎使用「墨笺」快传板：手机和电脑在同一 Wi-Fi 下扫码配对后，在这里发一句台词、链接或段落，另一端立刻就能看到并一键复制。',
     deviceLabel: '墨笺提示',
+    deviceId: 'seed',
     createdAt: now,
     updatedAt: now,
     deletedAt: null,
@@ -519,18 +533,27 @@ function syncMirrorToDisk() {
       let relPath;
       if (entry.bookId) {
         const book = store.books[entry.bookId];
-        // Never dump chapters/settings belonging to a deleted or purged book into 灵感速记/!
-        if (!book || book.deletedAt || book.purged) continue;
-        const bookTitle = sanitizeFilename(book.title, '未命名作品');
-        const vol = entry.volumeId ? store.volumes[entry.volumeId] : null;
-        const volTitle = vol && !vol.deletedAt && !vol.purged
-          ? sanitizeFilename(vol.title, kindFolderName[entry.kind] || '未分卷')
-          : kindFolderName[entry.kind] || '未分卷';
-        const groupKey = `${entry.bookId}::${vol && !vol.deletedAt && !vol.purged ? vol.id : entry.kind}`;
-        const idx = (volCounters.get(groupKey) || 0) + 1;
-        volCounters.set(groupKey, idx);
-        const fname = `${pad3(idx)}_${sanitizeFilename(entry.title, '无标题')}.txt`;
-        relPath = path.join(bookTitle, volTitle, fname);
+        // Explicitly deleted or purged book: never mirror its chapters
+        if (book && (book.deletedAt || book.purged)) continue;
+        if (!book) {
+          // Parent book record is completely missing — mirror to _未归属待恢复/ so chapters are never silently swallowed
+          const orphanKey = '__orphan_missing_parent__';
+          const idx = (volCounters.get(orphanKey) || 0) + 1;
+          volCounters.set(orphanKey, idx);
+          const fname = `${pad3(idx)}_${sanitizeFilename(entry.title, '找回章节')}.txt`;
+          relPath = path.join('_未归属待恢复', fname);
+        } else {
+          const bookTitle = sanitizeFilename(book.title, '未命名作品');
+          const vol = entry.volumeId ? store.volumes[entry.volumeId] : null;
+          const volTitle = vol && !vol.deletedAt && !vol.purged
+            ? sanitizeFilename(vol.title, kindFolderName[entry.kind] || '未分卷')
+            : kindFolderName[entry.kind] || '未分卷';
+          const groupKey = `${entry.bookId}::${vol && !vol.deletedAt && !vol.purged ? vol.id : entry.kind}`;
+          const idx = (volCounters.get(groupKey) || 0) + 1;
+          volCounters.set(groupKey, idx);
+          const fname = `${pad3(idx)}_${sanitizeFilename(entry.title, '无标题')}.txt`;
+          relPath = path.join(bookTitle, volTitle, fname);
+        }
       } else {
         const key = '__ideas__';
         const idx = (volCounters.get(key) || 0) + 1;
@@ -860,9 +883,10 @@ function mergeEntityCollection(collectionName, incomingList, deviceId, deviceLab
       continue;
     }
 
-    // Explicit permanent delete (purge) wins when based on latest rev, already in trash, parent book dead, or non-entry with valid baseSeq
+    // Explicit permanent delete (purge) wins when based on latest rev, already in trash, parent book dead, or untouched seed record
     const parentBookDead = collectionName === 'entries' && cur.bookId && (!store.books[cur.bookId] || store.books[cur.bookId].purged || store.books[cur.bookId].deletedAt);
-    if (cleaned.purged && (baseSeq >= (cur.serverSeq || 0) || cur.deletedAt || parentBookDead)) {
+    const untouchedSeed = cur.deviceId === 'seed' && !cur.deletedAt;
+    if (cleaned.purged && (baseSeq >= (cur.serverSeq || 0) || cur.deletedAt || parentBookDead || untouchedSeed)) {
       const seq = ++store.globalSeq;
       const tombstone = { id: cur.id, purged: true, deletedAt: cleaned.deletedAt || cur.deletedAt || Date.now(), updatedAt: Date.now(), serverSeq: seq, rev: (cur.rev || 1) + 1 };
       col[cur.id] = tombstone;
@@ -1180,6 +1204,25 @@ function handleSync(payload) {
     );
   }
 
+  // Detect live entries/volumes whose referenced parent book/volume record is completely missing
+  const missingBooks = new Set();
+  const missingVolumes = new Set();
+  for (const v of Object.values(store.volumes || {})) {
+    if (v && !v.purged && !v.deletedAt && v.bookId && !store.books[v.bookId]) {
+      missingBooks.add(v.bookId);
+    }
+  }
+  for (const e of Object.values(store.entries || {})) {
+    if (e && !e.purged && !e.deletedAt) {
+      if (e.bookId && !store.books[e.bookId]) missingBooks.add(e.bookId);
+      if (e.volumeId && !store.volumes[e.volumeId]) missingVolumes.add(e.volumeId);
+    }
+  }
+  const missingParents = {
+    books: Array.from(missingBooks),
+    volumes: Array.from(missingVolumes),
+  };
+
   if (anyChanged) {
     scheduleSave();
     scheduleMirror();
@@ -1194,11 +1237,13 @@ function handleSync(payload) {
 
   return {
     ok: true,
+    storeId: store.storeId,
     globalSeq: store.globalSeq,
     serverTime: Date.now(),
     applied,
     pulled,
     conflicts,
+    missingParents,
     dailyStats: store.dailyStats,
     hourlyStats: store.hourlyStats,
     bookDailyStats: store.bookDailyStats,
@@ -1511,6 +1556,176 @@ if (cascadePurgedBooks()) {
 }
 
 let pendingDesktopUpdate = null;
+let desktopUpdateState = {
+  phase: 'idle', // idle | downloading | verifying | launching | error
+  version: '',
+  percent: 0,
+  received: 0,
+  total: 0,
+  proxy: '',
+  errorType: '', // '' | network | sha256 | validation | launch
+  message: '',
+  updatedAt: 0,
+};
+
+function setDesktopUpdateState(patch) {
+  desktopUpdateState = { ...desktopUpdateState, ...patch, updatedAt: Date.now() };
+  broadcastEvent('desktop-update-progress', desktopUpdateState);
+}
+
+function normalizeProxyUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (/^https?:\/\//i.test(s)) return s;
+  if (/^[a-z0-9.-]+:\d+$/i.test(s)) return `http://${s}`;
+  return '';
+}
+
+function resolveSystemProxy() {
+  for (const k of ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy']) {
+    const v = normalizeProxyUrl(process.env[k]);
+    if (v) return v;
+  }
+  if (process.platform === 'win32') {
+    try {
+      const enOut = execFileSync('reg.exe', [
+        'query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings', '/v', 'ProxyEnable',
+      ], { encoding: 'utf8', timeout: 1500, windowsHide: true });
+      if (/ProxyEnable\s+REG_DWORD\s+0x1\b/i.test(enOut)) {
+        const srvOut = execFileSync('reg.exe', [
+          'query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings', '/v', 'ProxyServer',
+        ], { encoding: 'utf8', timeout: 1500, windowsHide: true });
+        const m = srvOut.match(/ProxyServer\s+REG_SZ\s+(.+)/i);
+        if (m) {
+          const val = m[1].trim();
+          const httpsPart = val.match(/(?:^|;)https=([^;]+)/i);
+          const httpPart = val.match(/(?:^|;)http=([^;]+)/i);
+          const chosen = httpsPart ? httpsPart[1] : (httpPart ? httpPart[1] : val.split(';')[0]);
+          const norm = normalizeProxyUrl(chosen);
+          if (norm) return norm;
+        }
+      }
+    } catch { /* registry proxy optional */ }
+  }
+  return '';
+}
+
+function downloadStreamOnce(targetUrl, { proxyUrl = '', timeoutMs = 120000, onProgress = null } = {}) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(targetUrl);
+    if (u.protocol !== 'https:') {
+      return reject(Object.assign(new Error('更新地址必须使用 https://'), { errorType: 'validation' }));
+    }
+    let settled = false;
+    const fail = (err, errorType = 'network') => {
+      if (settled) return;
+      settled = true;
+      reject(Object.assign(err instanceof Error ? err : new Error(String(err)), { errorType: err?.errorType || errorType }));
+    };
+    const handleResponse = (resp) => {
+      const code = Number(resp.statusCode || 0);
+      if ([301, 302, 303, 307, 308].includes(code)) {
+        const loc = resp.headers?.location || '';
+        resp.resume();
+        if (settled) return;
+        settled = true;
+        return resolve({ redirect: loc ? new URL(loc, targetUrl).toString() : '' });
+      }
+      if (code < 200 || code >= 300) {
+        resp.resume();
+        return fail(new Error(`下载失败 HTTP ${code}`), 'network');
+      }
+      const total = Number(resp.headers?.['content-length'] || 0);
+      const chunks = [];
+      let received = 0;
+      let lastEmit = 0;
+      const hash = crypto.createHash('sha256');
+      resp.on('data', (chunk) => {
+        chunks.push(chunk);
+        hash.update(chunk);
+        received += chunk.length;
+        const now = Date.now();
+        if (onProgress && (now - lastEmit >= 120 || (total > 0 && received >= total))) {
+          lastEmit = now;
+          const pct = total > 0 ? Math.min(99, Math.floor((received * 100) / total)) : 0;
+          onProgress({ received, total, percent: pct });
+        }
+      });
+      resp.on('end', () => {
+        if (settled) return;
+        settled = true;
+        resolve({ buffer: Buffer.concat(chunks), sha256: hash.digest('hex'), total: total || received });
+      });
+      resp.on('error', (err) => fail(err, 'network'));
+    };
+
+    if (proxyUrl) {
+      let pu;
+      try { pu = new URL(proxyUrl); } catch { pu = null; }
+      if (pu && (pu.protocol === 'http:' || pu.protocol === 'https:')) {
+        const targetPort = Number(u.port || 443);
+        const proxyMod = pu.protocol === 'https:' ? https : http;
+        const connectReq = proxyMod.request({
+          host: pu.hostname,
+          port: Number(pu.port || (pu.protocol === 'https:' ? 443 : 80)),
+          method: 'CONNECT',
+          path: `${u.hostname}:${targetPort}`,
+          timeout: Math.min(20000, timeoutMs),
+        });
+        connectReq.on('timeout', () => {
+          connectReq.destroy();
+          fail(new Error(`连接代理超时（${proxyUrl}）`), 'network');
+        });
+        connectReq.on('error', (err) => fail(new Error(`代理连接失败（${proxyUrl}）：${err.message}`), 'network'));
+        connectReq.on('connect', (cRes, socket) => {
+          if (cRes.statusCode !== 200) {
+            socket.destroy();
+            return fail(new Error(`代理拒绝 CONNECT（HTTP ${cRes.statusCode}）`), 'network');
+          }
+          const tlsSock = tls.connect({ socket, servername: u.hostname });
+          tlsSock.on('error', (err) => fail(err, 'network'));
+          const getReq = https.request({
+            hostname: u.hostname,
+            port: targetPort,
+            path: u.pathname + u.search,
+            method: 'GET',
+            createConnection: () => tlsSock,
+            headers: { 'User-Agent': `Mojian-Desktop/${APP_VERSION}`, Host: u.host },
+            timeout: timeoutMs,
+          }, handleResponse);
+          getReq.on('timeout', () => { getReq.destroy(); fail(new Error('下载超时'), 'network'); });
+          getReq.on('error', (err) => fail(err, 'network'));
+          getReq.end();
+        });
+        connectReq.end();
+        return;
+      }
+    }
+
+    const req = https.get(targetUrl, {
+      headers: { 'User-Agent': `Mojian-Desktop/${APP_VERSION}` },
+      timeout: timeoutMs,
+    }, handleResponse);
+    req.on('timeout', () => { req.destroy(); fail(new Error('下载超时'), 'network'); });
+    req.on('error', (err) => fail(err, 'network'));
+  });
+}
+
+async function downloadTrustedUpdateZip(initialUrl, { allowMirror = false, mirrorHost = '', expectedSha = '', onProgress = null, proxyUrl = '' } = {}) {
+  let curUrl = initialUrl;
+  for (let hop = 0; hop <= 6; hop++) {
+    const chk = isTrustedUpdateAssetUrl(curUrl, { allowMirror, mirrorHost, expectedSha });
+    if (!chk.ok) throw Object.assign(new Error(chk.error), { errorType: 'validation' });
+    const res = await downloadStreamOnce(curUrl, { proxyUrl, onProgress });
+    if (res.redirect !== undefined) {
+      if (!res.redirect) throw Object.assign(new Error('下载重定向地址为空'), { errorType: 'network' });
+      curUrl = res.redirect;
+      continue;
+    }
+    return res;
+  }
+  throw Object.assign(new Error('下载重定向次数过多'), { errorType: 'network' });
+}
 
 function isTrustedUpdateAssetUrl(urlStr, { allowMirror = false, mirrorHost = '', expectedSha = '' } = {}) {
   let u;
@@ -1618,7 +1833,32 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // Loopback-only: download & verify Windows portable zip and hand off cleanly to 更新桌面端.ps1
+  // Loopback-only: real-time desktop update download progress
+  if (pathname === '/api/desktop-update-progress' && req.method === 'GET') {
+    if (!isStrictLoopback(req)) return json(403, { ok: false, error: '仅限本机访问' });
+    return json(200, { ok: true, ...desktopUpdateState });
+  }
+
+  // Loopback-only: persist desktop preferences (e.g. updateMirrorUrl) so tray launcher reads the same mirror
+  if (pathname === '/api/desktop-prefs' && req.method === 'POST') {
+    if (!isStrictLoopback(req)) return json(403, { ok: false, error: '仅限本机访问' });
+    try {
+      const body = await readBody(req);
+      if (body.updateMirrorUrl !== undefined) {
+        const val = String(body.updateMirrorUrl || '').trim().replace(/\/+$/, '');
+        if (val && !/^https:\/\/[a-z0-9.-]+/i.test(val)) {
+          return json(400, { ok: false, error: '镜像地址必须以 https:// 开头' });
+        }
+        config.updateMirrorUrl = val;
+        atomicWrite(CONFIG_PATH, JSON.stringify(config, null, 2));
+      }
+      return json(200, { ok: true, updateMirrorUrl: config.updateMirrorUrl || '' });
+    } catch (err) {
+      return json(400, { ok: false, error: err.message });
+    }
+  }
+
+  // Loopback-only: download & verify Windows portable zip with proxy + real streaming progress and hand off cleanly to 更新桌面端.ps1
   if (pathname === '/api/apply-desktop-update' && req.method === 'POST') {
     if (!isStrictLoopback(req)) return json(403, { ok: false, error: '仅限本机访问' });
     try {
@@ -1631,29 +1871,93 @@ const server = http.createServer(async (req, res) => {
       if (compareSemverSimple(APP_VERSION, ver) >= 0) {
         return json(400, { ok: false, error: `拒绝降级或重复安装（当前 v${APP_VERSION}，目标 v${ver}）` });
       }
-      const urlCheck = isTrustedUpdateAssetUrl(urlStr, {
-        allowMirror: body.allowMirror === true,
-        mirrorHost: body.mirrorHost || '',
-        expectedSha,
-      });
+      const allowMirror = body.allowMirror === true;
+      const mirrorHost = String(body.mirrorHost || '').trim();
+      const urlCheck = isTrustedUpdateAssetUrl(urlStr, { allowMirror, mirrorHost, expectedSha });
       if (!urlCheck.ok) return json(400, { ok: false, error: urlCheck.error });
 
-      const resp = await fetch(urlStr, { signal: AbortSignal.timeout(120000) });
-      if (!resp.ok) throw new Error(`下载失败 HTTP ${resp.status}`);
-      const buf = Buffer.from(await resp.arrayBuffer());
-      if (buf.length < 100000 || buf[0] !== 0x50 || buf[1] !== 0x4b || buf[2] !== 0x03 || buf[3] !== 0x04) {
-        throw new Error('更新包格式或大小校验失败');
+      const proxyUrl = resolveSystemProxy();
+      setDesktopUpdateState({
+        phase: 'downloading',
+        version: ver,
+        percent: 0,
+        received: 0,
+        total: 0,
+        proxy: proxyUrl ? new URL(proxyUrl).host : '',
+        errorType: '',
+        message: proxyUrl ? `正在通过系统代理（${new URL(proxyUrl).host}）下载 v${ver}…` : `正在连接并下载 v${ver}…`,
+      });
+
+      let dlRes;
+      try {
+        dlRes = await downloadTrustedUpdateZip(urlStr, {
+          allowMirror,
+          mirrorHost,
+          expectedSha,
+          proxyUrl,
+          onProgress: ({ received, total, percent }) => {
+            setDesktopUpdateState({
+              phase: 'downloading',
+              percent,
+              received,
+              total,
+              message: total > 0
+                ? `正在下载 v${ver}：${percent}%（${(received / 1048576).toFixed(2)} / ${(total / 1048576).toFixed(2)} MB）`
+                : `正在下载 v${ver}：已接收 ${(received / 1048576).toFixed(2)} MB…`,
+            });
+          },
+        });
+      } catch (firstErr) {
+        // If proxy failed, try direct fallback once before returning network error with mirror tip
+        if (proxyUrl && firstErr?.errorType === 'network') {
+          setDesktopUpdateState({
+            phase: 'downloading',
+            message: `代理下载失败，正在尝试直连 v${ver}…`,
+          });
+          dlRes = await downloadTrustedUpdateZip(urlStr, {
+            allowMirror,
+            mirrorHost,
+            expectedSha,
+            proxyUrl: '',
+            onProgress: ({ received, total, percent }) => {
+              setDesktopUpdateState({
+                phase: 'downloading',
+                percent,
+                received,
+                total,
+                proxy: '',
+                message: total > 0
+                  ? `正在直连下载 v${ver}：${percent}%（${(received / 1048576).toFixed(2)} / ${(total / 1048576).toFixed(2)} MB）`
+                  : `正在直连下载 v${ver}：已接收 ${(received / 1048576).toFixed(2)} MB…`,
+              });
+            },
+          });
+        } else {
+          throw firstErr;
+        }
       }
-      const actualSha = sha256HexBuf(buf);
+
+      const buf = dlRes.buffer;
+      setDesktopUpdateState({
+        phase: 'verifying',
+        percent: 100,
+        received: buf.length,
+        total: buf.length,
+        message: '正在校验更新包格式与 SHA-256 完整性…',
+      });
+      if (buf.length < 100000 || buf[0] !== 0x50 || buf[1] !== 0x4b || buf[2] !== 0x03 || buf[3] !== 0x04) {
+        throw Object.assign(new Error('更新包格式或大小校验失败'), { errorType: 'validation' });
+      }
+      const actualSha = dlRes.sha256 || sha256HexBuf(buf);
       if (/^[a-f0-9]{64}$/.test(expectedSha) && actualSha !== expectedSha) {
-        throw new Error('更新包 SHA-256 校验不匹配，已中止更新');
+        throw Object.assign(new Error('更新包 SHA-256 校验不匹配，已中止更新'), { errorType: 'sha256' });
       }
 
       const tmpZip = path.join(os.tmpdir(), `mojian-win-update-${ver}.zip`);
       fs.writeFileSync(tmpZip, buf);
       const scriptPath = path.join(__dirname, '更新桌面端.ps1');
       if (!fs.existsSync(scriptPath)) {
-        throw new Error('找不到 更新桌面端.ps1，请改为手动解压覆盖');
+        throw Object.assign(new Error('找不到 更新桌面端.ps1，请改为手动解压覆盖'), { errorType: 'launch' });
       }
 
       const desktopManaged = process.env.MOJIAN_DESKTOP_MANAGED === '1';
@@ -1666,8 +1970,14 @@ const server = http.createServer(async (req, res) => {
           sha256: actualSha,
           port: PORT,
           scriptPath,
+          cleanupZip: true,
           at: Date.now(),
         };
+        setDesktopUpdateState({
+          phase: 'launching',
+          percent: 100,
+          message: `校验通过，正在通知桌面端退出并重启更新到 v${ver}…`,
+        });
         return json(200, {
           ok: true,
           mode: 'desktop-breakaway',
@@ -1686,6 +1996,7 @@ const server = http.createServer(async (req, res) => {
           '-ZipPath', tmpZip,
           '-Port', String(PORT),
           '-WaitPid', String(process.pid),
+          '-CleanupZip',
         ];
         if (/^[a-f0-9]{64}$/.test(actualSha)) psArgs.push('-ExpectedSha256', actualSha);
         const child = spawn('powershell.exe', psArgs, {
@@ -1694,6 +2005,11 @@ const server = http.createServer(async (req, res) => {
           windowsHide: false,
         });
         child.unref();
+        setDesktopUpdateState({
+          phase: 'launching',
+          percent: 100,
+          message: `已校验 v${ver} 并启动自动更新脚本，即将重启…`,
+        });
         json(200, {
           ok: true,
           mode: 'standalone-script',
@@ -1705,9 +2021,15 @@ const server = http.createServer(async (req, res) => {
         setTimeout(() => gracefulExit(0), 250);
         return;
       }
-      return json(400, { ok: false, error: '自动更新脚本仅适用于 Windows，请下载压缩包手动覆盖' });
+      return json(400, { ok: false, errorType: 'launch', error: '自动更新脚本仅适用于 Windows，请下载压缩包手动覆盖' });
     } catch (err) {
-      return json(502, { ok: false, error: `桌面端自动更新失败：${err.message}` });
+      const errorType = err?.errorType || (/sha-?256/i.test(String(err?.message || '')) ? 'sha256' : 'network');
+      const hint = errorType === 'network' && !err?.noHint
+        ? '（网络超时或代理不可达，可在「设置 → 更新加速镜像前缀」填写 HTTPS 镜像后重试，或点手动下载）'
+        : '';
+      const msg = `桌面端自动更新失败：${err.message}${hint}`;
+      setDesktopUpdateState({ phase: 'error', errorType, message: msg });
+      return json(502, { ok: false, errorType, error: msg });
     }
   }
 
@@ -1778,6 +2100,7 @@ const server = http.createServer(async (req, res) => {
         restored[colName] = nextCol;
       }
       restored.globalSeq = seq;
+      restored.storeId = backupData.storeId || prevStore.storeId || randomId();
       restored.snapshots = {};
       store = restored;
       persistStoreImmediate();
@@ -1808,6 +2131,7 @@ const server = http.createServer(async (req, res) => {
       ok: true,
       app: 'mojian',
       version: APP_VERSION,
+      storeId: store.storeId,
       ...(localClient ? { hostname: os.hostname() } : {}),
       authed,
       isLocal: isStrictLoopback(req),
@@ -1970,6 +2294,7 @@ const server = http.createServer(async (req, res) => {
       latestBeamAt: latestBeam?.createdAt || 0,
       lastEntryId: latestEntry?.id || '',
       lastEntryTitle: latestEntry?.title || '',
+      updateMirrorUrl: config.updateMirrorUrl || '',
       pendingUpdate: pendingDesktopUpdate,
     });
   }
@@ -2037,6 +2362,7 @@ const server = http.createServer(async (req, res) => {
       return json(200, {
         ok: true,
         version: APP_VERSION,
+        storeId: store.storeId,
         hostname: os.hostname(),
         port: PORT,
         discoverPort: DISCOVER_PORT,
@@ -2044,6 +2370,7 @@ const server = http.createServer(async (req, res) => {
         // Expose pairing secrets only to authorized loopback or already-paired user
         pairPin: isStrictLoopback(req) ? config.pairPin : undefined,
         pairToken: isStrictLoopback(req) ? config.pairToken : undefined,
+        updateMirrorUrl: isStrictLoopback(req) ? (config.updateMirrorUrl || '') : undefined,
         mirrorDir: MIRROR_DIR,
         dataDir: DATA_DIR,
         globalSeq: store.globalSeq,

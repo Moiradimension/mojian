@@ -6,7 +6,7 @@ import { extractCharacterAliases } from './proofread.js';
 import { openStatsDialog } from './stats.js';
 import { openUpdateDialog } from './updater.js';
 import { $, $$, isApkMode, pad3, openModal, confirmModal } from './modals.js';
-import { formatRelativeTime, formatNumber, escapeHtml, stripForPreview } from './utils.js';
+import { formatRelativeTime, formatNumber, escapeHtml, stripForPreview, downloadTextFile } from './utils.js';
 
 // Full volume-grouped collapsible desktop sidebar tree (no more 20-chapter truncation!)
 export function renderSidebarTree(ctx) {
@@ -94,6 +94,7 @@ export function renderShelf(ctx) {
   const daysSinceBackup = lastSafeAt ? Math.floor((Date.now() - lastSafeAt) / 86400000) : 0;
   const showBackupHint = isApkMode() && lastSafeAt > 0 && daysSinceBackup >= 7;
   const conflictEntries = Object.values(store.state.entries).filter((e) => store.isEntryVisible(e) && e.conflictOf);
+  const orphanEntries = store.listOrphanEntries ? store.listOrphanEntries() : [];
 
   const isBookMasked = (b) => Boolean(b?.locked && store.settings.appLockHash && !ui.unlockedBooks?.has(b.id));
 
@@ -136,18 +137,44 @@ export function renderShelf(ctx) {
 
   const recentsHtml = recents.map((e) => {
     const b = e.bookId ? store.state.books[e.bookId] : null;
+    const isOrphan = Boolean(e.bookId && !b);
     const masked = b ? isBookMasked(b) : false;
     return `<article class="index-row">
       <button type="button" class="index-row-btn" data-open-entry="${escapeHtml(e.id)}">
         <div class="index-row-top">
-          <div class="index-row-title">${e.conflictOf ? `<span class="index-code conflict">冲突</span>` : ''}${masked ? '🔒 已加锁章节' : escapeHtml(e.title || '无题')}</div>
+          <div class="index-row-title">${e.conflictOf ? `<span class="index-code conflict">冲突</span>` : (isOrphan ? `<span class="index-code conflict">找回</span>` : '')}${masked ? '🔒 已加锁章节' : escapeHtml(e.title || '无题')}</div>
           <span style="font-size:0.74rem;color:var(--ink-muted);flex:none;font-variant-numeric:tabular-nums;">${e.wordCount || 0} 字</span>
         </div>
         <div class="index-row-preview">${masked ? '点击验证密码后查看正文内容…' : escapeHtml(stripForPreview(e.content, 68))}</div>
-        <div class="index-row-meta"><span>${b ? escapeHtml(b.title) : '断片'}</span><span>${formatRelativeTime(e.updatedAt)}</span></div>
+        <div class="index-row-meta"><span>${b ? escapeHtml(b.title) : (isOrphan ? '未关联作品·待恢复' : '断片')}</span><span>${formatRelativeTime(e.updatedAt)}</span></div>
       </button>
     </article>`;
   }).join('');
+
+  const orphansHtml = orphanEntries.length ? `<details class="details-box" id="orphanRecoveryGroup" open style="margin:0 0 0.85rem;border-color:var(--accent);">
+    <summary><span>未关联作品的找回章节（${orphanEntries.length} 篇）</span><span class="mono" style="font-size:0.74rem;color:var(--accent);">待归入</span></summary>
+    <p class="muted-note" style="margin:0.35rem 0 0.55rem;">检测到这些章节引用的作品记录暂时不在本机（常见于更换电脑库或重装同步）。你可以直接打开查看、导出 TXT，或一键归入某部作品。</p>
+    <div class="btn-row" style="margin:0 0 0.55rem;">
+      <button type="button" class="btn-primary" id="orphanAssignAllBtn">${allBooks.length ? '全部归入某作品…' : '新建恢复作品并归入全部'}</button>
+      <button type="button" class="btn-secondary" id="orphanExportAllBtn">全部导出 (.TXT)</button>
+      <button type="button" class="btn-secondary" data-nav="sync">去同步补全</button>
+    </div>
+    <div class="ledger-list">${orphanEntries.map((e) => `<article class="index-row">
+      <button type="button" class="index-row-btn" data-open-entry="${escapeHtml(e.id)}">
+        <div class="index-row-top">
+          <div class="index-row-title"><span class="index-code conflict">找回</span>${escapeHtml(e.title || '无题')}</div>
+          <span style="font-size:0.74rem;color:var(--ink-muted);flex:none;font-variant-numeric:tabular-nums;">${e.wordCount || 0} 字</span>
+        </div>
+        <div class="index-row-preview">${escapeHtml(stripForPreview(e.content, 68))}</div>
+        <div class="index-row-meta"><span>缺失父书 ${escapeHtml(String(e.bookId || '').slice(0, 14))}</span><span>${formatRelativeTime(e.updatedAt)}</span></div>
+      </button>
+      <div class="card-action-row">
+        <button type="button" class="mini-btn" data-open-entry="${escapeHtml(e.id)}">查看</button>
+        <button type="button" class="mini-btn" data-export-orphan="${escapeHtml(e.id)}">导出 .TXT</button>
+        ${allBooks.length ? `<button type="button" class="mini-btn active" data-move-to-book="${escapeHtml(e.id)}">归入作品</button>` : ''}
+      </div>
+    </article>`).join('')}</div>
+  </details>` : '';
 
   container.innerHTML = `
     <header class="page-header">
@@ -168,6 +195,8 @@ export function renderShelf(ctx) {
         ? `<div class="inline-banner" style="margin:0 0 0.75rem;"><span>发现新版本 v${escapeHtml(ui.pendingUpdate.latestVersion)}</span><span style="display:flex;gap:0.4rem;flex:none;"><button type="button" class="mini-btn active" id="shelfUpdateOpenBtn">查看更新</button><button type="button" class="mini-btn" id="shelfUpdateDismissBtn">忽略</button></span></div>`
         : ''}
       ${conflictEntries.length ? `<div class="inline-banner" style="margin:0 0 0.75rem;"><span>有 ${conflictEntries.length} 处同步冲突副本待合并</span><button type="button" class="mini-btn" data-open-entry="${escapeHtml(conflictEntries[0].id)}">去查看</button></div>` : ''}
+      ${orphanEntries.length ? `<div class="inline-banner" style="margin:0 0 0.75rem;border-color:var(--accent);"><span>发现 ${orphanEntries.length} 篇「未关联作品的找回章节」，已为你保留显示，避免丢失</span><button type="button" class="mini-btn active" id="shelfJumpOrphansBtn">立即查看</button></div>` : ''}
+      ${orphansHtml}
       ${showBackupHint ? `<div class="inline-banner" style="margin:0 0 0.9rem;"><span>已 ${daysSinceBackup} 天未同步或备份</span><button type="button" class="mini-btn" data-nav="sync">去同步</button></div>` : ''}
       <section class="today-strip" aria-label="今日写作">
         <div class="today-left">
@@ -236,6 +265,58 @@ export function renderShelf(ctx) {
     store.updateSettings({ skippedUpdateVersion: ui.pendingUpdate.latestVersion });
     toast(`已忽略 v${ui.pendingUpdate.latestVersion}`);
     renderShelf(ctx);
+  });
+  $('#shelfJumpOrphansBtn')?.addEventListener('click', () => {
+    const grp = $('#orphanRecoveryGroup', container);
+    if (grp) { grp.open = true; grp.scrollIntoView({ behavior: 'smooth', block: 'start' }); }
+  });
+  $$('[data-export-orphan]', container).forEach((btn) => btn.addEventListener('click', () => {
+    const ent = store.state.entries[btn.dataset.exportOrphan];
+    if (!ent) return;
+    const fname = `${String(ent.title || '找回章节').replace(/[\\/:*?"<>|]/g, '_')}.txt`;
+    downloadTextFile(fname, `${ent.title ? `${ent.title}\n\n` : ''}${ent.content || ''}`, 'text/plain;charset=utf-8');
+    toast('已导出 .TXT');
+  }));
+  $('#orphanExportAllBtn')?.addEventListener('click', () => {
+    if (!orphanEntries.length) return;
+    const body = orphanEntries.map((e) => `【${e.title || '找回章节'}】\n\n${e.content || ''}`).join('\n\n========\n\n');
+    downloadTextFile(`墨笺找回章节-${new Date().toISOString().slice(0, 10)}.txt`, body, 'text/plain;charset=utf-8');
+    toast(`已导出 ${orphanEntries.length} 篇找回章节`);
+  });
+  $('#orphanAssignAllBtn')?.addEventListener('click', async () => {
+    const curOrphans = store.listOrphanEntries ? store.listOrphanEntries() : [];
+    if (!curOrphans.length) return;
+    const booksNow = store.listBooks();
+    if (!booksNow.length) {
+      const { book, firstVolId } = store.createBook({ title: '找回的章节', subtitle: '自动恢复未关联作品的条目' });
+      curOrphans.forEach((e) => store.updateEntry(e.id, { bookId: book.id, volumeId: e.volumeId && store.state.volumes[e.volumeId] ? e.volumeId : firstVolId }));
+      await store.flush();
+      ctx.getSync?.()?.scheduleSync(300);
+      toast(`已创建《${book.title}》并归入 ${curOrphans.length} 篇章节`);
+      renderShelf(ctx); ctx.renderSidebarTree?.();
+      return;
+    }
+    const initBookId = booksNow[0].id;
+    const volOpts = (bid) => store.listVolumes(bid).map((v) => `<option value="${escapeHtml(v.id)}">${escapeHtml(v.title)}</option>`).join('');
+    openModal({
+      title: `将 ${curOrphans.length} 篇找回章节归入作品`,
+      bodyHtml: `<label for="oaBook" class="field-label" style="margin-top:0;">目标作品</label>
+        <select id="oaBook" class="full-input">${booksNow.map((b) => `<option value="${escapeHtml(b.id)}">${escapeHtml(b.title)}</option>`).join('')}</select>
+        <label for="oaVol" class="field-label">目标分卷</label>
+        <select id="oaVol" class="full-input">${volOpts(initBookId)}</select>`,
+      onMount: (form) => {
+        $('#oaBook', form).addEventListener('change', (ev) => { $('#oaVol', form).innerHTML = volOpts(ev.target.value); });
+      },
+      onSubmit: async (form) => {
+        const bid = $('#oaBook', form).value;
+        const vid = $('#oaVol', form).value || store.listVolumes(bid, 'chapter')[0]?.id || store.createVolume({ bookId: bid, title: '第一卷', kind: 'chapter' }).id;
+        curOrphans.forEach((e) => store.updateEntry(e.id, { bookId: bid, volumeId: vid }));
+        await store.flush();
+        ctx.getSync?.()?.scheduleSync(300);
+        toast(`已将 ${curOrphans.length} 篇找回章节归入作品`);
+        renderShelf(ctx); ctx.renderSidebarTree?.();
+      },
+    });
   });
 
   const renderHmDetail = (idx) => {

@@ -295,6 +295,13 @@ export function openAppearanceDialog(ctx) {
         return;
       }
       store.updateSettings({ updateMirrorUrl: val });
+      if (!isApkMode() && ['127.0.0.1', 'localhost', '[::1]', '::1'].includes(globalThis.location?.hostname)) {
+        fetch('/api/desktop-prefs', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ updateMirrorUrl: val }),
+        }).catch(() => {});
+      }
       toast(val ? '已设置更新镜像' : '已清除镜像，恢复直连');
     });
     $('#optShortcutsBtn', box)?.addEventListener('click', openShortcutsDialog);
@@ -429,6 +436,10 @@ export function openDeviceDialog(ctx) {
     onSubmit: async (form) => {
       const rawUrl = $('#suI', form).value.trim().replace(/\/+$/, '');
       const normalized = rawUrl ? (/^https?:\/\//i.test(rawUrl) ? rawUrl : `http://${rawUrl}`) : '';
+      const prevUrl = String(store.settings.syncServerUrl || '').trim().replace(/\/+$/, '');
+      if (normalized !== prevUrl) {
+        store.resetSyncCursorForNewStore('');
+      }
       store.updateSettings({ deviceName: $('#dnI', form).value.trim() || '设备', syncServerUrl: normalized });
       await store.flush(); getSync()?.syncNow({ manual: true }); renderSyncView();
     },

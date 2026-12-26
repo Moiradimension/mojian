@@ -1,6 +1,6 @@
 {
   "name": "mojian-novel-notes",
-  "version": "2.0.2",
+  "version": "2.0.3",
   "private": true,
   "type": "module",
   "description": "墨笺 — 黑字纸感手机写小说笔记与电脑局域网实时同步工具",

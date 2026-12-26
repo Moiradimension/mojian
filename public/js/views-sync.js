@@ -65,7 +65,14 @@ export function renderSyncView(ctx) {
           ${apk ? ' · Android 端' : ''}
         </p>
         ${sync.lastError ? `<p class="error-note">${escapeHtml(sync.lastError)}</p>` : ''}
+        ${sync.lastResyncSummary ? `<p class="muted-note" style="color:var(--ink);">上次${sync.lastResyncSummary.fullResync ? '全量核对' : '同步'}：推送 <strong>${sync.lastResyncSummary.pushed}</strong> 项 / 拉取 <strong>${sync.lastResyncSummary.pulled}</strong> 项 / 冲突 <strong>${sync.lastResyncSummary.conflicts}</strong> 项 / 孤儿缺父 <strong>${sync.lastResyncSummary.missingParents}</strong> 项${sync.lastResyncSummary.storeSwitched ? '（检测到新库，已自动重置游标并全量合并）' : ''}</p>` : ''}
+        ${(() => {
+          const oc = store.listOrphanEntries ? store.listOrphanEntries().length : 0;
+          if (!oc) return '';
+          return `<div class="inline-banner" style="margin:0.25rem 0 0.55rem;border-color:var(--accent);"><span>检测到 ${oc} 篇「未关联作品的找回章节」，点「全量重新同步」可尝试自动补全，或回书架归入作品。</span><button type="button" class="mini-btn active" data-nav="shelf">回书架查看</button></div>`;
+        })()}
         <div class="btn-row">
+          <button type="button" class="btn-secondary" id="fullResyncBtn" title="强制核对全部本地文稿">全量重新同步</button>
           <button type="button" class="btn-secondary" id="editDeviceBtn">设备与服务器</button>
           <button type="button" class="btn-secondary" id="syncAppearanceBtn">主题 · 设置</button>
           <button type="button" class="btn-secondary" id="appLockBtn">${s.appLockHash ? '密码锁：已开' : '密码锁：未开'}</button>
@@ -269,8 +276,28 @@ export function renderSyncView(ctx) {
   $('#syncNowBtn')?.addEventListener('click', async () => {
     tap('light');
     const res = await sync.syncNow({ manual: true });
-    toast(res.ok ? (res.conflicts?.length ? `已同步，另存 ${res.conflicts.length} 处冲突副本` : '已同步') : (res.needsPair ? '请输入配对码' : '离线 · 本地已存'));
+    toast(res.ok ? (res.conflicts?.length ? `已同步，另存 ${res.conflicts.length} 处冲突副本` : (res.storeSwitched ? `已识别新库并全量同步：推送 ${res.pushed} / 拉取 ${res.pulled}` : '已同步')) : (res.needsPair ? '请输入配对码' : '离线 · 本地已存'));
     if (ui.view === 'sync') rerender();
+  });
+  $('#fullResyncBtn')?.addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    btn.textContent = '全量核对中…';
+    tap('light');
+    try {
+      const res = await sync.forceFullResync();
+      if (res.ok) {
+        const msg = `全量核对完成：推送 ${res.pushed} 项 / 拉取 ${res.pulled} 项 / 冲突 ${res.conflicts?.length || 0} 项 / 孤儿缺父 ${res.missingParentsCount || 0} 项`;
+        toast(msg, 5000);
+        renderSidebarTree?.();
+      } else {
+        toast(res.needsPair ? '请先完成配对码连接' : (res.error || '离线 · 无法连接同步服务'));
+      }
+      if (ui.view === 'sync') rerender();
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '全量重新同步';
+    }
   });
   $('#syncCacheApkBtn')?.addEventListener('click', async (ev) => {
     const btn = ev.currentTarget;

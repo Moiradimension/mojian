@@ -1,5 +1,5 @@
-// Offline-first app shell Service Worker for 墨笺 v2.0.2
-const CACHE_NAME = 'mojian-shell-v42';
+// Offline-first app shell Service Worker for 墨笺 v2.0.3
+const CACHE_NAME = 'mojian-shell-v43';
 const SHELL_FILES = [
   '/',
   '/index.html',

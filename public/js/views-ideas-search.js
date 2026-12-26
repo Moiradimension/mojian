@@ -216,11 +216,12 @@ export function renderSearchResults(ctx, q, limit = 60) {
   const slice = hits.slice(0, limit);
   out.innerHTML = `<div class="search-result-meta">找到 ${hits.length} 条结果 · ${escapeHtml(scopeName)}${kindText}</div>` + slice.map((e) => {
     const b = e.bookId ? store.state.books[e.bookId] : null;
-    const kindLbl = KIND_LABELS[e.kind] || '断片';
+    const isOrphan = Boolean(e.bookId && !b);
+    const kindLbl = isOrphan ? '找回' : (KIND_LABELS[e.kind] || '断片');
     return `<article class="index-row"><button type="button" class="index-row-btn" data-open-hit="${escapeHtml(e.id)}">
-      <div class="index-row-title"><span class="index-code">${kindLbl}</span>${highlightSnippet(e.title || '无题', q)}</div>
+      <div class="index-row-title"><span class="index-code ${isOrphan ? 'conflict' : ''}">${kindLbl}</span>${highlightSnippet(e.title || '无题', q)}</div>
       <div class="index-row-preview" style="-webkit-line-clamp:3;line-clamp:3;">${highlightSnippet(e.content, q)}</div>
-      <div class="index-row-meta"><span>${b ? escapeHtml(b.title) : '断片'}</span><span>${e.wordCount || 0} 字</span></div>
+      <div class="index-row-meta"><span>${b ? escapeHtml(b.title) : (isOrphan ? '未关联作品·待恢复' : '断片')}</span><span>${e.wordCount || 0} 字</span></div>
     </button></article>`;
   }).join('') + (hits.length > limit
     ? `<div class="btn-row" style="justify-content:center;margin-top:0.8rem;"><button type="button" class="btn-secondary" id="searchMoreBtn">显示更多（还有 ${hits.length - limit} 条）</button></div>`
