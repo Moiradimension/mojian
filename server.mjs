@@ -815,13 +815,30 @@ function readBody(req) {
 }
 
 // ---------------------------------------------------------------------------
-// SSE Live Events
+// SSE Live Events & Connected Remote Peer Tracking
 // ---------------------------------------------------------------------------
-const sseClients = new Set();
+const sseClients = new Map(); // res -> { deviceId, deviceLabel, isLoopback, connectedAt }
+
+function getOnlineRemoteDeviceIds() {
+  const ids = new Set();
+  const now = Date.now();
+  for (const meta of sseClients.values()) {
+    if (!meta?.isLoopback) ids.add(meta.deviceId || `sse-${meta.connectedAt}`);
+  }
+  for (const d of Object.values(store.devices || {})) {
+    if (!d || d.isLocal) continue;
+    if (now - Number(d.lastSeenAt || 0) < 60 * 1000) ids.add(d.id);
+  }
+  return ids;
+}
+
+function getOnlineRemoteCount() {
+  return getOnlineRemoteDeviceIds().size;
+}
 
 function broadcastEvent(eventName, payload) {
   const msg = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
-  for (const res of sseClients) {
+  for (const res of sseClients.keys()) {
     try {
       res.write(msg);
     } catch {
@@ -831,7 +848,7 @@ function broadcastEvent(eventName, payload) {
 }
 
 setInterval(() => {
-  for (const res of sseClients) {
+  for (const res of sseClients.keys()) {
     try { res.write(': ping\n\n'); } catch { sseClients.delete(res); }
   }
 }, 25000).unref();
@@ -873,6 +890,7 @@ function mergeEntityCollection(collectionName, incomingList, deviceId, deviceLab
       const saved = {
         ...cleaned,
         deviceId: deviceId || cleaned.deviceId || 'unknown',
+        deviceLabel: deviceLabel || cleaned.deviceLabel || store.devices[deviceId]?.label || '',
         serverSeq: seq,
         updatedAt: Number(cleaned.updatedAt || Date.now()),
         createdAt: Number(cleaned.createdAt || Date.now()),
@@ -959,6 +977,7 @@ function mergeEntityCollection(collectionName, incomingList, deviceId, deviceLab
         ...cur,
         ...cleaned,
         deviceId: deviceId || cleaned.deviceId || cur.deviceId,
+        deviceLabel: deviceLabel || cleaned.deviceLabel || cur.deviceLabel || '',
         serverSeq: seq,
         rev: Math.max(Number(cur.rev || 0), Number(cleaned.rev || 0)) + 1,
         updatedAt: Number(cleaned.updatedAt || Date.now()),
@@ -996,15 +1015,31 @@ function mergeEntityCollection(collectionName, incomingList, deviceId, deviceLab
         // PRESERVE BOTH! Never lose a single word. Signal accepted:false on cur so client pulls authoritative cur + conflictCopy!
         saveServerSnapshot(cur, 'pre-sync');
         const copyId = `conflict-${randomId()}`;
-        const label = sanitizeFilename(deviceLabel || '另一设备', '另一设备').slice(0, 14);
+        const copyLabel = String(deviceLabel || '另一设备').trim().slice(0, 24) || '另一设备';
+        const label = sanitizeFilename(copyLabel, '另一设备').slice(0, 14);
+        const origLabel = String(cur.deviceLabel || store.devices[cur.deviceId]?.label || (cur.deviceId === 'seed' ? '示例初始化' : '先入库设备')).trim().slice(0, 24);
+        const origUpdatedAt = Number(cur.updatedAt || cur.createdAt || 0);
+        const copyUpdatedAt = Number(cleaned.updatedAt || Date.now());
+        const origWordCount = cur.wordCount ?? countNovelWords(cur.content);
+        const copyWordCount = cleaned.wordCount ?? countNovelWords(cleaned.content);
         const copySeq = ++store.globalSeq;
-        const conflictTitle = `${cleaned.title || '无标题'} [冲突副本·${label} ${formatShortTime(cleaned.updatedAt)}]`;
+        const conflictTitle = `${cleaned.title || '无标题'} [冲突副本·${label} ${formatShortTime(copyUpdatedAt)}]`;
         const conflictCopy = {
           ...cleaned,
           id: copyId,
           title: conflictTitle,
           deletedAt: null,
           conflictOf: cur.id,
+          conflictOrigLabel: origLabel,
+          conflictOrigDeviceId: cur.deviceId || '',
+          conflictOrigUpdatedAt: origUpdatedAt,
+          conflictOrigTitle: cur.title || '无标题',
+          conflictOrigWordCount: origWordCount,
+          conflictSourceLabel: copyLabel,
+          conflictSourceDeviceId: deviceId || 'conflict',
+          conflictSourceUpdatedAt: copyUpdatedAt,
+          conflictSourceWordCount: copyWordCount,
+          deviceLabel: copyLabel,
           createdAt: Date.now(),
           updatedAt: Date.now(),
           rev: 1,
@@ -1019,8 +1054,16 @@ function mergeEntityCollection(collectionName, incomingList, deviceId, deviceLab
         conflictsOut.push({
           originalId: cur.id,
           originalTitle: cur.title,
+          origLabel,
+          origDeviceId: cur.deviceId || '',
+          origUpdatedAt,
+          origWordCount,
           copyId,
           copyTitle: conflictTitle,
+          copyLabel,
+          copyDeviceId: deviceId || 'conflict',
+          copyUpdatedAt,
+          copyWordCount,
         });
         applied.push({ id: cur.id, serverSeq: cur.serverSeq, rev: cur.rev || 1, accepted: false, entity: cur, conflictCopy });
         changed = true;
@@ -1168,13 +1211,24 @@ function cascadePurgedBooks() {
   return changed;
 }
 
-function handleSync(payload) {
+function handleSync(payload, opts = {}) {
   const deviceId = String(payload.deviceId || 'unknown').slice(0, 64);
   const deviceLabel = String(payload.deviceLabel || '设备').slice(0, 40);
   const lastPullSeq = Number(payload.lastPullSeq ?? 0);
   const changes = payload.changes && typeof payload.changes === 'object' ? payload.changes : {};
+  const isLocalPeer = Boolean(opts.isLoopbackClient || deviceId === 'webdav-cloud');
 
-  store.devices[deviceId] = { id: deviceId, label: deviceLabel, lastSeenAt: Date.now() };
+  if (deviceId !== 'webdav-cloud') {
+    const prevDev = store.devices[deviceId];
+    store.devices[deviceId] = {
+      id: deviceId,
+      label: deviceLabel,
+      lastSeenAt: Date.now(),
+      isLocal: opts.isLoopbackClient !== undefined ? Boolean(opts.isLoopbackClient) : Boolean(prevDev?.isLocal),
+    };
+  } else {
+    store.devices[deviceId] = { id: deviceId, label: deviceLabel, lastSeenAt: Date.now(), isLocal: isLocalPeer };
+  }
 
   const conflicts = [];
   const applied = {};
@@ -2135,6 +2189,7 @@ const server = http.createServer(async (req, res) => {
       ...(localClient ? { hostname: os.hostname() } : {}),
       authed,
       isLocal: isStrictLoopback(req),
+      ...(isStrictLoopback(req) || authed ? { onlineRemoteCount: getOnlineRemoteCount() } : {}),
       globalSeq: store.globalSeq,
       serverTime: Date.now(),
     });
@@ -2359,6 +2414,19 @@ const server = http.createServer(async (req, res) => {
 
     if (pathname === '/api/info' && req.method === 'GET') {
       const lanUrls = getLanUrls();
+      const onlineIds = getOnlineRemoteDeviceIds();
+      const activeSseRemoteIds = new Set(
+        Array.from(sseClients.values()).filter((m) => !m?.isLoopback && m?.deviceId).map((m) => m.deviceId)
+      );
+      const devicesList = Object.values(store.devices)
+        .filter((d) => d && d.id !== 'webdav-cloud')
+        .map((d) => {
+          const isSelf = Boolean(d.isLocal);
+          const online = !isSelf && (activeSseRemoteIds.has(d.id) || onlineIds.has(d.id));
+          return { ...d, isLocal: isSelf, online };
+        })
+        .sort((a, b) => (b.online ? 1 : 0) - (a.online ? 1 : 0) || (a.isLocal ? 1 : 0) - (b.isLocal ? 1 : 0) || (b.lastSeenAt || 0) - (a.lastSeenAt || 0))
+        .slice(0, 12);
       return json(200, {
         ok: true,
         version: APP_VERSION,
@@ -2374,7 +2442,8 @@ const server = http.createServer(async (req, res) => {
         mirrorDir: MIRROR_DIR,
         dataDir: DATA_DIR,
         globalSeq: store.globalSeq,
-        devices: Object.values(store.devices).sort((a, b) => (b.lastSeenAt || 0) - (a.lastSeenAt || 0)).slice(0, 12),
+        onlineRemoteCount: onlineIds.size,
+        devices: devicesList,
         counts: {
           books: Object.values(store.books).filter((x) => !x.deletedAt && !x.purged).length,
           entries: Object.values(store.entries).filter((x) => !x.deletedAt && !x.purged).length,
@@ -2403,7 +2472,7 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/sync' && req.method === 'POST') {
       try {
         const body = await readBody(req);
-        return json(200, handleSync(body));
+        return json(200, handleSync(body, { isLoopbackClient: isStrictLoopback(req) }));
       } catch (err) {
         return json(400, { ok: false, error: err.message });
       }
@@ -2425,9 +2494,22 @@ const server = http.createServer(async (req, res) => {
         'X-Accel-Buffering': 'no',
         ...getCorsHeaders(req),
       });
-      res.write(`event: hello\ndata: ${JSON.stringify({ globalSeq: store.globalSeq })}\n\n`);
-      sseClients.add(res);
-      req.on('close', () => sseClients.delete(res));
+      const devId = String(urlObj.searchParams.get('deviceId') || '').slice(0, 64);
+      const devLabel = String(urlObj.searchParams.get('label') || '').slice(0, 40);
+      const isLoop = isStrictLoopback(req);
+      sseClients.set(res, { deviceId: devId, deviceLabel: devLabel, isLoopback: isLoop, connectedAt: Date.now() });
+      const onlineCount = getOnlineRemoteCount();
+      res.write(`event: hello\ndata: ${JSON.stringify({ globalSeq: store.globalSeq, onlineRemoteCount: onlineCount })}\n\n`);
+      if (!isLoop) {
+        broadcastEvent('presence', { onlineRemoteCount: onlineCount, deviceId: devId, deviceLabel: devLabel, online: true });
+      }
+      req.on('close', () => {
+        const meta = sseClients.get(res);
+        sseClients.delete(res);
+        if (meta && !meta.isLoopback) {
+          broadcastEvent('presence', { onlineRemoteCount: getOnlineRemoteCount(), deviceId: meta.deviceId, deviceLabel: meta.deviceLabel, online: false });
+        }
+      });
       return;
     }
 

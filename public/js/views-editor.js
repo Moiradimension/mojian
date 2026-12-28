@@ -226,10 +226,12 @@ export function createEditorController(ctx) {
     const cb = $('#editorConflictBanner');
     if (entry.conflictOf) {
       const orig = store.state.entries[entry.conflictOf];
+      const srcLbl = entry.conflictSourceLabel || '后提交设备';
+      const origLbl = entry.conflictOrigLabel || '先入库设备';
       cb.hidden = false;
-      cb.innerHTML = `<span>冲突副本 · 原版与本副本均已保留</span>
+      cb.innerHTML = `<span>冲突副本（${escapeHtml(srcLbl)}）· 对应先入库版本（${escapeHtml(origLbl)}）</span>
         <span class="btn-row" style="margin:0;">
-          ${orig && !orig.deletedAt ? `<button type="button" class="mini-btn" style="color:var(--accent);font-weight:600;" data-merge-conflict="${escapeHtml(entry.id)}">可视化合并对比</button>` : ''}
+          ${orig && !orig.deletedAt ? `<button type="button" class="mini-btn" style="color:var(--accent);font-weight:600;" data-merge-conflict="${escapeHtml(entry.id)}">对比合并</button>` : ''}
           <button type="button" class="mini-btn" id="clearConflictMarkBtn">保留独立</button>
         </span>`;
       $('#clearConflictMarkBtn')?.addEventListener('click', () => {
@@ -1109,34 +1111,130 @@ export function createEditorController(ctx) {
     }));
   }
 
-  function openConflictMergeDialog(copyId) {
+  function formatConflictTime(ts) {
+    if (!ts) return '未知时间';
+    const d = new Date(Number(ts));
+    if (Number.isNaN(d.getTime())) return '未知时间';
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mi = String(d.getMinutes()).padStart(2, '0');
+    return `${mm}-${dd} ${hh}:${mi}`;
+  }
+
+  function openConflictMergeDialog(copyId, opts = {}) {
     const copy = store.state.entries[copyId];
     const orig = copy?.conflictOf ? store.state.entries[copy.conflictOf] : null;
-    if (!copy || !orig) { toast('原版本已不存在'); return; }
+    if (!copy || !orig || copy.deletedAt || copy.purged || orig.deletedAt || orig.purged) {
+      if (Array.isArray(opts.queue) && opts.queue.length) {
+        const nextId = opts.queue[0];
+        openConflictMergeDialog(nextId, { queue: opts.queue.slice(1), total: opts.total, index: (opts.index || 1) + 1 });
+      } else {
+        toast('原版本已不存在');
+      }
+      return;
+    }
+    const queue = Array.isArray(opts.queue) ? opts.queue : [];
+    const total = Number(opts.total || (queue.length + 1));
+    const idxNow = Number(opts.index || 1);
+
+    const selfId = String(store.settings.deviceId || '');
+    const origDevId = String(copy.conflictOrigDeviceId || orig.deviceId || '');
+    const copyDevId = String(copy.conflictSourceDeviceId || copy.deviceId || '');
+    const origLabel = String(copy.conflictOrigLabel || orig.deviceLabel || (origDevId === selfId ? (store.settings.deviceName || '本机') : '先入库设备'));
+    const copyLabel = String(copy.conflictSourceLabel || copy.deviceLabel || (copyDevId === selfId ? (store.settings.deviceName || '本机') : '后提交设备'));
+    const origRole = origDevId && selfId && origDevId === selfId ? '本机' : '另一端';
+    const copyRole = copyDevId && selfId && copyDevId === selfId ? '本机' : '另一端';
+    const origTs = Number(copy.conflictOrigUpdatedAt || orig.updatedAt || 0);
+    const copyTs = Number(copy.conflictSourceUpdatedAt || copy.updatedAt || 0);
+    const origWords = Number(copy.conflictOrigWordCount ?? orig.wordCount ?? countNovelWords(orig.content));
+    const copyWords = Number(copy.conflictSourceWordCount ?? copy.wordCount ?? countNovelWords(copy.content));
+    const newerSide = (origTs && copyTs) ? (copyTs > origTs ? 'b' : (origTs > copyTs ? 'a' : '')) : '';
+
     const hunks = buildDiffHunks(orig.content || '', copy.content || '');
+    // Default to whichever side is newer (or 'a' if equal) instead of blindly defaulting to 'new'
+    const defaultChoice = newerSide === 'b' ? 'new' : 'old';
+    for (const h of hunks) {
+      if (h.type === 'change') h.choice = defaultChoice;
+    }
+
     const dlg = $('#snapshotsDialog'), box = $('#snapshotsContent');
-    $('#snapshotsTitle').textContent = '冲突逐段合并';
+    $('#snapshotsTitle').textContent = total > 1 ? `同步版本冲突合并（${idxNow}/${total}）` : '同步版本冲突合并';
+    dlg.dataset.conflictOpen = '1';
+    const clearConflictFlag = () => { delete dlg.dataset.conflictOpen; $('#snapshotsTitle').textContent = '历史版本'; };
+    dlg.addEventListener('close', clearConflictFlag, { once: true });
 
     const renderHunks = () => {
-      box.innerHTML = `<p class="muted-note">原版：<strong>${escapeHtml(orig.title)}</strong> / 副本：<strong>${escapeHtml(copy.title)}</strong></p>
+      const savedScroll = box.scrollTop;
+      const changeHunks = hunks.filter((h) => h.type === 'change');
+      const cntA = changeHunks.filter((h) => h.choice === 'old').length;
+      const cntB = changeHunks.filter((h) => h.choice === 'new').length;
+      const cntBoth = changeHunks.filter((h) => h.choice === 'both').length;
+      const allA = changeHunks.length > 0 && cntA === changeHunks.length;
+      const allB = changeHunks.length > 0 && cntB === changeHunks.length;
+      const allBoth = changeHunks.length > 0 && cntBoth === changeHunks.length;
+
+      box.innerHTML = `
+        <div class="conflict-meta-grid">
+          <div class="conflict-card is-a">
+            <div class="conflict-card-head">
+              <span class="diff-ver-tag is-a">A</span>
+              <span>${escapeHtml(origLabel)}</span>
+              <span class="muted-note" style="margin:0;font-size:0.7rem;">(${origRole})</span>
+              ${newerSide === 'a' ? `<span class="conflict-newer-pill">较新</span>` : ''}
+            </div>
+            <div class="conflict-card-meta">先入库 · ${formatConflictTime(origTs)} · ${origWords} 字</div>
+            <div class="conflict-card-meta" style="color:var(--ink-2);">${escapeHtml(orig.title || '无标题')}</div>
+          </div>
+          <div class="conflict-card is-b">
+            <div class="conflict-card-head">
+              <span class="diff-ver-tag is-b">B</span>
+              <span>${escapeHtml(copyLabel)}</span>
+              <span class="muted-note" style="margin:0;font-size:0.7rem;">(${copyRole})</span>
+              ${newerSide === 'b' ? `<span class="conflict-newer-pill">较新</span>` : ''}
+            </div>
+            <div class="conflict-card-meta">后提交 · ${formatConflictTime(copyTs)} · ${copyWords} 字</div>
+            <div class="conflict-card-meta" style="color:var(--ink-2);">${escapeHtml(String(copy.title || '无标题').replace(/\s*\[冲突副本[^\]]*\]$/, ''))}</div>
+          </div>
+        </div>
+        <div class="conflict-batch-row" role="group" aria-label="批量选择版本">
+          <button type="button" class="mini-btn ${allA ? 'active' : ''}" id="conflictPickAllA">全部采用 A（${escapeHtml(origLabel.slice(0, 8))}）</button>
+          <button type="button" class="mini-btn ${allB ? 'active' : ''}" id="conflictPickAllB">全部采用 B（${escapeHtml(copyLabel.slice(0, 8))}）</button>
+          <button type="button" class="mini-btn ${allBoth ? 'active' : ''}" id="conflictPickAllBoth">全部保留两份</button>
+          <span class="muted-note" style="margin:0 0 0 auto;font-size:0.72rem;">共 ${changeHunks.length} 处差异（A:${cntA} / B:${cntB} / 双留:${cntBoth}）</span>
+        </div>
+        ${changeHunks.length === 0 ? `<p class="muted-note">两份版本正文完全一致，仅标题或状态不同，可直接点击下方按钮完成归并。</p>` : ''}
         ${hunks.map((h, i) => h.type === 'same'
           ? `<div class="diff-line" style="color:var(--ink-muted);padding:0.2rem 0.4rem;">${escapeHtml(h.lines.join('\n').slice(0, 120))}${h.lines.join('\n').length > 120 ? '…' : ''}</div>`
           : `<div class="diff-hunk">
               <div class="diff-hunk-head">
                 <span class="mono" style="font-size:0.72rem;">差异段 #${i + 1}</span>
                 <span class="btn-row" style="margin:0;">
-                  <button type="button" class="mini-btn ${h.choice === 'old' ? 'active' : ''}" data-hc="${i}" data-v="old">用原版</button>
-                  <button type="button" class="mini-btn ${h.choice === 'new' ? 'active' : ''}" data-hc="${i}" data-v="new">用副本</button>
+                  <button type="button" class="mini-btn ${h.choice === 'old' ? 'active' : ''}" data-hc="${i}" data-v="old">用 A</button>
+                  <button type="button" class="mini-btn ${h.choice === 'new' ? 'active' : ''}" data-hc="${i}" data-v="new">用 B</button>
                   <button type="button" class="mini-btn ${h.choice === 'both' ? 'active' : ''}" data-hc="${i}" data-v="both">都保留</button>
                 </span>
               </div>
-              ${h.oldLines.length ? `<div class="diff-line del">${escapeHtml(h.oldLines.join('\n'))}</div>` : ''}
-              ${h.newLines.length ? `<div class="diff-line add">${escapeHtml(h.newLines.join('\n'))}</div>` : ''}
+              ${h.oldLines.length ? `<div class="diff-line ver-a"><span class="diff-ver-tag is-a">A</span>${escapeHtml(h.oldLines.join('\n'))}</div>` : ''}
+              ${h.newLines.length ? `<div class="diff-line ver-b"><span class="diff-ver-tag is-b">B</span>${escapeHtml(h.newLines.join('\n'))}</div>` : ''}
             </div>`
         ).join('')}
         <div class="btn-row" style="justify-content:flex-end;margin-top:1rem;">
-          <button type="button" class="btn-primary" id="applyConflictMergeBtn">写入原版并移走副本</button>
+          <button type="button" class="btn-secondary" id="conflictLaterBtn">暂不合并（保留两篇）</button>
+          <button type="button" class="btn-primary" id="applyConflictMergeBtn">${queue.length ? '应用并处理下一篇' : '应用选择并归并'}</button>
         </div>`;
+      box.scrollTop = savedScroll;
+
+      const setAll = (choice) => {
+        for (const h of hunks) if (h.type === 'change') h.choice = choice;
+        renderHunks();
+      };
+      $('#conflictPickAllA', box)?.addEventListener('click', () => setAll('old'));
+      $('#conflictPickAllB', box)?.addEventListener('click', () => setAll('new'));
+      $('#conflictPickAllBoth', box)?.addEventListener('click', () => setAll('both'));
+      $('#conflictLaterBtn', box)?.addEventListener('click', () => {
+        dlg.close();
+      });
 
       $$('[data-hc]', box).forEach((b) => b.addEventListener('click', () => {
         hunks[Number(b.dataset.hc)].choice = b.dataset.v; renderHunks();
@@ -1153,11 +1251,17 @@ export function createEditorController(ctx) {
         await store.saveSnapshot(copy, 'restore');
         store.updateEntry(orig.id, { content: mergedLines.join('\n') });
         store.softDeleteEntry(copy.id);
+        await store.flush();
         getSync()?.scheduleSync(300);
-        dlg.close();
-        $('#snapshotsTitle').textContent = '历史版本';
-        navigate('editor', { entryId: orig.id });
-        toast('已合并冲突并保留两份快照');
+        if (queue.length > 0) {
+          const nextId = queue[0];
+          toast(`已合并《${orig.title || '无题'}》，继续处理下一处冲突`);
+          openConflictMergeDialog(nextId, { queue: queue.slice(1), total, index: idxNow + 1 });
+        } else {
+          dlg.close();
+          navigate('editor', { entryId: orig.id });
+          toast('已合并冲突并保留两份历史快照');
+        }
       });
     };
     renderHunks();

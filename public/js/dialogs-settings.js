@@ -162,6 +162,13 @@ export function openAppearanceDialog(ctx) {
         </div>
         <button type="button" class="btn-secondary" id="optNameGenBtn" style="flex:none;">打开</button>
       </div>
+      <div class="setting-row" style="margin-bottom:0.85rem;">
+        <div>
+          <div style="font-weight:600;">智能校对与伏笔</div>
+          <div class="muted-note" style="margin:0;font-size:0.74rem;">${ui.view === 'editor' ? '检查当前章节错字、标点、重字与伏笔' : '打开章节后可一键校对'}</div>
+        </div>
+        <button type="button" class="btn-secondary" id="optProofreadBtn" style="flex:none;" ${ui.view === 'editor' ? '' : 'disabled'}>打开</button>
+      </div>
 
       <div class="field-label">正文字体</div>
       <div class="swatch-grid">
@@ -263,6 +270,7 @@ export function openAppearanceDialog(ctx) {
       toast(e.target.checked ? '已启用指纹 / 面容解锁' : '已关闭生物识别解锁');
     });
     $('#optNameGenBtn', box)?.addEventListener('click', () => { dlg.close(); openNameGeneratorModal(ctx); });
+    $('#optProofreadBtn', box)?.addEventListener('click', () => { dlg.close(); ctx.openProofreadModal?.(); });
     $('#optFontSize', box)?.addEventListener('input', (e) => { const px = Number(e.target.value); $('#optFontSizeVal', box).textContent = `${px}px`; store.updateSettings({ fontSizeRem: +(px / 16).toFixed(4) }); applySettings(ctx); });
     $('#optLineHeight', box)?.addEventListener('input', (e) => { const lh = Number(e.target.value); $('#optLhVal', box).textContent = String(lh); store.updateSettings({ lineHeight: lh }); applySettings(ctx); });
     $('#optAutoIndent', box)?.addEventListener('change', (e) => store.updateSettings({ autoIndent: e.target.checked }));

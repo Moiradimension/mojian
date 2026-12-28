@@ -9,7 +9,7 @@ export const pad2 = (n) => String(Number(n) + 1).padStart(2, '0');
 export const pad3 = (n) => String(Number(n) + 1).padStart(3, '0');
 
 export function syncStatusCode(status) {
-  return { synced: '已同步', syncing: '同步中', pending: '待同步', conflict: '有冲突', 'needs-pair': '未配对' }[status] || '本地';
+  return { synced: '已同步', 'local-ready': '待连接', syncing: '同步中', pending: '待同步', conflict: '有冲突', 'needs-pair': '未配对' }[status] || '本地';
 }
 
 export function highlightSnippet(text, query) {

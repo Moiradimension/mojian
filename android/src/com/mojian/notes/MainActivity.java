@@ -1422,7 +1422,7 @@ public class MainActivity extends Activity {
                 long code = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P ? pi.getLongVersionCode() : pi.versionCode;
                 return "{\"version\":" + jsQuote(pi.versionName) + ",\"versionCode\":" + code + "}";
             } catch (Exception e) {
-                return "{\"version\":\"2.0.3\",\"versionCode\":34}";
+                return "{\"version\":\"2.0.4\",\"versionCode\":35}";
             }
         }
 

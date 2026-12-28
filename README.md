@@ -2,8 +2,8 @@
 
 极简和纸 / 纯墨 / 朱红三色美学的 **本地优先手机小说写作工具**，提供原生签名的 Android APK 与零依赖局域网电脑实时同步服务。
 
-- **最新版本**：`v2.0.3`（Android `versionCode 34` + Windows 桌面软件 `墨笺.exe`，新增服务端库唯一标识 `storeId` 防换库错位、孤儿章节自动补传与书架/镜像恢复区、手动全量重新同步、热点 `wlan1`/`wlan2` 与 `Network.openConnection` 绑定探测、以及带系统代理/实时进度/日志/文件锁重试/健康检查回滚的桌面端一键自动更新）
-- **下载安装**：前往 [Releases 最新版本](https://github.com/Moiradimension/mojian/releases/latest) 下载 `mojian-v2.0.3.apk`（Android 直接安装）或 `mojian-windows-v2.0.3.zip`（解压后双击 `墨笺.exe` 运行）
+- **最新版本**：`v2.0.4`（Android `versionCode 35` + Windows 桌面软件 `墨笺.exe`，精简编辑顶栏并修复窄屏 OnePlus 布局挤压、优化电脑端无远端设备时的「待连接」状态与在线设备统计、升级冲突合并弹窗为 A/B 清晰来源对比 + 一键全部采用 + 同步冲突自动弹出队列）
+- **下载安装**：前往 [Releases 最新版本](https://github.com/Moiradimension/mojian/releases/latest) 下载 `mojian-v2.0.4.apk`（Android 直接安装）或 `mojian-windows-v2.0.4.zip`（解压后双击 `墨笺.exe` 运行）
 
 ---
 

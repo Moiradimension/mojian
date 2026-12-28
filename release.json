@@ -1,19 +1,19 @@
 {
-  "version": "2.0.3",
-  "versionCode": 34,
-  "publishedAt": "2026-12-26T11:36:00Z",
-  "htmlUrl": "https://github.com/Moiradimension/mojian/releases/tag/v2.0.3",
-  "notes": "墨笺 v2.0.3：跨库安全同步、找回章节保护与增强型桌面端一键更新版本。新增服务端书库唯一标识 `storeId` 与自动全量核对重同步、缺失父书章节自动补传与书架「未关联作品的找回章节」恢复区、磁盘镜像 `_未归属待恢复/` 目录、热点 `wlan1`/`wlan2` 与局域网网络绑定探测、`放行防火墙.ps1` 自动定位运行中 Node 路径，以及支持系统代理、实时流式进度、日志留档、文件锁重试与重启健康检查回滚的 Windows 桌面端一键自动更新。",
+  "version": "2.0.4",
+  "versionCode": 35,
+  "publishedAt": "2026-12-28T04:50:00Z",
+  "htmlUrl": "https://github.com/Moiradimension/mojian/releases/tag/v2.0.4",
+  "notes": "墨笺 v2.0.4：移动端编辑顶栏精简与窄屏适配、电脑端在线设备真实状态显示、以及新版 A/B 冲突合并体验。精简编辑顶栏（校对保留在更多菜单与设置面板中），确保 360dp 窄屏单行清爽不重叠；电脑端无其他设备连接时清晰显示「待连接」与「暂无其他设备连接」；同步产生冲突时自动弹出合并窗口，提供清晰的 A/B 来源设备与时间字数对比卡片、中性双色差异块，以及「全部采用 A / 全部采用 B / 全部保留两份」一键批量选择。",
   "apkAsset": {
-    "name": "mojian-v2.0.3.apk",
-    "url": "https://github.com/Moiradimension/mojian/releases/download/v2.0.3/mojian-v2.0.3.apk",
-    "size": 5553304,
-    "sha256": "bf4953dfc7f8b242a72eccb7c5de67a8bf0a00a7fd501323bd9a72de69f8a985"
+    "name": "mojian-v2.0.4.apk",
+    "url": "https://github.com/Moiradimension/mojian/releases/download/v2.0.4/mojian-v2.0.4.apk",
+    "size": 5557400,
+    "sha256": "68f399b01a53c70fab238790cd08cd3b9147bf06b0147b0e3e0d6f48c029e63f"
   },
   "winAsset": {
-    "name": "mojian-windows-v2.0.3.zip",
-    "url": "https://github.com/Moiradimension/mojian/releases/download/v2.0.3/mojian-windows-v2.0.3.zip",
-    "size": 5607978,
-    "sha256": "e8a6206a73e902d62132efd9d140d54e3f0cb1a58855614a41ef68e5889551ee"
+    "name": "mojian-windows-v2.0.4.zip",
+    "url": "https://github.com/Moiradimension/mojian/releases/download/v2.0.4/mojian-windows-v2.0.4.zip",
+    "size": 5612487,
+    "sha256": "66355711109b69d557af54174d139825aa732ea4690b9526143c61d1ac583dbf"
   }
 }

@@ -49,7 +49,7 @@ export function renderSyncView(ctx) {
     </header>
     <div class="page-inner">
       <section class="sync-block">
-        <h2><span class="led-dot" data-status="${escapeHtml(sync.status)}"></span> 同步状态 · ${escapeHtml(syncStatusCode(sync.status))}</h2>
+        <h2><span class="led-dot" data-status="${escapeHtml(sync.status)}"></span> ${isLocalServer && (info?.onlineRemoteCount || 0) === 0 && sync.status === 'local-ready' ? '本机服务运行中 · 暂无其他设备连接' : `同步状态 · ${escapeHtml(syncStatusCode(sync.status))}`}</h2>
         ${(() => {
           const u = String(s.syncServerUrl || '').trim();
           const m = u.match(/^http:\/\/([^/:]+)/i);
@@ -137,13 +137,18 @@ export function renderSyncView(ctx) {
             </div>
           ` : `<p class="error-note">未检测到局域网 IPv4，请检查 Wi-Fi。</p>`}
           ${Array.isArray(info?.devices) && info.devices.length ? `
-            <div class="field-label" style="margin-top:1rem;">已互通设备 (${info.devices.length})</div>
+            ${(() => {
+              const remoteDevs = info.devices.filter((d) => !d.isLocal);
+              const onlineCnt = Number(info.onlineRemoteCount || 0);
+              return `<div class="field-label" style="margin-top:1rem;">${remoteDevs.length ? `已连接手机 / 其他设备（当前在线 ${onlineCnt} 台 · 历史共 ${remoteDevs.length} 台）` : '暂无其他设备连接（仅本机服务运行）'}</div>`;
+            })()}
             <div class="device-list">
               ${info.devices.map((d) => {
-                const live = (Date.now() - (d.lastSeenAt || 0)) < 2 * 60 * 1000;
+                const isSelf = Boolean(d.isLocal);
+                const live = !isSelf && (Boolean(d.online) || (Date.now() - (d.lastSeenAt || 0)) < 60 * 1000);
                 return `<div class="device-row">
-                  <span class="device-row-main"><span class="online-dot ${live ? 'is-live' : ''}"></span><strong>${escapeHtml(d.label || '设备')}</strong></span>
-                  <span class="muted-note" style="margin:0;font-size:0.75rem;">${live ? '在线 · ' : ''}${formatRelativeTime(d.lastSeenAt)}</span>
+                  <span class="device-row-main"><span class="online-dot ${live ? 'is-live' : ''}"></span><strong>${escapeHtml(d.label || '设备')}</strong>${isSelf ? `<span class="muted-note" style="margin:0;font-size:0.7rem;">（本机）</span>` : ''}</span>
+                  <span class="muted-note" style="margin:0;font-size:0.75rem;">${isSelf ? '本机服务' : (live ? '在线 · ' : '离线 · ')}${isSelf ? '' : formatRelativeTime(d.lastSeenAt)}</span>
                 </div>`;
               }).join('')}
             </div>
@@ -276,7 +281,12 @@ export function renderSyncView(ctx) {
   $('#syncNowBtn')?.addEventListener('click', async () => {
     tap('light');
     const res = await sync.syncNow({ manual: true });
-    toast(res.ok ? (res.conflicts?.length ? `已同步，另存 ${res.conflicts.length} 处冲突副本` : (res.storeSwitched ? `已识别新库并全量同步：推送 ${res.pushed} / 拉取 ${res.pulled}` : '已同步')) : (res.needsPair ? '请输入配对码' : '离线 · 本地已存'));
+    const okMsg = res.conflicts?.length
+      ? `发现 ${res.conflicts.length} 处冲突，已打开合并对比`
+      : (res.storeSwitched
+          ? `已识别新库并全量同步：推送 ${res.pushed} / 拉取 ${res.pulled}`
+          : (sync.status === 'local-ready' ? '本机已存 · 暂无其他设备连接' : '已同步'));
+    toast(res.ok ? okMsg : (res.needsPair ? '请输入配对码' : '离线 · 本地已存'));
     if (ui.view === 'sync') rerender();
   });
   $('#fullResyncBtn')?.addEventListener('click', async (ev) => {

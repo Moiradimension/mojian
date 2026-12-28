@@ -33,6 +33,7 @@ export class SyncEngine {
     this.lastError = '';
     this.serverInfo = null;
     this.isLocal = false;
+    this.onlineRemoteCount = 0;
     this.eventSource = null;
     this.syncing = false;
     this.syncAgain = false;
@@ -97,6 +98,15 @@ export class SyncEngine {
     this.onUpdate?.({ type: 'status', status, message });
   }
 
+  _applySyncedStatus(extra = '') {
+    if (this.isLocal && Number(this.onlineRemoteCount || 0) === 0) {
+      this.setStatus('local-ready', extra ? `本机已存${extra}` : '本机已存 · 待连接');
+    } else {
+      const peerSuffix = this.isLocal && this.onlineRemoteCount > 0 ? ` · ${this.onlineRemoteCount} 台` : '';
+      this.setStatus('synced', `已同步${peerSuffix}${extra}`);
+    }
+  }
+
   async checkUrlPairing() {
     const params = new URLSearchParams(location.search);
     const pairToken = params.get('pair');
@@ -131,6 +141,9 @@ export class SyncEngine {
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
       this.isLocal = Boolean(data.isLocal);
+      if (data.onlineRemoteCount !== undefined) {
+        this.onlineRemoteCount = Number(data.onlineRemoteCount || 0);
+      }
       if (!data.authed) {
         this.lastError = '';
         this.setStatus('needs-pair', '需要配对码');
@@ -198,6 +211,10 @@ export class SyncEngine {
       const data = await resp.json();
       if (data.ok) {
         this.serverInfo = data;
+        if (data.onlineRemoteCount !== undefined) {
+          this.onlineRemoteCount = Number(data.onlineRemoteCount || 0);
+          if (this.status === 'synced' || this.status === 'local-ready') this._applySyncedStatus();
+        }
         this.onUpdate?.({ type: 'info', info: data });
       }
       return data;
@@ -310,11 +327,35 @@ export class SyncEngine {
     }
     if (!this.baseUrl || !('EventSource' in window)) return;
     const tok = this.store.settings.syncToken;
-    const url = `${this.baseUrl}/api/events${tok ? `?token=${encodeURIComponent(tok)}` : ''}`;
+    const qs = new URLSearchParams();
+    if (tok) qs.set('token', tok);
+    if (this.store.settings.deviceId) qs.set('deviceId', this.store.settings.deviceId);
+    if (this.store.settings.deviceName) qs.set('label', this.store.settings.deviceName);
+    const url = `${this.baseUrl}/api/events${qs.toString() ? `?${qs}` : ''}`;
     try {
       const es = new EventSource(url);
       es.addEventListener('open', () => {
         this._sseFailCount = 0;
+      });
+      es.addEventListener('hello', (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.onlineRemoteCount !== undefined) {
+            this.onlineRemoteCount = Number(msg.onlineRemoteCount || 0);
+            if (this.status === 'synced' || this.status === 'local-ready') this._applySyncedStatus();
+            this.onUpdate?.({ type: 'presence', onlineRemoteCount: this.onlineRemoteCount });
+          }
+        } catch { /* ignore */ }
+      });
+      es.addEventListener('presence', (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          this.onlineRemoteCount = Number(msg.onlineRemoteCount || 0);
+          if (this.serverInfo) this.serverInfo.onlineRemoteCount = this.onlineRemoteCount;
+          if (this.status === 'synced' || this.status === 'local-ready') this._applySyncedStatus();
+          this.fetchInfo().catch(() => {});
+          this.onUpdate?.({ type: 'presence', onlineRemoteCount: this.onlineRemoteCount });
+        } catch { /* ignore */ }
       });
       es.addEventListener('sync-update', (ev) => {
         this._sseFailCount = 0;
@@ -530,6 +571,7 @@ export class SyncEngine {
 
         // 2) Merge pulled remote updates (never clobber locally dirty edits unless remote purged,
         //    and never let a fresh server's untouched seed resurrect a locally purged tombstone!)
+        const pulledNewConflicts = [];
         for (const colName of ['books', 'volumes', 'entries', 'beams']) {
           for (const remote of data.pulled?.[colName] || []) {
             const local = this.store.state[colName][remote.id];
@@ -550,9 +592,26 @@ export class SyncEngine {
               delete this.store.state.dirty[colName][remote.id];
               this.store.queuePersist(colName, remote.id);
               if (isNewOrChanged) pulledIds.add(`${colName}:${remote.id}`);
+              if (colName === 'entries' && !local && !remote.deletedAt && !remote.purged && remote.conflictOf) {
+                pulledNewConflicts.push({
+                  originalId: remote.conflictOf,
+                  originalTitle: remote.conflictOrigTitle || '',
+                  copyId: remote.id,
+                  copyTitle: remote.title || '',
+                });
+              }
               pulledChanged = true;
               if (remote.purged && colName === 'entries') this.store.deleteSnapshotsForKey(remote.id);
               if (remote.purged && colName === 'books') this.store.deleteSnapshotsForKey(`booksnap:${remote.id}`);
+            }
+          }
+        }
+        if (pulledNewConflicts.length > 0) {
+          const seenCopy = new Set(allConflicts.map((c) => c?.copyId).filter(Boolean));
+          for (const nc of pulledNewConflicts) {
+            if (!seenCopy.has(nc.copyId)) {
+              seenCopy.add(nc.copyId);
+              allConflicts.push(nc);
             }
           }
         }
@@ -660,10 +719,10 @@ export class SyncEngine {
         this.syncAgain = true;
       } else if (missingParentsCount > 0) {
         this.lastError = '';
-        this.setStatus('synced', `已同步（缺父 ${missingParentsCount} 项）`);
+        this._applySyncedStatus(`（缺父 ${missingParentsCount} 项）`);
       } else {
         this.lastError = '';
-        this.setStatus('synced', '已同步');
+        this._applySyncedStatus();
       }
 
       if (anyPulledChanged || manual) {

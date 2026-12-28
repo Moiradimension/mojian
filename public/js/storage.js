@@ -1532,7 +1532,23 @@ export class LocalStore {
         if ((textDiff || metaDiff) && (item.updatedAt || 0) > (cur.updatedAt || 0)) {
           if (textDiff && cur.content && item.content && cur.content !== item.content) {
             const copyId = uid('conflict');
-            this.state.entries[copyId] = { ...cur, id: copyId, title: `${cur.title || '无题'} [导入前保留]`, conflictOf: cur.id, deletedAt: null, baseSeq: 0, serverSeq: 0 };
+            this.state.entries[copyId] = {
+              ...cur,
+              id: copyId,
+              title: `${cur.title || '无题'} [导入前保留]`,
+              conflictOf: cur.id,
+              conflictOrigLabel: '导入备份版本',
+              conflictOrigDeviceId: 'import-backup',
+              conflictOrigUpdatedAt: Number(item.updatedAt || 0),
+              conflictOrigWordCount: countNovelWords(item.content),
+              conflictSourceLabel: this.state.settings.deviceName || '本机导入前',
+              conflictSourceDeviceId: this.state.settings.deviceId || '',
+              conflictSourceUpdatedAt: Number(cur.updatedAt || 0),
+              conflictSourceWordCount: countNovelWords(cur.content),
+              deletedAt: null,
+              baseSeq: 0,
+              serverSeq: 0,
+            };
             this.markDirty('entries', copyId); conflicts++;
           }
           this.state.entries[item.id] = { ...cur, ...item, wordCount: countNovelWords(item.content), baseSeq: cur.serverSeq || 0 };

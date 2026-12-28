@@ -63,6 +63,7 @@ const ui = {
   entryLoadWordCount: 0, entryLoadAt: 0,
   unlocked: false, unlockedBooks: new Set(), hiddenAt: 0, isComposing: false, ttsActive: false,
   pendingUpdate: null,
+  conflictQueue: [],
   loadedFontFaces: new Map(),
 };
 
@@ -171,6 +172,17 @@ async function drainPendingAfterUnlock() {
     globalThis.__pendingMojianDeepLink = null;
     await globalThis.__mojianDeepLink?.(dl);
   }
+  drainConflictQueue();
+}
+
+function drainConflictQueue() {
+  if (!ui.unlocked || !Array.isArray(ui.conflictQueue) || !ui.conflictQueue.length) return;
+  const dlg = $('#snapshotsDialog');
+  if (dlg?.open && dlg.dataset.conflictOpen === '1') return;
+  const ids = Array.from(new Set(ui.conflictQueue));
+  ui.conflictQueue = [];
+  if (!ids.length) return;
+  editor.openConflictMergeDialog(ids[0], { queue: ids.slice(1), total: ids.length, index: 1 });
 }
 
 function showBootLockState() {
@@ -410,6 +422,7 @@ const appCtx = {
   openChapterMetaDialog: (eid) => openChapterMetaDialogMod(appCtx, eid),
   openAddRelationDialog: (bid) => openAddRelationDialogMod(appCtx, bid),
   openBookSnapshotsModal: (bid) => openBookSnapshotsModalMod(appCtx, bid),
+  openProofreadModal: () => editor.openProofreadModal(),
   openBookDialog: (bid) => openBookDialogMod(appCtx, bid),
   openBookActionSheet: (bid) => openBookActionSheetMod(appCtx, bid),
   openNewVolumeDialog: (bid, k) => openNewVolumeDialogMod(appCtx, bid, k),
@@ -834,7 +847,10 @@ function bindGlobalEvents() {
   $('#desktopExpandBtn')?.addEventListener('click', toggleDesktopSidebar);
   $('#editorSidebarToggle')?.addEventListener('click', toggleDesktopSidebar);
   $('#editorBackBtn')?.addEventListener('click', () => globalThis.__mojianBack());
-  $('#editorSyncBtn')?.addEventListener('click', async () => { const r = await sync.syncNow({ manual: true }); toast(r.ok ? '已同步' : (r.needsPair ? '需要配对码' : '本地已存')); });
+  $('#editorSyncBtn')?.addEventListener('click', async () => {
+    const r = await sync.syncNow({ manual: true });
+    toast(r.ok ? (r.conflicts?.length ? `发现 ${r.conflicts.length} 处冲突，已弹出合并对比` : (sync.status === 'local-ready' ? '本机已存 · 暂无其他设备连接' : '已同步')) : (r.needsPair ? '需要配对码' : '本地已存'));
+  });
   $('#editorReadModeBtn')?.addEventListener('click', () => editor.toggleReadingMode());
   $('#editorClueBadge')?.addEventListener('click', () => editor.openClueQuickPreview());
 
@@ -900,7 +916,6 @@ function bindGlobalEvents() {
     }
   });
 
-  $('#editorProofBtn')?.addEventListener('click', () => editor.openProofreadModal());
   $('#editorTtsBtn')?.addEventListener('click', () => {
     const bar = $('#ttsBar'); if (!bar) return;
     bar.hidden = !bar.hidden;
@@ -1224,8 +1239,19 @@ async function bootstrap() {
   sync = new SyncEngine(store, (ev) => {
     updateSyncBadges();
     if (ev.type === 'conflicts' && ev.conflicts?.length) {
-      toast(`已另存 ${ev.conflicts.length} 处冲突副本，点目录“合并对比”`, 4500);
       renderCurrentView(); renderSidebarTree();
+      const newCopyIds = ev.conflicts.map((c) => c?.copyId).filter(Boolean);
+      if (newCopyIds.length) {
+        ui.conflictQueue = Array.from(new Set([...(ui.conflictQueue || []), ...newCopyIds]));
+        toast(`发现 ${newCopyIds.length} 处版本冲突，已打开合并对比`, 4000);
+        setTimeout(() => drainConflictQueue(), 80);
+      }
+    } else if (ev.type === 'presence') {
+      updateSyncBadges();
+      if (ui.view === 'sync') {
+        const active = document.activeElement;
+        if (!(active && active.matches('textarea, input') && $('#viewSync').contains(active))) renderSyncView();
+      }
     } else if (ev.type === 'data-changed' && ev.pulledChanged) {
       const active = document.activeElement;
       const typing = (ui.view === 'editor' && (active === $('#editorTextarea') || active === $('#editorTitleInput') || active === $('#authorNoteInput')))
