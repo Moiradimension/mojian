@@ -417,9 +417,11 @@ try {
   assert.equal(gotMedia.dataUrl, fakeJpgUrl);
 
   // 3d. Doc #2: /api/cache-latest-apk rejects mirror without 64-hex sha256
+  const { localToken } = await (await fetch(`${base}/api/local-session`)).json();
+  const adminHeaders = { 'Content-Type': 'application/json', 'X-Mojian-Local-Token': localToken };
   const badCache = await fetch(`${base}/api/cache-latest-apk`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: adminHeaders,
     body: JSON.stringify({ url: 'https://mirror.example.com/mojian.apk', version: '2.0.0', allowMirror: true }),
   });
   assert.equal(badCache.status, 400, 'Mirror APK cache without SHA-256 must fail with 400');
@@ -444,7 +446,7 @@ try {
   const seqBeforeRestore = postSync.globalSeq;
   const restRes = await (await fetch(`${base}/api/backups/restore`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: adminHeaders,
     body: JSON.stringify({ name: dailyName }),
   })).json();
   assert.equal(restRes.ok, true);
@@ -462,12 +464,12 @@ try {
   // 3f. NEW-06: PC WebDAV E2EE Push/Pull + ETag 412 Auto-Merge Retry + Missing-Key Guard
   await fetch(`${base}/api/webdav/config`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: adminHeaders,
     body: JSON.stringify({ url: wdBaseUrl, username: 'u', password: 'p', remotePath: 'mojian/sync.json', e2eeKey: 'super-secret-20' }),
   });
   const push1 = await (await fetch(`${base}/api/webdav/action`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: adminHeaders,
     body: JSON.stringify({ action: 'push' }),
   })).json();
   assert.equal(push1.ok, true);
@@ -477,7 +479,7 @@ try {
   // Pulling encrypted remote without e2eeKey must return clear error
   const pullNoKey = await fetch(`${base}/api/webdav/action`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: adminHeaders,
     body: JSON.stringify({ action: 'pull', config: { e2eeKey: '' } }),
   });
   assert.equal(pullNoKey.status, 400);
@@ -489,7 +491,7 @@ try {
   wdFiles.set('/dav/mojian/sync.json', { body: oldRec.body, etag: '"external-device-v99"' });
   const push412 = await (await fetch(`${base}/api/webdav/action`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: adminHeaders,
     body: JSON.stringify({ action: 'push' }),
   })).json();
   assert.equal(push412.ok, true, '412 ETag mismatch should auto-pull and succeed on retry');
@@ -513,7 +515,7 @@ try {
 
   // 3h. NEW-11: Graceful /api/shutdown
   const exitProm = new Promise((r) => srvProc.once('exit', (code) => r(code)));
-  const sdRes = await fetch(`${base}/api/shutdown`, { method: 'POST' });
+  const sdRes = await fetch(`${base}/api/shutdown`, { method: 'POST', headers: adminHeaders });
   assert.equal(sdRes.status, 200);
   const exitCode = await Promise.race([exitProm, new Promise((r) => setTimeout(() => r(-1), 4000))]);
   assert.equal(exitCode, 0, 'Graceful /api/shutdown must exit cleanly with code 0');

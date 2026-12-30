@@ -18,6 +18,7 @@ const suites = [
   'test_v202.mjs',
   'test_v203.mjs',
   'test_v204.mjs',
+  'test_v210.mjs',
 ];
 
 for (const file of suites) {

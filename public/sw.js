@@ -1,5 +1,5 @@
-// Offline-first app shell Service Worker for 墨笺 v2.0.4
-const CACHE_NAME = 'mojian-shell-v44';
+// Offline-first app shell Service Worker for 墨笺 v2.1.0
+const CACHE_NAME = 'mojian-shell-v45';
 const SHELL_FILES = [
   '/',
   '/index.html',
@@ -54,16 +54,23 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/download/')) return;
   if (url.origin !== self.location.origin) return;
+  // Never cache or serve cached URLs carrying pairing tokens (?pair=...)
+  if (url.searchParams.has('pair')) return;
 
+  const isNav = req.mode === 'navigate' || req.destination === 'document';
   event.respondWith(
     fetch(req)
       .then((res) => {
-        if (res && res.status === 200) {
+        if (res && res.status === 200 && res.type === 'basic') {
           const copy = res.clone();
           caches.open(CACHE_NAME).then((cache) => cache.put(req, copy)).catch(() => {});
         }
         return res;
       })
-      .catch(() => caches.match(req).then((hit) => hit || caches.match('/index.html')))
+      .catch(() => caches.match(req).then((hit) => {
+        if (hit) return hit;
+        if (isNav) return caches.match('/index.html');
+        return new Response('', { status: 503, statusText: 'Offline' });
+      }))
   );
 });

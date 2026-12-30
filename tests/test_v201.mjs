@@ -116,7 +116,9 @@ try {
   assert.ok(eng.lastError.includes('127.0.0.1:1'), 'eng.lastError must retain actionable message');
 
   // Graceful shutdown
-  const sd = await fetch(`${base}/api/shutdown`, { method: 'POST' });
+  const { localToken } = await (await fetch(`${base}/api/local-session`)).json();
+  const adminHeaders = { 'Content-Type': 'application/json', 'X-Mojian-Local-Token': localToken };
+  const sd = await fetch(`${base}/api/shutdown`, { method: 'POST', headers: adminHeaders });
   assert.equal(sd.status, 200);
   console.log('✓ 2. Live server ping/hostname, virtual NIC ranking, UDP discovery & sync error diagnostics passed');
 } finally {

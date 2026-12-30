@@ -3,7 +3,7 @@
 import {
   COVER_CATEGORIES, COVER_PRESETS, COVER_POSITIONS, getCoverPreset,
   resolveBookCover, renderBookCoverInnerHtml, renderCoverPresetSwatchHtml,
-  buildCoverStyleAttr, compressCoverImageFile, exportCoverAsJpgBytes,
+  buildCoverStyleAttr, loadCoverImageFile, cropCoverImage, toPos, exportCoverAsJpgBytes,
 } from './covers.js';
 import { escapeHtml, downloadBinaryFile } from './utils.js';
 import { $, $$, openModal } from './modals.js';
@@ -26,7 +26,7 @@ export function buildCoverPayload(state) {
     hideOverlayText: Boolean(state.hideOverlayText && (state.image || state.imageHash)),
     scrim: Number.isFinite(Number(state.scrim)) ? Number(state.scrim) : 36,
     fontScale: Number.isFinite(Number(state.fontScale)) ? Number(state.fontScale) : 100,
-    cropY: Number.isFinite(Number(state.cropY)) ? Number(state.cropY) : 50,
+    cropY: toPos(state.cropY),
   };
 }
 
@@ -55,6 +55,37 @@ export function coverStateFromBook(book, fallbackIdx = 0) {
 }
 
 export function renderCoverEditorSection(state, container, { onChange, getMeta, tap, toast, store }) {
+  // Keep the uncropped image in this editing session only, outside the book payload.
+  let editingRawImage = null;
+  let uploadId = 0;
+  const releaseSource = () => {
+    uploadId++;
+    editingRawImage = null;
+  };
+  container.closest?.('dialog')?.addEventListener('close', releaseSource, { once: true });
+  const clearImage = () => {
+    releaseSource();
+    state.image = '';
+    state.imageHash = '';
+    state.hideOverlayText = false;
+  };
+  const setCrop = (source, cropY) => {
+    state.image = cropCoverImage(source, cropY);
+    state.imageHash = '';
+    editingRawImage = source;
+  };
+  const storeCrop = async () => {
+    if (!editingRawImage || !store?.putMediaDataUrl) return;
+    const image = state.image;
+    try {
+      const hash = await store.putMediaDataUrl(image);
+      // The user may have adjusted the crop again while the media write was pending.
+      if (state.image === image && hash) state.imageHash = hash;
+    } catch {
+      if (state.image === image) toast?.('封面附件保存失败，将随作品保存图片');
+    }
+  };
+
   const render = () => {
     const meta = getMeta ? getMeta() : { title: '未命名', author: '' };
     const filtered = COVER_PRESETS.filter((p) => state.cat === 'all' || p.genre === state.cat);
@@ -154,9 +185,7 @@ export function renderCoverEditorSection(state, container, { onChange, getMeta, 
     $$('[data-cv-cat]', container).forEach((b) => b.addEventListener('click', () => { state.cat = b.dataset.cvCat; render(); }));
     $$('[data-cv-preset]', container).forEach((b) => b.addEventListener('click', () => {
       state.preset = getCoverPreset(b.dataset.cvPreset).id;
-      state.image = '';
-      state.imageHash = '';
-      state.hideOverlayText = false;
+      clearImage();
       tap?.('light'); render(); onChange?.();
     }));
     $('[data-cv-adv]', container)?.addEventListener('toggle', (e) => { state.advOpen = Boolean(e.currentTarget.open); });
@@ -171,11 +200,15 @@ export function renderCoverEditorSection(state, container, { onChange, getMeta, 
       updatePreviewOnly(); onChange?.();
     });
     $('[data-cv-cropy]', container)?.addEventListener('input', (e) => {
-      state.cropY = Number(e.target.value) || 50;
+      const cropY = toPos(e.target.value);
+      if (editingRawImage) setCrop(editingRawImage, cropY);
+      state.cropY = cropY;
       const lbl = e.target.previousElementSibling?.querySelector('strong');
       if (lbl) lbl.textContent = `${state.cropY}%`;
       updatePreviewOnly(); onChange?.();
     });
+    // Store only the final slider position. Until then the payload uses the current JPEG.
+    $('[data-cv-cropy]', container)?.addEventListener('change', storeCrop);
     $('[data-cv-fscale]', container)?.addEventListener('input', (e) => {
       state.fontScale = Number(e.target.value) || 100;
       const lbl = e.target.previousElementSibling?.querySelector('strong');
@@ -211,17 +244,25 @@ export function renderCoverEditorSection(state, container, { onChange, getMeta, 
     $('[data-cv-upload-img]', container)?.addEventListener('click', () => {
       const inp = $('#coverImageInput');
       if (!inp) return;
+      const releaseInput = () => {
+        inp.onchange = null;
+        inp.oncancel = null;
+      };
+      inp.oncancel = releaseInput;
       inp.onchange = async (ev) => {
+        releaseInput();
         const file = ev.target.files?.[0];
         ev.target.value = '';
         if (!file) return;
+        const id = ++uploadId;
         try {
-          const dataUrl = await compressCoverImageFile(file, { cropY: state.cropY });
-          state.image = dataUrl;
-          state.imageHash = store?.putMediaDataUrl ? await store.putMediaDataUrl(dataUrl) : '';
+          const sourceImage = await loadCoverImageFile(file);
+          if (id !== uploadId) return;
+          setCrop(sourceImage, state.cropY);
           tap?.('light');
-          toast?.('已加载高清封面并去重存储');
+          toast?.('已加载高清封面');
           render(); onChange?.();
+          await storeCrop();
         } catch (err) {
           toast?.(err.message || '图片处理失败');
         }
@@ -229,7 +270,7 @@ export function renderCoverEditorSection(state, container, { onChange, getMeta, 
       inp.click();
     });
     $('[data-cv-clear-img]', container)?.addEventListener('click', () => {
-      state.image = ''; state.imageHash = ''; state.hideOverlayText = false; render(); onChange?.();
+      clearImage(); render(); onChange?.();
     });
   };
 

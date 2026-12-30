@@ -4,6 +4,9 @@ import { formatRelativeTime, escapeHtml, isImeComposing, downloadTextFile } from
 import { EMPTY_SVG } from './constants.js';
 import { $, $$, highlightSnippet, openModal } from './modals.js';
 
+const IDEAS_DRAFT_KEY = 'mojian:ideasDraft:v1';
+const searchCaches = new WeakMap();
+
 export function renderIdeasView(ctx) {
   const { store, getSync, ui, isNightMode, tap, toast, navigate, renderSidebarTree } = ctx;
   const rerender = () => renderIdeasView(ctx);
@@ -154,12 +157,44 @@ export function renderIdeasView(ctx) {
   });
 
   const form = $('#ideaForm'), input = $('#ideaInput');
-  form?.addEventListener('submit', (e) => {
+  try { input.value = ui.ideasDraft ?? localStorage.getItem(IDEAS_DRAFT_KEY) ?? ''; }
+  catch { input.value = ui.ideasDraft || ''; }
+  const saveDraft = (text) => {
+    ui.ideasDraft = text;
+    try {
+      if (text) localStorage.setItem(IDEAS_DRAFT_KEY, text);
+      else localStorage.removeItem(IDEAS_DRAFT_KEY);
+    } catch {
+      toast('无法写入本机草稿，内容仅保留在当前窗口');
+    }
+  };
+  input.addEventListener('input', () => saveDraft(input.value));
+  form.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const val = input.value.trim(); if (!val) return;
+    const draft = input.value;
+    const val = draft.trim();
+    if (!val || ui.savingIdea) return;
     tap('light');
-    store.createEntry({ bookId: null, volumeId: null, title: val.split('\n')[0].replace(/^[　\s]+/, '').slice(0, 22) || '断片', content: val, kind: 'idea', status: 'draft' }, { trackWords: true });
-    input.value = ''; getSync()?.scheduleSync(400); toast('已记录'); rerender();
+    ui.savingIdea = true;
+    try {
+      // A failed flush leaves the new record queued. Retry that write without duplicating it.
+      const pending = store.state.entries[ui.pendingIdeaId];
+      if (!pending || pending.deletedAt || pending.kind !== 'idea' || pending.content !== val) {
+        const idea = store.createEntry({ bookId: null, volumeId: null, title: val.split('\n')[0].slice(0, 22) || '断片', content: val, kind: 'idea', status: 'draft' }, { trackWords: true });
+        ui.pendingIdeaId = idea.id;
+      }
+      const result = await store.flush();
+      if (!result.ok) throw result.error || new Error('本机保存失败');
+      ui.pendingIdeaId = null;
+      if ((ui.ideasDraft ?? input.value) === draft) saveDraft('');
+      getSync()?.scheduleSync(400);
+      toast('已记录');
+      if (ui.view === 'ideas') rerender();
+    } catch (err) {
+      toast(`未能保存，草稿已保留（${err.message}）`);
+    } finally {
+      ui.savingIdea = false;
+    }
   });
   input?.addEventListener('keydown', (e) => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); form.requestSubmit(); } });
   $('#ideaFilterInput')?.addEventListener('input', (e) => { ui.ideaSearch = e.target.value; renderListOnly(); });
@@ -204,36 +239,74 @@ export function renderSearchResults(ctx, q, limit = 60) {
     return;
   }
   const ql = q.toLowerCase();
-  const hits = Object.values(store.state.entries)
-    .filter((e) => {
-      if (!matchScope(e)) return false;
-      if (isLockedEntry(e)) return false; // Never leak private locked-book text via global search!
-      return (e.title || '').toLowerCase().includes(ql) || (e.content || '').toLowerCase().includes(ql);
-    })
-    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  let cache = searchCaches.get(store);
+  if (!cache || cache.entries !== store.state.entries) {
+    cache = { entries: store.state.entries, text: new Map() };
+    searchCaches.set(store, cache);
+  }
+  const queryKey = () => {
+    // Local edits and imports advance webdavDirtyVersion. LAN pulls also advance lastPullSeq.
+    const { webdavDirtyVersion, lastPullSeq, lastServerStoreId } = store.state;
+    const storeMutationCounter = store.mutationCounter ?? webdavDirtyVersion;
+    return JSON.stringify([ql, scope, kind, storeMutationCounter, lastPullSeq, lastServerStoreId,
+      Boolean(store.settings.appLockHash), Array.from(ui.unlockedBooks || [])]);
+  };
+  const key = queryKey();
+  if (cache.key !== key) {
+    const hits = [];
+    for (const e of Object.values(store.state.entries)) {
+      if (!store.isEntryVisible(e) || isLockedEntry(e)) {
+        if (e) cache.text.delete(e.id);
+        continue;
+      }
+      if (!matchScope(e)) continue;
+      let text = cache.text.get(e.id);
+      if (!text || text.rev !== e.rev || text.entry !== e) {
+        text = { entry: e, rev: e.rev, titleLower: (e.title || '').toLowerCase(), contentLower: (e.content || '').toLowerCase() };
+        cache.text.set(e.id, text);
+      }
+      if (text.titleLower.includes(ql) || text.contentLower.includes(ql)) hits.push(e);
+    }
+    cache.hits = hits.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    cache.key = key;
+  }
+  const { hits } = cache;
   if (!hits.length) { out.innerHTML = `<div class="empty-box">在 ${escapeHtml(scopeName)}${kindText} 中未找到 “${escapeHtml(q)}”。</div>`; return; }
 
-  const slice = hits.slice(0, limit);
-  out.innerHTML = `<div class="search-result-meta">找到 ${hits.length} 条结果 · ${escapeHtml(scopeName)}${kindText}</div>` + slice.map((e) => {
+  out.innerHTML = `<div class="search-result-meta">找到 ${hits.length} 条结果 · ${escapeHtml(scopeName)}${kindText}</div>`;
+  const rowHtml = (e) => {
+    const text = cache.text.get(e.id);
     const b = e.bookId ? store.state.books[e.bookId] : null;
     const isOrphan = Boolean(e.bookId && !b);
     const kindLbl = isOrphan ? '找回' : (KIND_LABELS[e.kind] || '断片');
     return `<article class="index-row"><button type="button" class="index-row-btn" data-open-hit="${escapeHtml(e.id)}">
-      <div class="index-row-title"><span class="index-code ${isOrphan ? 'conflict' : ''}">${kindLbl}</span>${highlightSnippet(e.title || '无题', q)}</div>
-      <div class="index-row-preview" style="-webkit-line-clamp:3;line-clamp:3;">${highlightSnippet(e.content, q)}</div>
+      <div class="index-row-title"><span class="index-code ${isOrphan ? 'conflict' : ''}">${kindLbl}</span>${highlightSnippet(e.title || '无题', q, e.title ? text.titleLower : undefined)}</div>
+      <div class="index-row-preview" style="-webkit-line-clamp:3;line-clamp:3;">${highlightSnippet(e.content, q, text.contentLower)}</div>
       <div class="index-row-meta"><span>${b ? escapeHtml(b.title) : (isOrphan ? '未关联作品·待恢复' : '断片')}</span><span>${e.wordCount || 0} 字</span></div>
     </button></article>`;
-  }).join('') + (hits.length > limit
-    ? `<div class="btn-row" style="justify-content:center;margin-top:0.8rem;"><button type="button" class="btn-secondary" id="searchMoreBtn">显示更多（还有 ${hits.length - limit} 条）</button></div>`
-    : '');
-
-  $$('[data-open-hit]', out).forEach((btn) => btn.addEventListener('click', () => {
+  };
+  out.onclick = (event) => {
+    const btn = event.target.closest('[data-open-hit]');
+    if (!btn) return;
     const prev = Array.isArray(store.settings.searchHistory) ? store.settings.searchHistory : [];
     store.updateSettings({ searchHistory: [q, ...prev.filter((x) => x !== q)].slice(0, 8) });
     ui.pendingSearchJump = { entryId: btn.dataset.openHit, query: q };
     navigate('editor', { entryId: btn.dataset.openHit });
-  }));
-  $('#searchMoreBtn', out)?.addEventListener('click', () => renderSearchResults(ctx, q, limit + 80));
+  };
+  const appendPage = (start, end) => {
+    out.insertAdjacentHTML('beforeend', hits.slice(start, end).map(rowHtml).join(''));
+    if (end >= hits.length) return;
+    out.insertAdjacentHTML('beforeend', `<div class="btn-row" style="justify-content:center;margin-top:0.8rem;"><button type="button" class="btn-secondary" id="searchMoreBtn">显示更多（还有 ${hits.length - end} 条）</button></div>`);
+    $('#searchMoreBtn', out).addEventListener('click', (event) => {
+      if (cache.entries !== store.state.entries || cache.key !== key || queryKey() !== key) {
+        renderSearchResults(ctx, q, end + 80);
+        return;
+      }
+      event.currentTarget.parentElement.remove();
+      appendPage(end, end + 80);
+    });
+  };
+  appendPage(0, limit);
 }
 
 export function renderSearchView(ctx) {

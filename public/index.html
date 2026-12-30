@@ -55,6 +55,16 @@
       </div>
       <div class="boot-rule" aria-hidden="true"><i class="boot-rule-fill"></i></div>
       <div id="bootCaption" class="boot-caption">静心落笔</div>
+      <section id="storageRecoveryBanner" hidden role="alert">
+        <h2 class="sheet-title">本机文稿读取失败</h2>
+        <p>无法读取 IndexedDB。已暂停写入和同步，未初始化新书库。请检查浏览器存储权限与可用空间。</p>
+        <button type="button" class="btn-primary" id="retryStorageBtn">重试读取</button>
+        <p>导出或导入备份前，会先重试读取并验证解锁，避免导出空库或覆盖原稿。</p>
+        <div class="btn-row">
+          <button type="button" class="btn-secondary" id="recoveryExportBtn">导出备份</button>
+          <button type="button" class="btn-secondary" id="recoveryImportBtn">导入备份</button>
+        </div>
+      </section>
 
       <form id="lockForm" class="boot-lock-form" hidden>
         <label for="lockPinInput" class="boot-lock-label">输入密码解锁</label>
@@ -67,6 +77,15 @@
   </div>
 
   <div id="app" class="app-shell">
+    <div class="storage-notices">
+      <div id="serverRecoveryBanner" class="inline-banner" role="alert" hidden>
+        电脑文稿库损坏，请在电脑端「同步」页从历史自动备份恢复。
+        <button class="mini-btn" type="button" data-nav="sync">打开同步页</button>
+      </div>
+      <div id="rescuedDraftBanner" class="inline-banner" role="alert" hidden>
+        <span></span><button type="button" class="mini-btn" id="dismissRescueBtn">知道了</button>
+      </div>
+    </div>
     <!-- Desktop Left Sidebar (>= 960px) -->
     <aside id="desktopSidebar" class="desktop-sidebar" aria-label="主导航">
       <div class="brand-block">
@@ -142,6 +161,7 @@
           <div class="editor-meta-center">
             <div class="editor-stats-line">
               <span id="editorWordCount">0 字</span>
+              <span id="editorWordDelta"></span>
               <button type="button" class="inline-sync-btn" id="editorSyncBtn" aria-label="同步状态">
                 <span class="led-dot" aria-hidden="true"></span>
                 <span id="editorSyncText">已存</span>
@@ -236,6 +256,7 @@
                 <option value="done">已完成</option>
               </select>
               <span id="editorSubStats" class="sub-stats"></span>
+              <span id="editorTimerSubChip" class="timer-chip" hidden>25:00</span>
               <button type="button" id="editorTargetFlag" class="target-flag" hidden title="修改单章目标"></button>
               <button type="button" id="editorClueBadge" class="target-flag" hidden title="本章命中伏笔">伏笔</button>
               <button type="button" id="editorTtsBtn" class="target-flag" title="朗读本章">听书</button>
@@ -336,6 +357,8 @@
   <div id="editorMoreMenu" popover="auto" class="menu-popover">
     <div focusgroup="menu nomemory" aria-label="章节操作">
       <button type="button" class="menu-item" data-ed-action="read-mode">阅读预览模式</button>
+      <button type="button" class="menu-item" data-ed-action="theme">切换昼夜主题</button>
+      <button type="button" class="menu-item" data-ed-action="reference">细纲与设定</button>
       <button type="button" class="menu-item" data-ed-action="focus">专注模式</button>
       <button type="button" class="menu-item" data-ed-action="para-focus">段落聚焦</button>
       <button type="button" class="menu-item" data-ed-action="typewriter">打字机居中</button>

@@ -37,7 +37,11 @@ function startTestServer(dataDir) {
 }
 
 async function stopTestServer(srv) {
-  try { await fetch(`${srv.base}/api/shutdown`, { method: 'POST' }); } catch { /* ignore */ }
+  try {
+    const { localToken } = await (await fetch(`${srv.base}/api/local-session`)).json();
+    const adminHeaders = { 'Content-Type': 'application/json', 'X-Mojian-Local-Token': localToken };
+    await fetch(`${srv.base}/api/shutdown`, { method: 'POST', headers: adminHeaders });
+  } catch { /* ignore */ }
   await new Promise((r) => setTimeout(r, 150));
   try { srv.proc.kill(); } catch { /* ignore */ }
 }

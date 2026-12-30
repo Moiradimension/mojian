@@ -1,11 +1,11 @@
 // Appearance, Theme, App Lock, Name Generator, Keep-Screen-On & Shortcuts Dialogs for 墨笺 v2.0
 import { PAPER_PRESETS, UI_MODES, NAME_CATEGORIES, renderNameGridHtml } from './constants.js';
 import { generateNameEntries } from './diff.js';
-import { getCurrentAppVersion } from './updater.js';
+import { getCurrentAppVersion, saveDesktopPrefs } from './updater.js';
 import { openPunctCustomizerDialog } from './punct-editor.js';
 import { openDiagDialog } from './diag.js';
 import { $, $$, isApkMode, safeShowModal, openModal } from './modals.js';
-import { escapeHtml, copyText, hashPin } from './utils.js';
+import { escapeHtml, copyText, hashPin, validateHttpsMirrorUrl } from './utils.js';
 
 export function canBiometric() {
   try { return Boolean(globalThis.AndroidBridge?.canUseBiometric?.()); } catch { return false; }
@@ -296,21 +296,27 @@ export function openAppearanceDialog(ctx) {
       toast('已保存默认笔名');
     });
     $('#optQuoteStyle', box)?.addEventListener('change', (e) => { store.updateSettings({ punctPreset: e.target.value }); applySettings(ctx); });
-    $('#optUpdateMirror', box)?.addEventListener('change', (e) => {
-      const val = e.target.value.trim();
-      if (val && !/^https:\/\/[a-z0-9.-]+/i.test(val)) {
-        toast('镜像地址须以 https:// 开头');
+    $('#optUpdateMirror', box)?.addEventListener('change', async (e) => {
+      const input = e.target;
+      const val = input.value.trim();
+      if (val && !validateHttpsMirrorUrl(val)) {
+        input.value = store.settings.updateMirrorUrl || '';
+        toast('请填写公网 HTTPS 镜像地址，不可包含账号、查询参数或片段');
         return;
       }
-      store.updateSettings({ updateMirrorUrl: val });
-      if (!isApkMode() && ['127.0.0.1', 'localhost', '[::1]', '::1'].includes(globalThis.location?.hostname)) {
-        fetch('/api/desktop-prefs', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ updateMirrorUrl: val }),
-        }).catch(() => {});
+      input.disabled = true;
+      try {
+        if (!apk && ['127.0.0.1', 'localhost', '[::1]', '::1'].includes(globalThis.location?.hostname)) {
+          await saveDesktopPrefs({ updateMirrorUrl: val });
+        }
+        store.updateSettings({ updateMirrorUrl: val });
+        toast(val ? '已设置更新镜像' : '已清除镜像，恢复直连');
+      } catch (err) {
+        input.value = store.settings.updateMirrorUrl || '';
+        toast(err.message || '保存镜像设置失败');
+      } finally {
+        input.disabled = false;
       }
-      toast(val ? '已设置更新镜像' : '已清除镜像，恢复直连');
     });
     $('#optShortcutsBtn', box)?.addEventListener('click', openShortcutsDialog);
     $('#optDiagBtn', box)?.addEventListener('click', () => openDiagDialog({ appVersion: getCurrentAppVersion().version, toast }));

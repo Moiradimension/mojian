@@ -65,8 +65,9 @@ export function computeStatsSummary(store, focusBookId = null) {
 
 export function openStatsDialog({ store, navigate, initialBookId = null, checkBookUnlocked = null }) {
   let selBookId = initialBookId;
-  const render = (bodyEl, dlg) => {
+  const render = (bodyEl, dlg, expanded = false) => {
     const st = computeStatsSummary(store, selBookId);
+    const visibleChapters = expanded ? st.chapters : st.chapters.slice(0, 150);
     selBookId = st.activeBook?.id || null;
     bodyEl.innerHTML = `
       <div class="stat-ledger" style="margin-top:0;">
@@ -108,8 +109,13 @@ export function openStatsDialog({ store, navigate, initialBookId = null, checkBo
           <span class="field-label" style="margin:0;">章节字数分布（点按可直达）</span>
           ${st.books.length > 1 ? `<select id="statsBookSelect" class="compact-select">${st.books.map((b) => `<option value="${escapeHtml(b.id)}" ${b.id === selBookId ? 'selected' : ''}>${escapeHtml(b.title)}</option>`).join('')}</select>` : ''}
         </div>
-        <div class="stats-ch-list">
-          ${st.chapters.length ? st.chapters.slice(0, 150).map((c) => {
+        ${st.chapters.length > 150 ? `
+          <div class="btn-row">
+            <span class="muted-note">${expanded ? `已显示全部 ${st.chapters.length} 章` : `共 ${st.chapters.length} 章，当前显示前 150 章`}</span>
+            <button type="button" class="mini-btn" id="statsToggleChapters" aria-expanded="${expanded}" aria-controls="statsChapterList">${expanded ? '收起至前 150 章' : `展开全部 ${st.chapters.length} 章`}</button>
+          </div>` : ''}
+        <div class="stats-ch-list" id="statsChapterList">
+          ${visibleChapters.length ? visibleChapters.map((c) => {
             const pct = Math.max(2, Math.round(((c.wordCount || 0) / st.chMax) * 100));
             const warn = c.wordCount === 0 || c.wordCount < 500 || c.wordCount > 6000;
             return `<button type="button" class="stats-ch-row" data-stats-open-entry="${escapeHtml(c.id)}">
@@ -122,6 +128,10 @@ export function openStatsDialog({ store, navigate, initialBookId = null, checkBo
       ` : ''}
     `;
     $('#statsBookSelect', bodyEl)?.addEventListener('change', (e) => { selBookId = e.target.value; render(bodyEl, dlg); });
+    $('#statsToggleChapters', bodyEl)?.addEventListener('click', () => {
+      render(bodyEl, dlg, !expanded);
+      $('#statsToggleChapters', bodyEl)?.focus({ preventScroll: true });
+    });
     $$('[data-stats-open-entry]', bodyEl).forEach((btn) => btn.addEventListener('click', () => {
       const eid = btn.dataset.statsOpenEntry;
       const ent = store.state.entries[eid];

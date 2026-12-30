@@ -1,12 +1,62 @@
 // Views 1 & 2: Shelf Ledger, Full Volume-Grouped Desktop Sidebar Tree & Book Directory (Corkboard Drag + Optimized Alias Relations) for 墨笺 v2.0
-import { STATUS_LABELS } from './storage.js';
+import { STATUS_LABELS, KIND_LABELS } from './storage.js';
 import { STATUS_CODES, EMPTY_SVG } from './constants.js';
 import { renderBookCoverInnerHtml, buildCoverStyleAttr } from './covers.js';
 import { extractCharacterAliases } from './proofread.js';
 import { openStatsDialog } from './stats.js';
 import { openUpdateDialog } from './updater.js';
 import { $, $$, isApkMode, pad3, openModal, confirmModal } from './modals.js';
-import { formatRelativeTime, formatNumber, escapeHtml, stripForPreview, downloadTextFile } from './utils.js';
+import { countNovelWords, formatRelativeTime, formatNumber, escapeHtml, stripForPreview, downloadTextFile } from './utils.js';
+
+const byOrder = (a, b) => (a.order ?? 0) - (b.order ?? 0) || (a.createdAt ?? 0) - (b.createdAt ?? 0);
+const byRecent = (a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
+
+function buildLibraryIndex(store) {
+  const byBook = new Map(), byBookKind = new Map(), byVolume = new Map();
+  const bookWords = new Map(), bookChapterCount = new Map(), volCounts = new Map();
+  const orphans = new Map(), trash = [], conflicts = [], recents = [];
+  const append = (map, key, entry) => {
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push(entry);
+  };
+  for (const e of Object.values(store.state.entries)) {
+    if (!e || e.purged) continue;
+    const b = store.state.books[e.bookId];
+    if (e.deletedAt) {
+      if (!e.bookId || (b && !b.purged)) trash.push(e);
+      continue;
+    }
+    if (!store.isEntryVisible(e)) continue;
+    if (e.bookId && !b) orphans.set(e.id, e);
+    if (e.conflictOf) conflicts.push(e);
+    if (recents.length < 6 || byRecent(e, recents[5]) < 0) {
+      recents.push(e);
+      recents.sort(byRecent);
+      if (recents.length > 6) recents.pop();
+    }
+    if (!b) continue;
+    append(byBook, e.bookId, e);
+    if (!byBookKind.has(e.bookId)) byBookKind.set(e.bookId, new Map());
+    append(byBookKind.get(e.bookId), e.kind, e);
+    const v = store.state.volumes[e.volumeId];
+    // Invalid references stay in the owning book's unvolumed group.
+    if (v && !v.deletedAt && !v.purged && v.bookId === e.bookId && v.kind === e.kind) {
+      append(byVolume, v.id, e);
+      volCounts.set(v.id, byVolume.get(v.id).length);
+    }
+    if (e.kind === 'chapter') {
+      bookWords.set(e.bookId, (bookWords.get(e.bookId) || 0) + (e.wordCount ?? countNovelWords(e.content)));
+      bookChapterCount.set(e.bookId, (bookChapterCount.get(e.bookId) || 0) + 1);
+    }
+  }
+  return { byBook, byBookKind, byVolume, bookWords, bookChapterCount, volCounts, orphans, trash, conflicts, recents };
+}
+
+function orderedEntries(index, store, bookId, kind) {
+  const ranks = new Map(store.listVolumes(bookId, kind).map((v, i) => [v.id, i]));
+  const rank = (e) => ranks.get(e.volumeId) ?? ranks.size;
+  return (index.byBookKind.get(bookId)?.get(kind) || []).sort((a, b) => rank(a) - rank(b) || byOrder(a, b));
+}
 
 // Full volume-grouped collapsible desktop sidebar tree (no more 20-chapter truncation!)
 export function renderSidebarTree(ctx) {
@@ -18,23 +68,24 @@ export function renderSidebarTree(ctx) {
     tree.innerHTML = `<div class="tree-section-label">作品</div><p class="muted-note" style="padding:0 1.15rem;">暂无作品。</p>`;
     return;
   }
+  const index = buildLibraryIndex(store);
   const activeEntry = ui.activeEntryId ? store.state.entries[ui.activeEntryId] : null;
   const html = [`<div class="tree-section-label">作品</div>`];
   for (const b of books) {
     const isLocked = Boolean(b.locked && store.settings.appLockHash && !ui.unlockedBooks?.has(b.id));
     html.push(`<button type="button" class="tree-book-btn" data-open-book="${escapeHtml(b.id)}">
       <span class="tree-entry-title">${b.locked ? '🔒 ' : ''}${escapeHtml(b.title)}</span>
-      <span class="tree-count">${formatNumber(store.bookWordCount(b.id))}</span>
+      <span class="tree-count">${formatNumber(index.bookWords.get(b.id) || 0)}</span>
     </button>`);
     if (!isLocked && (ui.activeBookId === b.id || books.length === 1)) {
       const vols = store.listVolumes(b.id, 'chapter');
       const volIds = new Set(vols.map((v) => v.id));
       for (const vol of vols) {
-        const chs = store.listEntries({ bookId: b.id, volumeId: vol.id, kind: 'chapter' });
+        const chs = (index.byVolume.get(vol.id) || []).sort(byOrder);
         const hasActive = Boolean(activeEntry && activeEntry.volumeId === vol.id);
         const shouldOpen = hasActive || vols.length === 1;
         html.push(`<details class="tree-vol-group" ${shouldOpen ? 'open' : ''}>
-          <summary class="tree-vol-summary"><span>${escapeHtml(vol.title)}</span><span class="tree-count">${chs.length}</span></summary>
+          <summary class="tree-vol-summary"><span>${escapeHtml(vol.title)}</span><span class="tree-count">${index.volCounts.get(vol.id) || 0}</span></summary>
           ${chs.map((ch) => {
             const isActive = ui.view === 'editor' && ui.activeEntryId === ch.id;
             return `<button type="button" class="tree-entry-btn ${isActive ? 'active' : ''}" data-open-entry="${escapeHtml(ch.id)}">
@@ -44,7 +95,7 @@ export function renderSidebarTree(ctx) {
           }).join('')}
         </details>`);
       }
-      const orphans = store.listEntries({ bookId: b.id, kind: 'chapter' }).filter((c) => !volIds.has(c.volumeId));
+      const orphans = (index.byBookKind.get(b.id)?.get('chapter') || []).filter((c) => !volIds.has(c.volumeId)).sort(byOrder);
       orphans.forEach((ch) => {
         const isActive = ui.view === 'editor' && ui.activeEntryId === ch.id;
         html.push(`<button type="button" class="tree-entry-btn ${isActive ? 'active' : ''}" data-open-entry="${escapeHtml(ch.id)}">
@@ -79,10 +130,11 @@ export function renderShelf(ctx) {
   const today = store.getTodayStats();
   const streak = store.getStreakDays();
   const pct = Math.min(100, Math.round((today.words / Math.max(1, today.goal)) * 100));
-  const recents = store.listRecentEntries(6);
+  const index = buildLibraryIndex(store);
+  const { recents, conflicts: conflictEntries } = index;
   const lastEntry = store.state.lastEntryId ? store.state.entries[store.state.lastEntryId] : null;
-  const continueEntry = lastEntry && !lastEntry.deletedAt && !lastEntry.purged ? lastEntry : recents[0] || null;
-  const trashCount = store.listTrash().length + store.listTrashBooks().length;
+  const continueEntry = store.isEntryVisible(lastEntry) ? lastEntry : recents[0] || null;
+  const trashCount = index.trash.length + store.listTrashBooks().length;
   const nowDate = new Date();
   const todayLabel = `${nowDate.getMonth() + 1}月${nowDate.getDate()}日`;
   const hmMode = store.settings.heatmapMode === '365' ? '365' : '35';
@@ -93,19 +145,17 @@ export function renderShelf(ctx) {
   const lastSafeAt = Math.max(store.state.lastSyncAt || 0, store.state.lastBackupAt || 0, store.settings.webdavLocal?.lastSyncAt || 0);
   const daysSinceBackup = lastSafeAt ? Math.floor((Date.now() - lastSafeAt) / 86400000) : 0;
   const showBackupHint = isApkMode() && lastSafeAt > 0 && daysSinceBackup >= 7;
-  const conflictEntries = Object.values(store.state.entries).filter((e) => store.isEntryVisible(e) && e.conflictOf);
-  const orphanEntries = store.listOrphanEntries ? store.listOrphanEntries() : [];
+  const orphanEntries = [...index.orphans.values()].sort(byRecent);
 
   const isBookMasked = (b) => Boolean(b?.locked && store.settings.appLockHash && !ui.unlockedBooks?.has(b.id));
 
   const booksHtml = books.length
     ? books.map((b, i) => {
-        const chList = store.listEntries({ bookId: b.id, kind: 'chapter' });
-        const wc = store.bookWordCount(b.id);
-        const chCount = chList.length;
-        const noteCount = store.listEntries({ bookId: b.id, kind: 'character' }).length + store.listEntries({ bookId: b.id, kind: 'outline' }).length + store.listEntries({ bookId: b.id, kind: 'world' }).length;
+        const wc = index.bookWords.get(b.id) || 0;
+        const chCount = index.bookChapterCount.get(b.id) || 0;
+        const noteCount = (index.byBook.get(b.id) || []).filter((e) => ['character', 'outline', 'world'].includes(e.kind)).length;
         const prog = b.targetWords ? Math.min(100, Math.round((wc / b.targetWords) * 100)) : 0;
-        const latestCh = [...chList].sort((a, z) => (z.updatedAt || 0) - (a.updatedAt || 0))[0] || null;
+        const latestCh = index.byBookKind.get(b.id)?.get('chapter')?.reduce((latest, e) => byRecent(e, latest) < 0 ? e : latest);
         const masked = isBookMasked(b);
         return `<article class="book-card" data-book-card="${escapeHtml(b.id)}">
           <button type="button" class="book-cover" style="${buildCoverStyleAttr(b, i)}" data-open-book="${escapeHtml(b.id)}" aria-label="打开 ${escapeHtml(b.title)}">
@@ -171,7 +221,7 @@ export function renderShelf(ctx) {
       <div class="card-action-row">
         <button type="button" class="mini-btn" data-open-entry="${escapeHtml(e.id)}">查看</button>
         <button type="button" class="mini-btn" data-export-orphan="${escapeHtml(e.id)}">导出 .TXT</button>
-        ${allBooks.length ? `<button type="button" class="mini-btn active" data-move-to-book="${escapeHtml(e.id)}">归入作品</button>` : ''}
+        <button type="button" class="mini-btn active" data-assign-orphan="${escapeHtml(e.id)}">归入作品</button>
       </div>
     </article>`).join('')}</div>
   </details>` : '';
@@ -283,41 +333,62 @@ export function renderShelf(ctx) {
     downloadTextFile(`墨笺找回章节-${new Date().toISOString().slice(0, 10)}.txt`, body, 'text/plain;charset=utf-8');
     toast(`已导出 ${orphanEntries.length} 篇找回章节`);
   });
-  $('#orphanAssignAllBtn')?.addEventListener('click', async () => {
-    const curOrphans = store.listOrphanEntries ? store.listOrphanEntries() : [];
-    if (!curOrphans.length) return;
+  const assignOrphans = async (entries) => {
+    if (!entries.length) return;
     const booksNow = store.listBooks();
+    const kinds = new Set(entries.map((e) => e.kind));
+    const adopt = async (bid, preferredId) => {
+      const book = store.state.books[bid];
+      if (!book || book.deletedAt || book.purged) { toast('目标作品已不可用'); return false; }
+      const vols = store.listVolumes(bid);
+      const destinations = new Map();
+      let moved = 0;
+      for (const { id } of entries) {
+        const e = store.state.entries[id];
+        if (!store.isOrphanEntry(e)) continue;
+        const kind = e.kind || 'chapter';
+        if (!destinations.has(kind)) {
+          const vol = vols.find((v) => v.id === preferredId && v.kind === kind)
+            || vols.find((v) => v.kind === kind)
+            || store.createVolume({ bookId: bid, title: KIND_LABELS[kind] || '第一卷', kind });
+          const siblings = store.listEntries({ bookId: bid, volumeId: vol.id, kind });
+          destinations.set(kind, { id: vol.id, next: siblings.reduce((n, x) => Math.max(n, (x.order ?? 0) + 1), 0) });
+        }
+        const target = destinations.get(kind);
+        store.updateEntry(id, { bookId: bid, volumeId: target.id, kind, order: target.next++ });
+        moved++;
+      }
+      const saved = await store.flush();
+      if (saved.ok === false) { toast('本机保存失败，请检查存储空间'); return false; }
+      ctx.getSync?.()?.scheduleSync(300);
+      toast(`已将 ${moved} 篇归入《${book.title}》${moved < entries.length ? `，跳过 ${entries.length - moved} 篇已变更条目` : ''}`);
+      renderShelf(ctx); ctx.renderSidebarTree?.();
+    };
     if (!booksNow.length) {
       const { book, firstVolId } = store.createBook({ title: '找回的章节', subtitle: '自动恢复未关联作品的条目' });
-      curOrphans.forEach((e) => store.updateEntry(e.id, { bookId: book.id, volumeId: e.volumeId && store.state.volumes[e.volumeId] ? e.volumeId : firstVolId }));
-      await store.flush();
-      ctx.getSync?.()?.scheduleSync(300);
-      toast(`已创建《${book.title}》并归入 ${curOrphans.length} 篇章节`);
-      renderShelf(ctx); ctx.renderSidebarTree?.();
-      return;
+      return adopt(book.id, firstVolId);
     }
-    const initBookId = booksNow[0].id;
-    const volOpts = (bid) => store.listVolumes(bid).map((v) => `<option value="${escapeHtml(v.id)}">${escapeHtml(v.title)}</option>`).join('');
+    const volOpts = (bid) => store.listVolumes(bid).filter((v) => kinds.has(v.kind))
+      .map((v) => `<option value="${escapeHtml(v.id)}">${escapeHtml(v.title)}（${KIND_LABELS[v.kind] || '其他'}）</option>`).join('')
+      || '<option value="">自动创建同类型分卷</option>';
     openModal({
-      title: `将 ${curOrphans.length} 篇找回章节归入作品`,
+      title: `将 ${entries.length} 篇找回章节归入作品`,
       bodyHtml: `<label for="oaBook" class="field-label" style="margin-top:0;">目标作品</label>
         <select id="oaBook" class="full-input">${booksNow.map((b) => `<option value="${escapeHtml(b.id)}">${escapeHtml(b.title)}</option>`).join('')}</select>
         <label for="oaVol" class="field-label">目标分卷</label>
-        <select id="oaVol" class="full-input">${volOpts(initBookId)}</select>`,
+        <select id="oaVol" class="full-input">${volOpts(booksNow[0].id)}</select>
+        ${kinds.size > 1 ? '<p class="muted-note">其他类型的条目将归入各自的同类型分卷。</p>' : ''}`,
       onMount: (form) => {
         $('#oaBook', form).addEventListener('change', (ev) => { $('#oaVol', form).innerHTML = volOpts(ev.target.value); });
       },
-      onSubmit: async (form) => {
-        const bid = $('#oaBook', form).value;
-        const vid = $('#oaVol', form).value || store.listVolumes(bid, 'chapter')[0]?.id || store.createVolume({ bookId: bid, title: '第一卷', kind: 'chapter' }).id;
-        curOrphans.forEach((e) => store.updateEntry(e.id, { bookId: bid, volumeId: vid }));
-        await store.flush();
-        ctx.getSync?.()?.scheduleSync(300);
-        toast(`已将 ${curOrphans.length} 篇找回章节归入作品`);
-        renderShelf(ctx); ctx.renderSidebarTree?.();
-      },
+      onSubmit: (form) => adopt($('#oaBook', form).value, $('#oaVol', form).value),
     });
-  });
+  };
+  $('#orphanAssignAllBtn')?.addEventListener('click', () => assignOrphans(store.listOrphanEntries()));
+  $$('[data-assign-orphan]', container).forEach((btn) => btn.addEventListener('click', () => {
+    const e = store.state.entries[btn.dataset.assignOrphan];
+    if (store.isOrphanEntry(e)) assignOrphans([e]);
+  }));
 
   const renderHmDetail = (idx) => {
     const d = hmDays[idx];
@@ -358,16 +429,36 @@ export function renderBookView(ctx) {
 
   const container = $('#viewBook');
   const book = store.state.books[ui.activeBookId];
-  if (!book || book.deletedAt) { navigate('shelf'); return; }
+  if (!book || book.deletedAt || book.purged) { navigate('shelf'); return; }
 
-  const wc = store.bookWordCount(book.id);
+  const index = buildLibraryIndex(store);
+  const wc = index.bookWords.get(book.id) || 0;
   const tab = ui.activeBookTab || 'chapter';
+  const prev = ui.batchScope;
+  if (prev && (prev.bookId !== book.id || prev.tab !== tab || prev.filter !== ui.worldFilter)) {
+    ui.batchSelected.clear();
+    if (prev.bookId !== book.id || prev.tab !== tab) ui.batchMode = false;
+  }
+  ui.batchScope = { bookId: book.id, tab, filter: ui.worldFilter };
+  const filterClue = (e) => tab !== 'world' || ui.worldFilter === 'all' || (e.clueStatus || 'pending') === ui.worldFilter;
+  const visible = new Set((index.byBookKind.get(book.id)?.get(tab) || []).filter(filterClue).map((e) => e.id));
+  const selectedIds = () => {
+    if (!ui.batchMode || ui.activeBookId !== book.id || (ui.activeBookTab || 'chapter') !== tab) return [];
+    for (const id of ui.batchSelected) {
+      const e = store.state.entries[id];
+      if (!visible.has(id) || !store.isEntryVisible(e) || e.bookId !== book.id || e.kind !== tab || !filterClue(e)) {
+        ui.batchSelected.delete(id);
+      }
+    }
+    return [...ui.batchSelected];
+  };
+  selectedIds();
   const tabs = [['chapter', '正文'], ['outline', '大纲'], ['character', '人物'], ['world', '设定/伏笔'], ['timeline', '时间线'], ['relations', '关系'], ['trash', '回收站']];
 
   let bodyHtml = '';
 
   if (tab === 'timeline') {
-    let chs = store.listEntries({ bookId: book.id, kind: 'chapter' });
+    let chs = orderedEntries(index, store, book.id, 'chapter');
     if (ui.timelineSort === 'story') {
       chs = [...chs].sort((a, b) => {
         const ta = String(a.storyTime || '').trim();
@@ -403,8 +494,8 @@ export function renderBookView(ctx) {
       : `<div class="empty-box">${EMPTY_SVG}暂无章节时间线。</div>`);
   } else if (tab === 'relations') {
     // Optimized O(C × chapters) single-pass alias-aware co-occurrence computation (5.5× faster on 2M-word novels!)
-    const chars = store.listEntries({ bookId: book.id, kind: 'character' }).slice(0, 12);
-    const chs = store.listEntries({ bookId: book.id, kind: 'chapter' });
+    const chars = orderedEntries(index, store, book.id, 'character').slice(0, 12);
+    const chs = index.byBookKind.get(book.id)?.get('chapter') || [];
     const manualRels = Array.isArray(book.relations) ? book.relations : [];
     if (chars.length < 2) {
       bodyHtml = `<div class="empty-box">${EMPTY_SVG}请先在「人物」中添加至少 2 位角色，即可自动共现绘图并标注手动关系。</div>`;
@@ -463,7 +554,7 @@ export function renderBookView(ctx) {
       <div class="ledger-list">${manualRels.map((rel, rIdx) => `<div class="setting-row"><span><strong>${escapeHtml(rel.a)}</strong> ↔ <strong>${escapeHtml(rel.b)}</strong> · <span style="color:var(--accent);font-weight:600;">${escapeHtml(rel.label)}</span>${rel.chapterRef ? ` <span class="muted-note" style="margin:0;">(${escapeHtml(rel.chapterRef)})</span>` : ''}</span><button type="button" class="mini-btn" data-del-rel="${rIdx}">删</button></div>`).join('')}${edges.filter((e) => !e.label).sort((a, b) => b.co - a.co).map((e) => `<div class="setting-row"><span><strong>${escapeHtml(names[e.i])}</strong> ↔ <strong>${escapeHtml(names[e.j])}</strong></span><span class="mono" style="color:var(--ink-muted);">共现 ${e.co} 章</span></div>`).join('')}${(!edges.length && !manualRels.length) ? `<p class="muted-note">尚未检测到共现或手动关系标签。</p>` : ''}</div>`;
     }
   } else if (tab === 'trash') {
-    const deleted = store.listTrash().filter((e) => e.bookId === book.id);
+    const deleted = index.trash.filter((e) => e.bookId === book.id).sort((a, b) => b.deletedAt - a.deletedAt);
     bodyHtml = deleted.length
       ? `<div class="btn-row" style="margin:0 0 0.75rem;"><button type="button" class="btn-danger" id="emptyBookTrashBtn">清空回收站 (${deleted.length})</button></div>
          <div class="ledger-list">${deleted.map((e) => `
@@ -495,8 +586,6 @@ export function renderBookView(ctx) {
     }
 
     const volIds = new Set(vols.map((v) => v.id));
-    const filterClue = (e) => tab !== 'world' || ui.worldFilter === 'all' || (e.clueStatus || 'pending') === ui.worldFilter;
-    const allVisibleIds = [];
     const batchOn = Boolean(ui.batchMode);
 
     if (batchOn) {
@@ -513,7 +602,6 @@ export function renderBookView(ctx) {
     }
 
     const rowHtml = (e, idx, total) => {
-      allVisibleIds.push(e.id);
       const checked = ui.batchSelected.has(e.id);
       const clueBadge = tab === 'world' ? `<button type="button" class="mini-btn mono" data-cycle-clue="${escapeHtml(e.id)}">${e.clueStatus === 'resolved' ? '已回收' : e.clueStatus === 'planted' ? '已埋' : '待构思'}</button>` : '';
       return `<article class="index-row ${batchOn ? 'index-row-with-chk' : ''}" draggable="${!batchOn}" data-drag-id="${escapeHtml(e.id)}">
@@ -550,11 +638,10 @@ export function renderBookView(ctx) {
 
     const useCork = !batchOn && (tab === 'chapter' || tab === 'outline') && ui.bookViewMode === 'cork';
     bodyHtml += vols.map((vol) => {
-      const list = store.listEntries({ bookId: book.id, volumeId: vol.id, kind: tab }).filter(filterClue);
+      const list = (index.byVolume.get(vol.id) || []).filter(filterClue).sort(byOrder);
       const vw = list.reduce((s, e) => s + (e.wordCount || 0), 0);
       const innerList = useCork
         ? `<div class="corkboard-grid">${list.map((e, i) => {
-            allVisibleIds.push(e.id);
             const stCls = e.status === 'done' ? 'is-done' : (e.status === 'wip' ? 'is-wip' : '');
             return `<button type="button" class="cork-card ${stCls}" draggable="true" data-drag-id="${escapeHtml(e.id)}" data-open-entry="${escapeHtml(e.id)}" data-entry-menu-lp="${escapeHtml(e.id)}">
               <div class="cork-card-head"><span class="index-code">${String(i + 1).padStart(2, '0')}</span><span class="cork-card-title">${escapeHtml(e.title || '无题')}</span></div>
@@ -580,7 +667,7 @@ export function renderBookView(ctx) {
       </details>`;
     }).join('');
 
-    const orphans = store.listEntries({ bookId: book.id, kind: tab }).filter((e) => !volIds.has(e.volumeId)).filter(filterClue);
+    const orphans = (index.byBookKind.get(book.id)?.get(tab) || []).filter((e) => !volIds.has(e.volumeId) && filterClue(e)).sort(byOrder);
     if (orphans.length) {
       bodyHtml += `<details class="volume-group" open><summary data-drop-vol=""><span>未分卷 (${orphans.length})</span></summary><div class="volume-body">${orphans.map((e, i) => rowHtml(e, i, orphans.length)).join('')}</div></details>`;
     }
@@ -597,7 +684,6 @@ export function renderBookView(ctx) {
       <button type="button" class="btn-secondary" id="bookSnapshotsBtn">整书快照</button>
       <button type="button" class="btn-secondary" data-open-export="${escapeHtml(book.id)}">导出</button>
     </div>`;
-    ui._bookVisibleIds = allVisibleIds;
   }
 
   container.innerHTML = `
@@ -643,9 +729,8 @@ export function renderBookView(ctx) {
   });
   $('#batchExitBtn')?.addEventListener('click', () => { ui.batchMode = false; ui.batchSelected.clear(); renderBookView(ctx); });
   $('#batchAllBtn')?.addEventListener('click', () => {
-    const all = ui._bookVisibleIds || [];
-    if (ui.batchSelected.size >= all.length) ui.batchSelected.clear();
-    else all.forEach((id) => ui.batchSelected.add(id));
+    if (selectedIds().length >= visible.size) ui.batchSelected.clear();
+    else visible.forEach((id) => ui.batchSelected.add(id));
     renderBookView(ctx);
   });
   $$('[data-batch-chk]', container).forEach((chk) => chk.addEventListener('change', () => {
@@ -659,36 +744,43 @@ export function renderBookView(ctx) {
     renderBookView(ctx);
   }));
   $$('[data-batch-status]', container).forEach((btn) => btn.addEventListener('click', async () => {
-    if (!ui.batchSelected.size) { toast('请先勾选条目'); return; }
+    const ids = selectedIds();
+    if (!ids.length) { toast('请先勾选条目'); return; }
     const st = btn.dataset.batchStatus;
-    ui.batchSelected.forEach((id) => store.updateEntry(id, { status: st }));
+    ids.forEach((id) => store.updateEntry(id, { status: st }));
     await store.flush(); getSync()?.scheduleSync(300);
-    toast(`已将 ${ui.batchSelected.size} 篇设为${STATUS_LABELS[st]}`);
+    toast(`已将 ${ids.length} 篇设为${STATUS_LABELS[st]}`);
     ui.batchMode = false; ui.batchSelected.clear(); renderBookView(ctx);
   }));
   $('#batchMoveVolBtn')?.addEventListener('click', () => {
-    if (!ui.batchSelected.size) { toast('请先勾选条目'); return; }
+    const requested = new Set(selectedIds());
+    if (!requested.size) { toast('请先勾选条目'); return; }
     const vols = store.listVolumes(book.id, tab);
     if (!vols.length) { toast('请先新建目标分卷'); return; }
     openModal({
-      title: `移动 ${ui.batchSelected.size} 篇至分卷`,
+      title: `移动 ${requested.size} 篇至分卷`,
       bodyHtml: `<label for="bmvSel" class="field-label" style="margin-top:0;">目标分卷</label><select id="bmvSel" class="full-input">${vols.map((v) => `<option value="${escapeHtml(v.id)}">${escapeHtml(v.title)}</option>`).join('')}</select>`,
       onSubmit: async (form) => {
-        const tv = $('#bmvSel', form).value;
-        ui.batchSelected.forEach((id) => store.moveEntryToVolume(id, tv));
+        const targetVolId = $('#bmvSel', form).value;
+        let moved = 0;
+        for (const id of selectedIds()) {
+          if (requested.has(id) && store.moveEntryToVolume(id, targetVolId)) moved++;
+        }
         await store.flush(); getSync()?.scheduleSync(300);
-        toast(`已移动 ${ui.batchSelected.size} 篇`);
+        const skipped = requested.size - moved;
+        toast(`已移动 ${moved} 篇${skipped ? `，跳过 ${skipped} 篇（已在目标卷或条目、分卷有变化）` : ''}`);
         ui.batchMode = false; ui.batchSelected.clear(); renderBookView(ctx); renderSidebarTree();
       },
     });
   });
   $('#batchDelBtn')?.addEventListener('click', async () => {
-    if (!ui.batchSelected.size) { toast('请先勾选条目'); return; }
-    const n = ui.batchSelected.size;
-    if (await confirmModal('批量移入回收站', `确定将选中的 ${n} 篇移入回收站吗？`, '移入回收站', true)) {
-      ui.batchSelected.forEach((id) => store.softDeleteEntry(id));
+    const requested = new Set(selectedIds());
+    if (!requested.size) { toast('请先勾选条目'); return; }
+    if (await confirmModal('批量移入回收站', `确定将选中的 ${requested.size} 篇移入回收站吗？`, '移入回收站', true)) {
+      const ids = selectedIds().filter((id) => requested.has(id));
+      ids.forEach((id) => store.softDeleteEntry(id));
       await store.flush(); getSync()?.scheduleSync(300);
-      toast(`已移入回收站 ${n} 篇`);
+      toast(`已移入回收站 ${ids.length} 篇`);
       ui.batchMode = false; ui.batchSelected.clear(); renderBookView(ctx); renderSidebarTree();
     }
   });

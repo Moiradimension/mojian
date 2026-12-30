@@ -21,12 +21,16 @@ namespace MoJianDesktop
         private const string RunRegPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string RunRegName = "MoJianSync";
         private static int _serverPort = 3780;
+        private static int _reportedPort;
+        private static readonly long StartedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         private static string BaseUrl { get { return "http://127.0.0.1:" + _serverPort; } }
 
         private static Process _nodeProc;
         private static IntPtr _jobHandle = IntPtr.Zero;
         private static bool _ownsNode;
         private static NotifyIcon _tray;
+        private static Form _uiControl;
+        private static readonly Dictionary<int, string> LocalTokens = new Dictionary<int, string>();
         private static string _appDir;
         private static string _profileDir;
         private static string _mirrorDir;
@@ -44,10 +48,13 @@ namespace MoJianDesktop
             Application.SetCompatibleTextRenderingDefault(false);
 
             bool startInTray = false;
-            foreach (string a in args)
+            SetPreferredPort(Environment.GetEnvironmentVariable("MOJIAN_PREFERRED_PORT"));
+            for (int i = 0; i < args.Length; i++)
             {
-                if (string.Equals(a, "--tray", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(args[i], "--tray", StringComparison.OrdinalIgnoreCase))
                     startInTray = true;
+                else if (string.Equals(args[i], "--preferred-port", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                    SetPreferredPort(args[i + 1]);
             }
 
             bool createdNew;
@@ -87,6 +94,9 @@ namespace MoJianDesktop
                     return;
                 }
 
+                _uiControl = new Form { ShowInTaskbar = false, TopMost = true, Opacity = 0, StartPosition = FormStartPosition.CenterScreen };
+                // Create the handle here so Invoke always targets the STA thread.
+                IntPtr uiHandle = _uiControl.Handle;
                 SetupTray();
 
                 var listener = new Thread(ListenForShowSignal);
@@ -108,7 +118,15 @@ namespace MoJianDesktop
 
                 Application.ApplicationExit += (s, e) => Cleanup();
                 Application.Run();
+                _uiControl.Dispose();
             }
+        }
+
+        private static void SetPreferredPort(string value)
+        {
+            int port;
+            if (int.TryParse(value, out port) && port >= 3780 && port <= 3790)
+                _serverPort = port;
         }
 
         private static void ListenForShowSignal()
@@ -284,11 +302,48 @@ namespace MoJianDesktop
             _tray.BalloonTipClicked += (s, e) => OpenAppWindow();
         }
 
+        private const int SW_RESTORE = 9;
+        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int length);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr hWnd, StringBuilder name, int length);
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int command);
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        private static bool FocusExistingAppWindow()
+        {
+            IntPtr found = IntPtr.Zero;
+            var buffer = new StringBuilder(256);
+            EnumWindows((hWnd, unused) =>
+            {
+                if (!IsWindowVisible(hWnd) || GetWindowText(hWnd, buffer, buffer.Capacity) == 0) return true;
+                // Ignore editors, Explorer and ordinary browser tabs with a browser suffix.
+                if (buffer.ToString() != "墨笺") return true;
+                if (GetClassName(hWnd, buffer, buffer.Capacity) == 0 ||
+                    !buffer.ToString().StartsWith("Chrome_WidgetWin_", StringComparison.Ordinal)) return true;
+                found = hWnd;
+                return false;
+            }, IntPtr.Zero);
+            if (found == IntPtr.Zero) return false;
+            ShowWindow(found, SW_RESTORE);
+            SetForegroundWindow(found);
+            return true;
+        }
+
         private static void OpenAppWindow(string pathAndQuery = "/?desktop=1")
         {
             try
             {
                 if (!EnsureServerRunning()) return;
+                if (pathAndQuery == "/?desktop=1" && FocusExistingAppWindow()) return;
                 string url = BaseUrl + pathAndQuery;
                 if (!string.IsNullOrEmpty(_browserExe))
                 {
@@ -416,15 +471,21 @@ namespace MoJianDesktop
                         ShowTip("已是最新版本", "当前桌面端 v" + cur + "。");
                         return;
                     }
-                    DialogResult choice = MessageBox.Show(
-                        "发现墨笺新版本 v" + latest + "（当前 v" + cur + "）。\n\n"
+                    string prompt = "发现墨笺新版本 v" + latest + "（当前 v" + cur + "）。\n\n"
                         + "点「是」立即自动下载校验并重启更新（自动备份 data/，不丢稿件）；\n"
                         + "点「否」打开 GitHub 下载页面；\n"
-                        + "点「取消」暂不更新。",
-                        "墨笺 · 发现新版本",
-                        MessageBoxButtons.YesNoCancel,
-                        MessageBoxIcon.Information
-                    );
+                        + "点「取消」暂不更新。";
+                    DialogResult choice = (DialogResult)_uiControl.Invoke(new Func<DialogResult>(() =>
+                    {
+                        _uiControl.Show();
+                        try
+                        {
+                            SetForegroundWindow(_uiControl.Handle);
+                            return MessageBox.Show(_uiControl, prompt, "墨笺 · 发现新版本",
+                                MessageBoxButtons.YesNoCancel, MessageBoxIcon.Information);
+                        }
+                        finally { _uiControl.Hide(); }
+                    }));
                     if (choice == DialogResult.No)
                     {
                         Process.Start(new ProcessStartInfo(htmlUrl) { UseShellExecute = true });
@@ -631,6 +692,34 @@ namespace MoJianDesktop
 
         private static bool TriggerBreakawayUpdaterAndExit(string scriptPath, string zipPath, string sha256, int port, bool cleanupZip)
         {
+            try
+            {
+                scriptPath = Path.GetFullPath(scriptPath);
+                string expectedScript = Path.GetFullPath(Path.Combine(_appDir, "更新桌面端.ps1"));
+                if (!string.Equals(scriptPath, expectedScript, StringComparison.OrdinalIgnoreCase) ||
+                    !File.Exists(scriptPath) || (File.GetAttributes(scriptPath) & FileAttributes.ReparsePoint) != 0)
+                    throw new InvalidDataException("不允许的更新脚本路径: " + scriptPath);
+
+                zipPath = Path.GetFullPath(zipPath);
+                string tempRoot = Path.GetFullPath(Path.GetTempPath()).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                if (!zipPath.StartsWith(tempRoot, StringComparison.OrdinalIgnoreCase) ||
+                    !zipPath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) ||
+                    zipPath.IndexOf(':', tempRoot.Length) >= 0 || !File.Exists(zipPath))
+                    throw new InvalidDataException("不允许的更新包路径: " + zipPath);
+                // GetFullPath normalizes '..' but does not resolve links or junctions.
+                for (string path = zipPath; path.Length >= tempRoot.Length; path = Path.GetDirectoryName(path))
+                {
+                    if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                        throw new InvalidDataException("更新包路径包含重解析点: " + path);
+                }
+                if (!string.IsNullOrEmpty(sha256) && !System.Text.RegularExpressions.Regex.IsMatch(sha256, @"\A[a-fA-F0-9]{64}\z"))
+                    throw new InvalidDataException("无效的 SHA-256 参数");
+            }
+            catch (Exception ex)
+            {
+                LogUpdate("拒绝启动更新: " + ex.Message);
+                return false;
+            }
             int selfPid = Process.GetCurrentProcess().Id;
             string psArgs = "-NoProfile -ExecutionPolicy Bypass -File \"" + scriptPath + "\""
                 + " -ZipPath \"" + zipPath + "\""
@@ -780,7 +869,7 @@ namespace MoJianDesktop
             TcpListener listener = null;
             try
             {
-                listener = new TcpListener(IPAddress.Loopback, port);
+                listener = new TcpListener(IPAddress.Any, port);
                 listener.Start();
                 return true;
             }
@@ -794,6 +883,27 @@ namespace MoJianDesktop
         private static bool EnsureServerRunning()
         {
             string localVer = GetLocalPackageVersion();
+            if (!TryEnsureServerRunning(localVer)) return false;
+            if (_reportedPort == _serverPort) return true;
+            try
+            {
+                var status = new {
+                    pid = Process.GetCurrentProcess().Id,
+                    port = _serverPort,
+                    version = localVer,
+                    startedAt = StartedAt
+                };
+                string tempDir = Environment.GetEnvironmentVariable("TEMP") ?? Path.GetTempPath();
+                File.WriteAllText(Path.Combine(tempDir, "mojian-desktop-port.json"),
+                    Json.Serialize(status), new UTF8Encoding(false));
+                _reportedPort = status.port;
+            }
+            catch (Exception ex) { LogUpdate("无法写入桌面端口信息: " + ex.Message); }
+            return true;
+        }
+
+        private static bool TryEnsureServerRunning(string localVer)
+        {
             string runningVer;
             if (TryPingMojian(_serverPort, out runningVer))
             {
@@ -817,16 +927,19 @@ namespace MoJianDesktop
             string nodeExe = FindNodeExe();
             if (string.IsNullOrEmpty(nodeExe)) return false;
 
-            // Choose port 3780 if free; otherwise fall back to 3782..3790 if another app occupies 3780
+            // A preferred port may be busy after an update, including when 3780 is free again.
             int chosenPort = _serverPort;
             if (!IsPortFree(chosenPort))
             {
-                int[] fallbacks = { 3782, 3783, 3784, 3785, 3786, 3787, 3788, 3789, 3790 };
+                int[] fallbacks = { 3780, 3782, 3783, 3784, 3785, 3786, 3787, 3788, 3789, 3790 };
                 foreach (int cand in fallbacks)
                 {
+                    if (cand == _serverPort) continue;
                     string v;
                     if (TryPingMojian(cand, out v))
                     {
+                        if (!string.IsNullOrEmpty(localVer) && !string.Equals(localVer, v, StringComparison.OrdinalIgnoreCase))
+                            continue;
                         _serverPort = cand;
                         return true;
                     }
@@ -875,6 +988,7 @@ namespace MoJianDesktop
         private static string HttpGet(string url, int timeoutMs)
         {
             var req = (HttpWebRequest)WebRequest.Create(url);
+            req.AllowAutoRedirect = false;
             req.Timeout = timeoutMs;
             req.ReadWriteTimeout = timeoutMs;
             using (var resp = (HttpWebResponse)req.GetResponse())
@@ -884,20 +998,56 @@ namespace MoJianDesktop
             }
         }
 
+        private static string GetLocalCsrfToken(int port)
+        {
+            lock (LocalTokens)
+            {
+                string token;
+                if (LocalTokens.TryGetValue(port, out token)) return token;
+                string raw = HttpGet("http://127.0.0.1:" + port + "/api/local-session", 2000);
+                token = GetDictStr(Json.Deserialize<Dictionary<string, object>>(raw), "localToken");
+                if (string.IsNullOrWhiteSpace(token)) throw new InvalidDataException("缺少本机会话令牌");
+                LocalTokens[port] = token;
+                return token;
+            }
+        }
+
         private static string HttpPostJson(string url, string jsonBody, int timeoutMs = 3000)
         {
-            var req = (HttpWebRequest)WebRequest.Create(url);
-            req.Method = "POST";
-            req.ContentType = "application/json; charset=utf-8";
-            req.Timeout = timeoutMs;
-            req.ReadWriteTimeout = timeoutMs;
-            byte[] data = Encoding.UTF8.GetBytes(jsonBody);
-            req.ContentLength = data.Length;
-            using (var os = req.GetRequestStream()) os.Write(data, 0, data.Length);
-            using (var resp = (HttpWebResponse)req.GetResponse())
-            using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+            var uri = new Uri(url);
+            bool local = uri.Host == "127.0.0.1" || string.Equals(uri.Host, "localhost", StringComparison.OrdinalIgnoreCase);
+            byte[] data = Encoding.UTF8.GetBytes(string.IsNullOrEmpty(jsonBody) ? "{}" : jsonBody);
+            for (int attempt = 0; ; attempt++)
             {
-                return sr.ReadToEnd();
+                var req = (HttpWebRequest)WebRequest.Create(uri);
+                req.Method = "POST";
+                req.ContentType = "application/json; charset=utf-8";
+                req.Timeout = timeoutMs;
+                req.ReadWriteTimeout = timeoutMs;
+                req.ContentLength = data.Length;
+                if (local)
+                {
+                    req.AllowAutoRedirect = false;
+                    req.Headers["X-Mojian-Local-Token"] = GetLocalCsrfToken(uri.Port);
+                }
+                try
+                {
+                    using (var os = req.GetRequestStream()) os.Write(data, 0, data.Length);
+                    using (var resp = (HttpWebResponse)req.GetResponse())
+                    using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    {
+                        return sr.ReadToEnd();
+                    }
+                }
+                catch (WebException ex)
+                {
+                    using (var response = ex.Response as HttpWebResponse)
+                    {
+                        if (!local || response == null || response.StatusCode != HttpStatusCode.Forbidden) throw;
+                        lock (LocalTokens) LocalTokens.Remove(uri.Port);
+                        if (attempt != 0) throw;
+                    }
+                }
             }
         }
 

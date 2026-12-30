@@ -88,6 +88,13 @@ export const COVER_POSITIONS = [
 ];
 
 const DEFAULT_ROTATION = ['ink', 'linen', 'jade', 'rose'];
+const COVER_IMAGE_RE = /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=\s]+$/i;
+const validImage = (src) => typeof src === 'string' && COVER_IMAGE_RE.test(src) ? src : '';
+
+export const toPos = (v, fb = 50) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : fb;
+};
 
 export function getCoverPreset(id) {
   return COVER_PRESETS.find((p) => p.id === id) || COVER_PRESETS[0];
@@ -111,14 +118,13 @@ export function resolveBookCover(book, fallbackIndex = 0) {
   const customFg = validHex(raw?.customFg);
   const customAccent = validHex(raw?.customAccent);
   const imageHash = typeof raw?.imageHash === 'string' && /^[a-f0-9]{64}$/i.test(raw.imageHash) ? raw.imageHash : '';
-  const inlineImg = typeof raw?.image === 'string' && /^data:image\/(jpeg|png|webp);base64,/i.test(raw.image) ? raw.image : '';
-  const image = inlineImg || (imageHash ? resolveMediaDataUrl(imageHash) : '');
+  const image = validImage(raw?.image) || (imageHash ? validImage(resolveMediaDataUrl(imageHash)) : '');
   const titleBreak = typeof raw?.titleBreak === 'string' ? raw.titleBreak : '';
   const authorBreak = typeof raw?.authorBreak === 'string' ? raw.authorBreak : '';
   const hideOverlayText = Boolean(raw?.hideOverlayText && image);
   const scrim = Number.isFinite(Number(raw?.scrim)) ? Math.max(0, Math.min(85, Number(raw.scrim))) : 36;
   const fontScale = Number.isFinite(Number(raw?.fontScale)) ? Math.max(75, Math.min(130, Number(raw.fontScale))) : 100;
-  const cropY = Number.isFinite(Number(raw?.cropY)) ? Math.max(0, Math.min(100, Number(raw.cropY))) : 50;
+  const cropY = toPos(raw?.cropY);
 
   return {
     presetId: preset.id,
@@ -265,7 +271,7 @@ export function renderBookCoverInnerHtml(book, fallbackIndex = 0, { isPreview = 
   const scrimAlpha = (cv.scrim / 100).toFixed(2);
   const scrimTop = Math.min(0.85, cv.scrim / 100 * 0.72).toFixed(2);
   const bgHtml = cv.image
-    ? `<img class="bc-img" src="${cv.image}" style="object-position:50% ${cv.cropY}%;" alt="" aria-hidden="true" />${cv.hideOverlayText ? '' : `<span class="bc-img-scrim" style="background:linear-gradient(180deg, rgba(0,0,0,${scrimTop}) 0%, rgba(0,0,0,${(cv.scrim / 100 * 0.45).toFixed(2)}) 46%, rgba(0,0,0,${scrimAlpha}) 100%);" aria-hidden="true"></span>`}`
+    ? `<img class="bc-img" src="${escapeHtml(cv.image)}" style="object-position:50% ${cv.cropY}%;" alt="" aria-hidden="true" />${cv.hideOverlayText ? '' : `<span class="bc-img-scrim" style="background:linear-gradient(180deg, rgba(0,0,0,${scrimTop}) 0%, rgba(0,0,0,${(cv.scrim / 100 * 0.45).toFixed(2)}) 46%, rgba(0,0,0,${scrimAlpha}) 100%);" aria-hidden="true"></span>`}`
     : `<svg class="bc-motif" viewBox="0 0 100 140" preserveAspectRatio="none" aria-hidden="true">${motifSvgBody(cv.preset.motif, cv.lineHex, cv.accent, cv.pos)}</svg>`;
 
   if (cv.hideOverlayText) return bgHtml;
@@ -338,8 +344,7 @@ export function buildCoverStyleAttr(book, fallbackIndex = 0) {
   return `--bc-bg:${cv.bg};--bc-fg:${cv.fg};--bc-accent:${cv.accent};--bc-line:${cv.preset.line};`;
 }
 
-// Client-side image compression: crops with adjustable vertical focus (cropY 0..100%) to 600×840 HD JPEG (~50-95 KB)
-export function compressCoverImageFile(file, { cropY = 50 } = {}) {
+export function loadCoverImageFile(file) {
   return new Promise((resolve, reject) => {
     if (!file || !/^image\//i.test(file.type || '')) return reject(new Error('请选择图片文件 (.jpg / .png / .webp)'));
     const reader = new FileReader();
@@ -347,38 +352,40 @@ export function compressCoverImageFile(file, { cropY = 50 } = {}) {
     reader.onload = () => {
       const img = new Image();
       img.onerror = () => reject(new Error('图片格式无法解析'));
-      img.onload = () => {
-        const targetW = 600, targetH = 840;
-        const canvas = document.createElement('canvas');
-        canvas.width = targetW;
-        canvas.height = targetH;
-        const ctx = canvas.getContext('2d');
-        const srcRatio = img.width / Math.max(1, img.height);
-        const dstRatio = targetW / targetH;
-        let sx = 0, sy = 0, sw = img.width, sh = img.height;
-        const pct = Math.max(0, Math.min(100, Number(cropY) || 50)) / 100;
-        if (srcRatio > dstRatio) {
-          sw = img.height * dstRatio;
-          sx = (img.width - sw) / 2;
-        } else {
-          sh = img.width / dstRatio;
-          sy = (img.height - sh) * pct;
-        }
-        ctx.fillStyle = '#222';
-        ctx.fillRect(0, 0, targetW, targetH);
-        ctx.drawImage(img, sx, sy, sw, sh, 0, 0, targetW, targetH);
-        let quality = 0.84;
-        let dataUrl = canvas.toDataURL('image/jpeg', quality);
-        while (dataUrl.length > 180_000 && quality > 0.45) {
-          quality -= 0.08;
-          dataUrl = canvas.toDataURL('image/jpeg', quality);
-        }
-        resolve(dataUrl);
-      };
+      img.onload = () => resolve(img);
       img.src = String(reader.result);
     };
     reader.readAsDataURL(file);
   });
+}
+
+// Crop from the decoded source every time, keeping the preview and saved JPEG identical.
+export function cropCoverImage(img, cropY = 50) {
+  const canvas = document.createElement('canvas');
+  canvas.width = 600;
+  canvas.height = 840;
+  const ctx = canvas.getContext('2d');
+  const width = img.naturalWidth || img.width;
+  const height = img.naturalHeight || img.height;
+  const ratio = canvas.width / canvas.height;
+  const sw = Math.min(width, height * ratio);
+  const sh = Math.min(height, width / ratio);
+  const sx = (width - sw) / 2;
+  const sy = (height - sh) * toPos(cropY) / 100;
+  ctx.fillStyle = '#222';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+  let quality = 0.84;
+  let dataUrl = canvas.toDataURL('image/jpeg', quality);
+  while (dataUrl.length > 180_000 && quality > 0.45) {
+    quality -= 0.08;
+    dataUrl = canvas.toDataURL('image/jpeg', quality);
+  }
+  return dataUrl;
+}
+
+export async function compressCoverImageFile(file, { cropY = 50 } = {}) {
+  return cropCoverImage(await loadCoverImageFile(file), cropY);
 }
 
 function xmlEsc(s) {

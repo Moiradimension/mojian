@@ -11,6 +11,11 @@ import {
   downloadTextFile, downloadBinaryFile, formatBookAsTxt, formatBookAsMarkdown,
 } from './utils.js';
 
+function bookDeleted(ctx, bookId) {
+  ctx.onBookDeleted?.(bookId);
+  if (ctx.ui.activeBookId === bookId) ctx.ui.activeBookId = null;
+}
+
 export function openExportBookModal(ctx, bookId) {
   const { store, toast } = ctx;
   const book = store.state.books[bookId];
@@ -29,7 +34,7 @@ export function openExportBookModal(ctx, bookId) {
       </div>
       <label for="expPlatSelect" class="field-label">TXT 平台排版规范</label>
       <select id="expPlatSelect" class="full-input">${Object.entries(PLATFORM_PRESETS).map(([k, v]) => `<option value="${k}" ${k === curPlat ? 'selected' : ''}>${v.label}</option>`).join('')}</select>
-      ${chapterVols.length ? `<div class="field-label" style="margin-top:0.85rem;">包含正文卷（默认全选）</div>
+      ${chapterVols.length ? `<div class="field-label" style="margin-top:0.85rem;">包含正文卷（全选时含未分卷，全部取消仅导出未分卷）</div>
       ${chapterVols.map((v) => `<label class="setting-row" style="justify-content:flex-start;gap:0.5rem;"><input type="checkbox" class="exp-vol-chk" value="${escapeHtml(v.id)}" checked /><span>${escapeHtml(v.title)}</span></label>`).join('')}` : ''}
       <p class="muted-note" style="margin-top:0.6rem;">.DOCX 为标准 OOXML 文档，Word / WPS 原生打开无警告；.EPUB 3 含独立卷扉页、二级目录与所见即所得封面。</p>
     `,
@@ -41,15 +46,25 @@ export function openExportBookModal(ctx, bookId) {
       $$('[data-exp-fmt]', form).forEach((b) => b.addEventListener('click', () => {
         const fmt = b.dataset.expFmt;
         const selVols = new Set($$('.exp-vol-chk:checked', form).map((el) => el.value));
-        if (chapterVols.length > 0 && selVols.size === 0) {
-          toast('请至少勾选一个正文卷');
+        const currentVols = store.listVolumes(bookId, 'chapter');
+        const volIds = new Set(currentVols.map((v) => v.id));
+        if (chapterVols.length !== currentVols.length || chapterVols.some((v) => !volIds.has(v.id))) {
+          toast('分卷已变化，请重新打开导出窗口');
           return;
         }
-        const vols = chapterVols.filter((v) => selVols.size === 0 || selVols.has(v.id));
+        const vols = currentVols.filter((v) => selVols.has(v.id));
+        const fullBook = vols.length === currentVols.length;
+        const includeUnvolumed = fullBook || !vols.length;
         const allChs = store.listEntries({ bookId, kind: 'chapter' });
-        const chapters = chapterVols.length === 0
-          ? allChs
-          : allChs.filter((e) => selVols.has(e.volumeId) || (!e.volumeId && selVols.size === chapterVols.length));
+        const chapters = allChs.filter((e) => selVols.has(e.volumeId) || (includeUnvolumed && !volIds.has(e.volumeId)));
+        const expected = Object.values(store.state.entries).filter((e) =>
+          e?.bookId === bookId && e.kind === 'chapter' && store.isEntryVisible(e) &&
+          (fullBook || (vols.length ? selVols.has(e.volumeId) : !volIds.has(e.volumeId)))).length;
+        if (chapters.length !== expected || new Set(chapters.map((e) => e.id)).size !== expected) {
+          toast('章节数量不一致，请重新检查分卷后再导出');
+          return;
+        }
+        if (!chapters.length) { toast('所选范围没有正文章节'); return; }
         const baseName = book.title.replace(/[\\/:*?"<>|]/g, '_');
 
         if (fmt === 'txt') {
@@ -74,61 +89,199 @@ export function openExportBookModal(ctx, bookId) {
   });
 }
 
+function refreshChangedEntries(ctx, ids) {
+  const { ui, store, updateEditorWordCount } = ctx;
+  for (const id of ids) ui.undoCache?.delete?.(id);
+  if (ui.view === 'editor') {
+    const cur = store.state.entries[ui.activeEntryId];
+    if (cur && ids.has(cur.id)) {
+      $('#editorTitleInput').value = cur.title || '';
+      $('#editorTextarea').value = cur.content || '';
+      ctx.resetUndo?.(cur.content);
+      updateEditorWordCount?.();
+    }
+  } else {
+    ctx.renderCurrentView?.();
+  }
+  ctx.renderSidebarTree?.();
+  ctx.getSync()?.scheduleSync(300);
+}
+
+function reportBookRestore(ctx, bookId, result, message) {
+  const ids = new Set(Object.values(ctx.store.state.entries).filter((e) => e.bookId === bookId).map((e) => e.id));
+  refreshChangedEntries(ctx, ids);
+  const copies = result.restoredClonedIds?.length || 0;
+  if (copies) ctx.toast(`${message}。${copies} 篇已跨书移动的章节保留在当前作品中，并已在本书恢复为新副本`, 6000);
+  else ctx.toast(message);
+}
+
+function previewOccurrence(text, start, query) {
+  const end = start + query.length;
+  // At most two UTF-16 units per code point, even for supplementary characters.
+  const before = Array.from(text.slice(Math.max(0, start - 48), start)).slice(-24).join('');
+  const after = Array.from(text.slice(end, end + 48)).slice(0, 24).join('');
+  return `${start > before.length ? '…' : ''}${escapeHtml(before)}<mark class="hit">${escapeHtml(query)}</mark>${escapeHtml(after)}${end + after.length < text.length ? '…' : ''}`;
+}
+
 export function openBookFindReplaceModal(ctx, bookId) {
-  const { store, getSync, ui, toast, updateEditorWordCount } = ctx;
+  const { store, toast } = ctx;
   const book = store.state.books[bookId];
-  if (!book) return;
+  if (!book || book.deletedAt || book.purged) return;
+  let scannedQuery = null;
+  const occurrences = [];
+  const entryRevs = new Map();
   openModal({
     title: `全书查找替换 · ${book.title}`,
     bodyHtml: `
-      <label for="bfFind" class="field-label">查找词（全书所有章节与设定）</label>
+      <label for="bfFind" class="field-label">查找词</label>
       <input id="bfFind" type="text" class="full-input" autofocus placeholder="例如：旧角色名" />
       <label for="bfRep" class="field-label">替换为</label>
-      <input id="bfRep" type="text" class="full-input" placeholder="例如：新角色名" />
-      <div class="btn-row"><button type="button" class="btn-secondary" id="bfPreviewBtn">扫描命中章节</button></div>
-      <div id="bfHits" style="margin-top:0.65rem;max-height:36dvh;overflow-y:auto;"></div>
+      <input id="bfRep" type="text" class="full-input" placeholder="留空将删除勾选的词" />
+      <div class="btn-row" role="group" aria-label="查找范围">
+        <label><input type="checkbox" id="bfInContent" checked /> 正文</label>
+        <label><input type="checkbox" id="bfInTitle" checked /> 标题</label>
+        <label><input type="checkbox" id="bfExcludeMeta" /> 排除人物与设定</label>
+      </div>
+      <div class="btn-row"><button type="button" class="btn-secondary" id="bfPreviewBtn">扫描预览</button>
+        <span id="bfCount" class="muted-note" aria-live="polite">请先扫描</span></div>
+      <div id="bfHits" style="margin-top:0.65rem;max-height:36dvh;overflow-y:auto;overflow-wrap:anywhere;"></div>
     `,
-    footerHtml: `<button type="submit" value="cancel" class="btn-secondary">取消</button><button type="submit" value="ok" class="btn-primary">替换勾选章节</button>`,
+    footerHtml: `<button type="submit" value="cancel" class="btn-secondary">取消</button><button type="submit" value="ok" id="bfSubmit" class="btn-primary" disabled>替换勾选处</button>`,
     onMount: (form) => {
+      const box = $('#bfHits', form), find = $('#bfFind', form);
+      const submit = $('#bfSubmit', form), count = $('#bfCount', form);
+      const updateCount = () => {
+        const selected = $$('[data-occ-idx]:checked', box).length;
+        count.textContent = scannedQuery === null ? '请先扫描' : `已选 ${selected} / 共 ${occurrences.length} 处`;
+        submit.disabled = scannedQuery === null || !selected;
+      };
+      const invalidate = () => {
+        scannedQuery = null;
+        entryRevs.clear();
+        occurrences.length = 0;
+        box.replaceChildren();
+        updateCount();
+      };
+      find.addEventListener('input', invalidate);
+      $$('#bfInContent, #bfInTitle, #bfExcludeMeta', form).forEach((c) => c.addEventListener('change', invalidate));
+      box.addEventListener('change', (event) => {
+        const group = event.target.closest('[data-bf-group]');
+        if (!group) return;
+        const all = $('.bf-all', group);
+        const checks = $$('[data-occ-idx]', group);
+        if (event.target === all) checks.forEach((c) => { c.checked = all.checked; });
+        const selected = checks.filter((c) => c.checked).length;
+        all.checked = selected === checks.length;
+        all.indeterminate = selected > 0 && !all.checked;
+        updateCount();
+      });
       $('#bfPreviewBtn', form).addEventListener('click', () => {
-        const q = $('#bfFind', form).value;
-        const box = $('#bfHits', form);
-        if (!q) { box.innerHTML = `<p class="muted-note">请先输入查找词。</p>`; return; }
-        const matches = store.listEntries({ bookId }).filter((e) => (e.content || '').includes(q) || (e.title || '').includes(q));
-        if (!matches.length) { box.innerHTML = `<p class="muted-note">未找到命中。</p>`; return; }
-        box.innerHTML = matches.map((e) => {
-          const cnt = ((e.content || '').split(q).length - 1) + ((e.title || '').split(q).length - 1);
-          return `<label class="setting-row" style="justify-content:flex-start;gap:0.5rem;">
-            <input type="checkbox" class="bf-chk" value="${escapeHtml(e.id)}" checked />
-            <span style="flex:1;min-inline-size:0;"><strong>${escapeHtml(e.title || '无题')}</strong> <span class="mono" style="color:var(--accent);">×${cnt}</span></span>
-          </label>`;
-        }).join('');
+        invalidate();
+        const q = find.value;
+        if (!q) { box.textContent = '请先输入查找词。'; return; }
+        const fields = [];
+        if ($('#bfInTitle', form).checked) fields.push('title');
+        if ($('#bfInContent', form).checked) fields.push('content');
+        if (!fields.length) { box.textContent = '请勾选正文或标题。'; return; }
+        const excludeMeta = $('#bfExcludeMeta', form).checked;
+        const groups = [];
+        for (const e of store.listEntries({ bookId })) {
+          if (excludeMeta && e.kind !== 'chapter' && e.kind !== 'outline') continue;
+          const rows = [];
+          for (const field of fields) {
+            const text = e[field] || '';
+            for (let start = text.indexOf(q); start >= 0; start = text.indexOf(q, start + q.length)) {
+              const idx = occurrences.length;
+              occurrences.push({ id: e.id, field, start });
+              rows.push(`<label class="setting-row" style="justify-content:flex-start;gap:0.5rem;">
+                <input type="checkbox" data-occ-idx="${idx}" checked />
+                <span><small>${field === 'title' ? '标题' : '正文'} · </small>${previewOccurrence(text, start, q)}</span>
+              </label>`);
+            }
+          }
+          if (!rows.length) continue;
+          entryRevs.set(e.id, e.rev || 1);
+          groups.push(`<section data-bf-group><label class="setting-row" style="justify-content:flex-start;gap:0.5rem;">
+            <input type="checkbox" class="bf-all" checked /><strong>${escapeHtml(e.title || '无题')} · ${rows.length} 处</strong>
+          </label>${rows.join('')}</section>`);
+        }
+        scannedQuery = q;
+        box.innerHTML = groups.join('') || '<p class="muted-note">未找到命中。</p>';
+        updateCount();
       });
     },
-    onSubmit: async (form) => {
+    onSubmit: async (form, dlg) => {
+      const submit = $('#bfSubmit', form);
       const q = $('#bfFind', form).value, rep = $('#bfRep', form).value;
-      if (!q) return false;
-      const checked = $$('.bf-chk:checked', form).map((el) => el.value);
-      const targets = checked.length
-        ? checked.map((id) => store.state.entries[id]).filter(Boolean)
-        : store.listEntries({ bookId }).filter((e) => (e.content || '').includes(q) || (e.title || '').includes(q));
-      if (!targets.length) { toast('没有匹配的章节'); return false; }
-      await store.saveBookSnapshot(bookId, `全书替换前 (${q}→${rep})`);
-      let total = 0;
-      for (const e of targets) {
-        await store.saveSnapshot(e, 'auto');
-        const nextC = (e.content || '').split(q).join(rep);
-        const nextT = (e.title || '').split(q).join(rep);
-        total += ((e.content || '').split(q).length - 1) + ((e.title || '').split(q).length - 1);
-        store.updateEntry(e.id, { title: nextT, content: nextC });
+      if (submit.disabled || !q || q !== scannedQuery) return false;
+      if (q === rep) { toast('查找词与替换词相同'); return false; }
+      const targets = new Map();
+      for (const checkbox of $$('[data-occ-idx]:checked', form)) {
+        const hit = occurrences[Number(checkbox.dataset.occIdx)];
+        if (!targets.has(hit.id)) targets.set(hit.id, []);
+        targets.get(hit.id).push(hit);
       }
-      if (ui.view === 'editor' && targets.some((t) => t.id === ui.activeEntryId)) {
-        const cur = store.state.entries[ui.activeEntryId];
-        $('#editorTitleInput').value = cur.title; $('#editorTextarea').value = cur.content;
-        updateEditorWordCount?.();
+      if (!targets.size) { submit.disabled = true; return false; }
+      const controls = $$('input, button', form);
+      controls.forEach((el) => { el.disabled = true; });
+      try {
+        const bkSnap = await store.saveBookSnapshot(bookId, `全书替换前 (${q}→${rep})`);
+        if (!bkSnap) { toast('无法保存整书快照，已取消替换'); return false; }
+        if (!dlg.open || !form.contains(submit)) return false;
+
+        const changed = new Set();
+        let total = 0;
+        for (const [id, hits] of targets) {
+          const live = store.state.entries[id];
+          if (!store.isEntryVisible(live) || live.bookId !== bookId || (live.rev || 1) !== entryRevs.get(id)
+            || hits.some(({ field, start }) => !live[field]?.startsWith(q, start))) continue;
+          // DOM order matches the scan. Build each field backwards without copying the whole string per hit.
+          const patch = {};
+          for (const field of ['title', 'content']) {
+            const parts = [];
+            const text = live[field] || '';
+            let end = text.length;
+            for (let i = hits.length - 1; i >= 0; i--) {
+              const hit = hits[i];
+              if (hit.field !== field) continue;
+              parts.push(text.slice(hit.start + q.length, end), rep);
+              end = hit.start;
+            }
+            if (parts.length) patch[field] = text.slice(0, end) + parts.reverse().join('');
+          }
+          store.updateEntry(id, patch);
+          changed.add(id);
+          total += hits.length;
+        }
+        if (!changed.size) { toast('所选条目已变更，已全部跳过，请重新扫描'); return false; }
+        refreshChangedEntries(ctx, changed);
+        const skipped = targets.size - changed.size;
+        openModal({
+          title: `已替换 ${changed.size} 篇，共 ${total} 处`,
+          bodyHtml: `${skipped ? `<p class="error-note">${skipped} 篇在扫描后发生变化，已跳过，请重新扫描。</p>` : ''}
+            <p class="muted-note">已保存整书快照。撤销会将整本书恢复到替换前的状态。</p>`,
+          footerHtml: `<button type="submit" value="ok" class="btn-secondary" id="bfUndo">撤销本次替换</button><button type="submit" value="cancel" class="btn-primary" autofocus>完成</button>`,
+          onSubmit: async (undoForm) => {
+            const undo = $('#bfUndo', undoForm);
+            if (undo.disabled) return false;
+            undo.disabled = true;
+            try {
+              const result = await store.restoreBookSnapshot(bkSnap.id);
+              if (!result || result.ok === false) throw new Error(result?.error || '无法读取替换前快照');
+              reportBookRestore(ctx, bookId, result, '已撤销本次替换');
+            } catch (err) {
+              toast(`撤销失败，${err.message}`);
+              undo.disabled = false;
+              return false;
+            }
+          },
+        });
+      } catch (err) {
+        toast(`替换失败，${err.message}`);
+      } finally {
+        controls.forEach((el) => { el.disabled = false; });
       }
-      getSync()?.scheduleSync(300);
-      toast(`全书已替换 ${targets.length} 篇 / 共 ${total} 处（已自动留底快照）`);
+      return false;
     },
   });
 }
@@ -214,7 +367,7 @@ export function openAddRelationDialog(ctx, bookId) {
 }
 
 export async function openBookSnapshotsModal(ctx, bookId) {
-  const { store, getSync, toast, renderBookView, renderSidebarTree } = ctx;
+  const { store, toast } = ctx;
   const book = store.state.books[bookId]; if (!book) return;
   const snaps = await store.listBookSnapshots(bookId);
   openModal({
@@ -236,7 +389,9 @@ export async function openBookSnapshotsModal(ctx, bookId) {
       $$('[data-restore-bsnap]', form).forEach((btn) => btn.addEventListener('click', async () => {
         if (!await confirmModal('回滚整本书', '将恢复该快照中的分卷与章节内容（当前状态会先自动存一份快照，快照后新建章节移入回收站）。确定继续吗？', '回滚')) return;
         const r = await store.restoreBookSnapshot(btn.dataset.restoreBsnap);
-        if (r) { getSync()?.scheduleSync(300); toast(`已回滚 ${r.chapters} 章 / ${formatNumber(r.words)} 字`); dlg.close(); renderBookView(); renderSidebarTree(); }
+        if (!r || r.ok === false) { toast(r?.error || '无法恢复整书快照'); return; }
+        dlg.close();
+        reportBookRestore(ctx, bookId, r, `已回滚 ${r.chapters} 章 / ${formatNumber(r.words)} 字`);
       }));
     },
   });
@@ -270,8 +425,8 @@ export function openBookDialog(ctx, editBookId = null) {
       $('#baI', form)?.addEventListener('input', updatePrev);
       $('#mDelBookBtn', form)?.addEventListener('click', async () => {
         if (await confirmModal('删除作品', `确定将《${existing.title}》移入回收站吗？`, '删除', true)) {
-          store.deleteBook(existing.id); await store.flush();
-          dlg.close(); getSync()?.scheduleSync(300); toast('已移入回收站'); navigate('shelf');
+          store.deleteBook(existing.id); bookDeleted(ctx, existing.id); await store.flush();
+          dlg.close(); getSync()?.scheduleSync(300); toast('已移入回收站'); if (ctx.ui.view !== 'shelf') navigate('shelf'); else renderCurrentView();
         }
       });
     },
@@ -363,7 +518,7 @@ export function openBookActionSheet(ctx, bookId) {
     else if (act === 'delete') {
       const doDel = async () => {
         if (await confirmModal('删除作品', `确定将《${curBook.title}》移入回收站吗？`, '删除', true)) {
-          store.deleteBook(bookId); await store.flush(); getSync()?.scheduleSync(300); toast('已移入回收站'); renderCurrentView(); renderSidebarTree();
+          store.deleteBook(bookId); bookDeleted(ctx, bookId); await store.flush(); getSync()?.scheduleSync(300); toast('已移入回收站'); renderCurrentView(); renderSidebarTree();
         }
       };
       if (checkBookUnlocked(bookId, doDel)) await doDel();
@@ -559,7 +714,7 @@ export function openGlobalTrashModal(ctx) {
       $$('[data-restore-book]', form).forEach((b) => b.addEventListener('click', async () => { store.restoreBook(b.dataset.restoreBook); await store.flush(); getSync()?.scheduleSync(300); toast('已恢复作品'); dlg.close(); renderCurrentView(); renderSidebarTree(); }));
       $$('[data-purge-book]', form).forEach((b) => b.addEventListener('click', async () => {
         if (await confirmModal('彻底删除作品', '彻底删除该作品、所有章节及其全部历史快照后无法找回！', '彻底删除', true)) {
-          store.purgeBook(b.dataset.purgeBook); await store.flush(); getSync()?.scheduleSync(300); toast('已彻底删除'); dlg.close(); renderCurrentView(); renderSidebarTree();
+          store.purgeBook(b.dataset.purgeBook); bookDeleted(ctx, b.dataset.purgeBook); await store.flush(); getSync()?.scheduleSync(300); toast('已彻底删除'); dlg.close(); renderCurrentView(); renderSidebarTree();
         }
       }));
       $$('[data-restore-modal]', form).forEach((b) => b.addEventListener('click', async () => { store.restoreEntry(b.dataset.restoreModal); await store.flush(); getSync()?.scheduleSync(300); toast('已恢复'); dlg.close(); renderCurrentView(); renderSidebarTree(); }));
@@ -570,7 +725,10 @@ export function openGlobalTrashModal(ctx) {
       }));
       $('#modalEmptyTrashBtn', form)?.addEventListener('click', async () => {
         if (await confirmModal('清空回收站', '彻底删除后无法找回（含关联历史快照），确定清空吗？', '全部清除', true)) {
-          const n = store.emptyTrash(); await store.flush(); dlg.close(); getSync()?.scheduleSync(300); toast(`已彻底删除 ${n} 项`); renderCurrentView(); renderSidebarTree();
+          const purgedBooks = store.listTrashBooks();
+          const n = store.emptyTrash();
+          purgedBooks.forEach((book) => bookDeleted(ctx, book.id));
+          await store.flush(); dlg.close(); getSync()?.scheduleSync(300); toast(`已彻底删除 ${n} 项`); renderCurrentView(); renderSidebarTree();
         }
       });
     },

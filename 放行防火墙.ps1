@@ -10,9 +10,11 @@ if (-not $isAdmin) {
 
 # 1) 优先读取正在运行 server.mjs 的 node.exe 实际路径（兼容自定义盘符如 D:\Program Files\nodejs\node.exe）
 $nodeExe = ''
+$scriptDir = $PSScriptRoot.TrimEnd('\', '/')
+$serverPattern = '(?:^|[\s"])' + [regex]::Escape($scriptDir) + '[\\/]server\.mjs(?=["\s]|$)'
 try {
   $runningNode = Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -and $_.CommandLine -match 'server\.mjs' -and $_.ExecutablePath } |
+    Where-Object { $_.CommandLine -and $_.CommandLine -match $serverPattern -and $_.ExecutablePath } |
     Select-Object -First 1
   if ($runningNode -and (Test-Path -LiteralPath $runningNode.ExecutablePath)) {
     $nodeExe = $runningNode.ExecutablePath

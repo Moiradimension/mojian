@@ -1,12 +1,12 @@
 // In-app update checker, SHA-256 verified mirror/LAN APK downloader & installer for 墨笺 v2.0
-import { escapeHtml } from './utils.js';
+import { escapeHtml, fetchLocalAdmin, validateHttpsMirrorUrl } from './utils.js';
 import { $, isApkMode, openModal } from './modals.js';
 
 const GITHUB_LATEST_API = 'https://api.github.com/repos/Moiradimension/mojian/releases/latest';
 const GITHUB_META_URL = 'https://raw.githubusercontent.com/Moiradimension/mojian/main/release.json';
 const GITHUB_RELEASES_URL = 'https://github.com/Moiradimension/mojian/releases/latest';
 const CHECK_INTERVAL_MS = 12 * 3600 * 1000;
-export const FALLBACK_APP_VERSION = '2.0.4';
+export const FALLBACK_APP_VERSION = '2.1.0';
 
 function normalizeLanBase(raw) {
   const s = String(raw || '').trim().replace(/\/+$/, '');
@@ -16,12 +16,18 @@ function normalizeLanBase(raw) {
 
 function getMirrorInfo(store) {
   const raw = String(store?.settings?.updateMirrorUrl || '').trim().replace(/\/+$/, '');
-  if (!/^https:\/\/[a-z0-9.-]+/i.test(raw)) return { prefix: '', host: '' };
-  try {
-    return { prefix: raw, host: new URL(raw).hostname.toLowerCase() };
-  } catch {
-    return { prefix: '', host: '' };
-  }
+  if (!validateHttpsMirrorUrl(raw)) return { prefix: '', host: '' };
+  const url = new URL(raw);
+  return { prefix: url.href.replace(/\/+$/, ''), host: url.hostname.toLowerCase() };
+}
+
+export async function saveDesktopPrefs(prefs) {
+  const mirror = String(prefs.updateMirrorUrl || '').trim();
+  if (mirror && !validateHttpsMirrorUrl(mirror)) throw new Error('请填写有效的公网 HTTPS 镜像前缀');
+  const resp = await fetchLocalAdmin('', '/api/desktop-prefs', prefs);
+  const data = await resp.json();
+  if (!resp.ok || !data.ok) throw new Error(data.error || '保存桌面偏好失败');
+  return data;
 }
 
 export function compareSemver(a, b) {
@@ -211,20 +217,93 @@ export async function checkForUpdate({ force = false, store = null, isLocalServe
 
 export async function cacheLatestApkOnPc(info, store) {
   const { host: mirrorHost } = getMirrorInfo(store);
-  const r = await fetch('/api/cache-latest-apk', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      url: info.apkAsset.url,
-      version: info.latestVersion,
-      sha256: info.apkAsset.sha256 || '',
-      allowMirror: Boolean(mirrorHost),
-      mirrorHost,
-    }),
+  const r = await fetchLocalAdmin('', '/api/cache-latest-apk', {
+    url: info.apkAsset.url,
+    version: info.latestVersion,
+    sha256: info.apkAsset.sha256 || '',
+    allowMirror: Boolean(mirrorHost),
+    mirrorHost,
   });
   const j = await r.json().catch(() => ({}));
   if (!r.ok || !j.ok) throw new Error(j.error || '缓存失败');
   return j;
+}
+
+const restartProbeHash = '#mojian-restart-probe';
+const loopbackHosts = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
+
+async function readHealth(origin, mode = 'cors') {
+  const resp = await fetch(origin + '/api/ping', {
+    mode, cache: 'no-store', signal: AbortSignal.timeout(1500),
+    redirect: mode === 'no-cors' ? 'follow' : 'error', credentials: 'omit', referrerPolicy: 'no-referrer',
+  });
+  if (resp.type === 'opaque') return null;
+  if (!resp.ok) return false;
+  const data = await resp.json();
+  return data.ok && data.app === 'mojian' && data.isLocal && data.version ? data.version : false;
+}
+
+// The new port serves /api/ping only to its own origin. A probe frame reads
+// that public health response locally and reports only the version to its parent.
+if (globalThis.location?.hash === restartProbeHash && window.parent !== window &&
+    loopbackHosts.has(location.hostname) && document.referrer) {
+  const parent = new URL(document.referrer);
+  if (parent.hostname === location.hostname && parent.protocol === location.protocol && parent.origin !== location.origin) {
+    const version = await readHealth(location.origin).catch(() => false);
+    window.parent.postMessage({ type: 'mojian-restart', version }, parent.origin);
+    // The parent removes this frame on receipt or timeout. Do not bootstrap a second editor.
+    await new Promise(() => {});
+  }
+}
+
+function readVersionInFrame(origin) {
+  return new Promise(resolve => {
+    const frame = document.createElement('iframe');
+    frame.hidden = true;
+    frame.sandbox = 'allow-scripts allow-same-origin';
+    frame.referrerPolicy = 'origin';
+    const finish = version => {
+      clearTimeout(timer);
+      window.removeEventListener('message', receive);
+      frame.remove();
+      resolve(version);
+    };
+    const receive = event => {
+      if (event.source === frame.contentWindow && event.origin === origin && event.data?.type === 'mojian-restart') {
+        finish(event.data.version);
+      }
+    };
+    const timer = setTimeout(() => finish(false), 2500);
+    window.addEventListener('message', receive);
+    frame.src = origin + '/' + restartProbeHash;
+    document.body.append(frame);
+  });
+}
+
+async function probeRestart(origin, version) {
+  try {
+    const local = origin === globalThis.location.origin;
+    const health = await readHealth(origin, local ? 'same-origin' : 'no-cors');
+    const current = health === null ? await readVersionInFrame(origin) : health;
+    if (typeof current === 'string' && compareSemver(current, version) >= 0) {
+      return { origin, version: current };
+    }
+  } catch { /* server restarting */ }
+  return null;
+}
+
+async function waitForRestart(version) {
+  const original = new URL(globalThis.location.href);
+  const ports = [3780, 3782, 3783, 3784, 3785, 3786, 3787, 3788, 3789, 3790];
+  const alternatives = ports.filter(port => port !== Number(original.port))
+    .map(port => original.protocol + '//' + original.hostname + ':' + port);
+  for (let tick = 1; tick <= 50; tick++) {
+    await new Promise(resolve => setTimeout(resolve, 1200));
+    const origins = tick >= 4 && tick % 2 === 0 ? [original.origin, ...alternatives] : [original.origin];
+    const hit = (await Promise.all(origins.map(origin => probeRestart(origin, version)))).find(Boolean);
+    if (hit) return hit;
+  }
+  return null;
 }
 
 export function openUpdateDialog(info, { store, toast }) {
@@ -262,7 +341,7 @@ export function openUpdateDialog(info, { store, toast }) {
 
   let footerHtml;
   const host = String(globalThis.location?.hostname || '').toLowerCase();
-  const isLoopbackDesktop = !apk && (host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1');
+  const isLoopbackDesktop = !apk && loopbackHosts.has(host);
   const canAutoDesktopUpdate = isLoopbackDesktop && Boolean(info.winAsset?.url);
   if (canNativeInstall) {
     footerHtml = `<button type="button" class="btn-secondary" id="updSkipBtn" style="margin-inline-end:auto;">忽略此版</button>
@@ -339,16 +418,12 @@ export function openUpdateDialog(info, { store, toast }) {
         };
 
         try {
-          const resp = await fetch('/api/apply-desktop-update', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              url: info.winAsset.url,
-              version: info.latestVersion,
-              sha256: info.winAsset.sha256 || '',
-              allowMirror: Boolean(mirrorHost),
-              mirrorHost,
-            }),
+          const resp = await fetchLocalAdmin('', '/api/apply-desktop-update', {
+            url: info.winAsset.url,
+            version: info.latestVersion,
+            sha256: info.winAsset.sha256 || '',
+            allowMirror: Boolean(mirrorHost),
+            mirrorHost,
           });
           const j = await resp.json().catch(() => ({}));
           if (!resp.ok || !j.ok) {
@@ -363,28 +438,18 @@ export function openUpdateDialog(info, { store, toast }) {
           b.textContent = '正在重启更新…';
           toast(`正在自动更新到 v${info.latestVersion}，请稍候…`, 6000);
           // Poll /api/ping until the upgraded server comes back online, then reload
-          let tries = 0;
-          const poll = setInterval(async () => {
-            tries++;
-            try {
-              const pr = await fetch('/api/ping', { cache: 'no-store', signal: AbortSignal.timeout(1500) });
-              if (pr.ok) {
-                const pj = await pr.json().catch(() => null);
-                if (pj?.version && compareSemver(pj.version, info.latestVersion) >= 0) {
-                  clearInterval(poll);
-                  if (fill) fill.style.width = '100%';
-                  if (txt) txt.textContent = `已更新至 v${pj.version}，正在刷新界面…`;
-                  setTimeout(() => globalThis.location.reload(), 500);
-                }
-              }
-            } catch { /* server restarting */ }
-            if (tries >= 50) {
-              clearInterval(poll);
-              b.disabled = false;
-              b.textContent = '重新检测';
-              if (txt) txt.textContent = '等待重启超时：请查看 PowerShell 更新窗口与日志 %TEMP%\\mojian-update.log，或手动重启 墨笺.exe。';
-            }
-          }, 1200);
+          const hit = await waitForRestart(info.latestVersion);
+          if (hit) {
+            if (txt) txt.textContent = `已更新至 v${hit.version}，正在刷新界面…`;
+            setTimeout(() => {
+              if (hit.origin === globalThis.location.origin) globalThis.location.reload();
+              else globalThis.location.replace(hit.origin + '/');
+            }, 500);
+          } else {
+            b.disabled = false;
+            b.textContent = '重新检测';
+            if (txt) txt.textContent = '等待重启超时：请查看 PowerShell 更新窗口与日志 %TEMP%\\mojian-update.log，或手动重启 墨笺.exe。';
+          }
         } catch (err) {
           progStop = true;
           clearInterval(progTimer);

@@ -40,7 +40,11 @@ function startTestServer(dataDir) {
 }
 
 async function stopTestServer(srv) {
-  try { await fetch(`${srv.base}/api/shutdown`, { method: 'POST' }); } catch { /* ignore */ }
+  try {
+    const { localToken } = await (await fetch(`${srv.base}/api/local-session`)).json();
+    const adminHeaders = { 'Content-Type': 'application/json', 'X-Mojian-Local-Token': localToken };
+    await fetch(`${srv.base}/api/shutdown`, { method: 'POST', headers: adminHeaders });
+  } catch { /* ignore */ }
   await new Promise((r) => setTimeout(r, 150));
   try { srv.proc.kill(); } catch { /* ignore */ }
 }
@@ -280,7 +284,7 @@ function setupFakeBrowserGlobals(initialUrl) {
     assert.deepEqual(rOrphan.missingParents.volumes, ['vol-miss-1']);
 
     // Force mirror flush and verify _未归属待恢复/ contains ONLY missing-parent orphan (NOT deleted-parent chapter)
-    await fetch(`${srvO.base}/api/mirror`, { method: 'POST' });
+    await fetch(`${srvO.base}/api/mirror`, { method: 'POST', headers: { 'Content-Type': 'application/json' } });
     const recoveryDir = path.join(dirO, '作品文件', '_未归属待恢复');
     assert.equal(fs.existsSync(recoveryDir), true, 'data/作品文件/_未归属待恢复/ must exist for missing-parent orphan');
     const files = fs.readdirSync(recoveryDir);
@@ -347,14 +351,16 @@ function setupFakeBrowserGlobals(initialUrl) {
     assert.equal(spoofProg, 403, 'Non-loopback Host must get 403 on /api/desktop-update-progress');
 
     // /api/desktop-prefs validation & reflection in /api/desktop-status
+    const { localToken } = await (await fetch(`${srvD.base}/api/local-session`)).json();
+    const adminHeaders = { 'Content-Type': 'application/json', 'X-Mojian-Local-Token': localToken };
     const badPref = await fetch(`${srvD.base}/api/desktop-prefs`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      method: 'POST', headers: adminHeaders,
       body: JSON.stringify({ updateMirrorUrl: 'http://insecure.example.com' }),
     });
     assert.equal(badPref.status, 400, 'HTTP mirror must be rejected');
 
     const okPref = await (await fetch(`${srvD.base}/api/desktop-prefs`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      method: 'POST', headers: adminHeaders,
       body: JSON.stringify({ updateMirrorUrl: 'https://ghproxy.example.com/' }),
     })).json();
     assert.equal(okPref.ok, true);

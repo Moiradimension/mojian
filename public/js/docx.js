@@ -9,8 +9,10 @@ function readI16(dv, off) { return dv.getInt16(off, true); }
 
 function decodeEntities(str) {
   return str
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, h) => String.fromCodePoint(parseInt(h, 16)))
-    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(parseInt(d, 10)))
+    .replace(/&#(?:x([0-9a-f]+)|(\d+));/gi, (raw, hex, decimal) => {
+      const code = hex ? parseInt(hex, 16) : parseInt(decimal, 10);
+      return Number.isInteger(code) && code >= 0 && code <= 0x10FFFF ? String.fromCodePoint(code) : raw;
+    })
     .replace(/&nbsp;/gi, ' ')
     .replace(/&lt;/gi, '<')
     .replace(/&gt;/gi, '>')
@@ -52,6 +54,7 @@ function parseWordXmlText(xml) {
   let cur = '';
   let inText = false;
   let delDepth = 0;
+  let moveFromDepth = 0;
   let instrDepth = 0;
 
   const tokenRe = /<[^>]+>|[^<]+/g;
@@ -59,7 +62,7 @@ function parseWordXmlText(xml) {
   while ((m = tokenRe.exec(xml)) !== null) {
     const tok = m[0];
     if (tok[0] !== '<') {
-      if (inText && delDepth === 0 && instrDepth === 0) {
+      if (inText && moveFromDepth === 0 && delDepth === 0 && instrDepth === 0) {
         cur += decodeEntities(tok);
       }
       continue;
@@ -71,6 +74,13 @@ function parseWordXmlText(xml) {
     const nameMatch = tok.match(/^<\/?(?:[A-Za-z0-9_-]+:)?([A-Za-z0-9_-]+)/);
     if (!nameMatch) continue;
     const tag = nameMatch[1];
+
+    if (tag === 'moveFrom') {
+      if (isClose) moveFromDepth = Math.max(0, moveFromDepth - 1);
+      else if (!selfClose) moveFromDepth++;
+      continue;
+    }
+    if (moveFromDepth) continue;
 
     if (tag === 'del' || tag === 'delText') {
       if (isClose) delDepth = Math.max(0, delDepth - 1);
@@ -103,8 +113,30 @@ async function inflateRaw(compressed) {
     throw new Error('当前环境不支持解压 .docx，请升级浏览器 / WebView 或导入 .txt');
   }
   const stream = new Blob([compressed]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
-  const ab = await new Response(stream).arrayBuffer();
-  return new Uint8Array(ab);
+  const reader = stream.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > 50 * 1024 * 1024) {
+        await reader.cancel().catch(() => {});
+        throw new Error('.docx 正文解压后超过 50 MB，已停止解压');
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
 }
 
 async function extractDocxText(bytes) {
@@ -145,7 +177,11 @@ async function extractDocxText(bytes) {
   const lNameLen = readU16(dv, target.localOff + 26);
   const lExtraLen = readU16(dv, target.localOff + 28);
   const dataStart = target.localOff + 30 + lNameLen + lExtraLen;
-  const compData = bytes.subarray(dataStart, dataStart + target.compSize);
+  const dataEnd = dataStart + target.compSize;
+  if (dataStart < 0 || target.compSize < 0 || dataEnd > bytes.length || dataEnd > cdOffset) {
+    throw new Error('.docx 正文数据损坏或已截断（ZIP 条目越界）');
+  }
+  const compData = bytes.subarray(dataStart, dataEnd);
 
   let xmlBytes;
   if (target.method === 0) xmlBytes = compData;
@@ -255,9 +291,15 @@ function extractRtfText(bytes) {
 // 5. Legacy Binary OLE2 CFBF Word 97-2003 .doc parser (UTF-16LE Piece Table)
 // ---------------------------------------------------------------------------
 function readCfbfStreams(bytes) {
+  if (bytes.length < 512) throw new Error('.doc 文件头已截断');
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const sectorSize = 1 << readU16(dv, 0x1e);
-  const miniSectorSize = 1 << readU16(dv, 0x20);
+  const sectorShift = readU16(dv, 0x1e);
+  const miniSectorShift = readU16(dv, 0x20);
+  if (sectorShift !== 9 && sectorShift !== 12) throw new Error('.doc 扇区大小无效 (sectorShift)');
+  if (miniSectorShift < 4 || miniSectorShift > sectorShift) throw new Error('.doc 迷你扇区大小无效 (miniSectorShift)');
+  const sectorSize = 1 << sectorShift;
+  const miniSectorSize = 1 << miniSectorShift;
+  const maxChain = Math.floor(bytes.length / sectorSize) + 1024;
   const firstDirSector = readU32(dv, 0x30);
   const miniCutoff = readU32(dv, 0x38);
   const firstMiniFatSector = readU32(dv, 0x3c);
@@ -268,30 +310,32 @@ function readCfbfStreams(bytes) {
   const ENDOFCHAIN = 0xfffffffe;
   const FREESECT = 0xffffffff;
 
-  const sectorOffset = (sec) => 512 + sec * sectorSize;
+  const sectorOffset = (sec) => (sec + 1) * sectorSize;
   const readSector = (sec) => {
     const off = sectorOffset(sec);
     return bytes.subarray(off, Math.min(bytes.length, off + sectorSize));
   };
 
-  const maxSectorIdx = Math.ceil((bytes.length - 512) / sectorSize);
+  const maxSectorIdx = Math.floor(bytes.length / sectorSize) - 1;
   // Build DIFAT -> FAT sector list
-  const fatSectors = [];
+  const fatSectors = new Set();
   for (let i = 0; i < 109; i++) {
     const s = readU32(dv, 0x4c + i * 4);
-    if (s !== FREESECT && s !== ENDOFCHAIN && s < maxSectorIdx) fatSectors.push(s);
+    if (s < maxSectorIdx) fatSectors.add(s);
   }
   let difatSec = firstDifatSector;
-  let guard = 0;
+  const seenDifat = new Set();
   const maxDifat = Math.min(numDifatSectors, maxSectorIdx, 4096);
-  while (difatSec !== ENDOFCHAIN && difatSec !== FREESECT && difatSec < maxSectorIdx && guard++ < maxDifat) {
+  while (difatSec < maxSectorIdx && seenDifat.size < maxDifat) {
+    if (seenDifat.has(difatSec)) throw new Error('.doc DIFAT 扇区链循环');
+    seenDifat.add(difatSec);
     const buf = readSector(difatSec);
     if (buf.length < sectorSize) break;
     const ddv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
     const per = sectorSize / 4 - 1;
     for (let i = 0; i < per; i++) {
       const s = readU32(ddv, i * 4);
-      if (s !== FREESECT && s !== ENDOFCHAIN && s < maxSectorIdx) fatSectors.push(s);
+      if (s < maxSectorIdx) fatSectors.add(s);
     }
     difatSec = readU32(ddv, per * 4);
   }
@@ -300,15 +344,18 @@ function readCfbfStreams(bytes) {
   for (const fs of fatSectors) {
     const buf = readSector(fs);
     const fdv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-    for (let i = 0; i + 4 <= buf.length; i += 4) fat.push(readU32(fdv, i));
+    for (let i = 0; i + 4 <= buf.length && fat.length < maxSectorIdx; i += 4) fat.push(readU32(fdv, i));
+    if (fat.length >= maxSectorIdx) break;
   }
 
   const readChain = (startSec, maxLen = Infinity) => {
     const chunks = [];
     let sec = startSec;
     let total = 0;
-    let g = 0;
-    while (sec !== ENDOFCHAIN && sec !== FREESECT && sec < fat.length && g++ < 200000) {
+    const visited = new Set();
+    while (sec < fat.length && total < maxLen) {
+      if (visited.has(sec) || visited.size >= maxChain) throw new Error('.doc FAT 扇区链循环或过长');
+      visited.add(sec);
       const buf = readSector(sec);
       chunks.push(buf);
       total += buf.length;
@@ -355,11 +402,14 @@ function readCfbfStreams(bytes) {
   const getStream = (entry) => {
     if (!entry) return null;
     if (entry.size < miniCutoff && entry.type !== 5 && miniFat.length && miniStream.length) {
+      if (entry.size > miniStream.length) throw new Error('.doc 迷你流长度越界');
       const out = new Uint8Array(entry.size);
       let sec = entry.startSec;
       let off = 0;
-      let g = 0;
-      while (sec !== ENDOFCHAIN && sec !== FREESECT && sec < miniFat.length && off < entry.size && g++ < 200000) {
+      const visited = new Set();
+      while (sec < miniFat.length && off < entry.size) {
+        if (visited.has(sec) || visited.size >= maxChain) throw new Error('.doc miniFAT 扇区链循环或过长');
+        visited.add(sec);
         const mOff = sec * miniSectorSize;
         const take = Math.min(miniSectorSize, entry.size - off, miniStream.length - mOff);
         if (take <= 0) break;
@@ -373,8 +423,11 @@ function readCfbfStreams(bytes) {
   };
 
   const streams = new Map();
+  // Only materialize the streams the Word reader consumes.
   for (const d of dirs) {
-    if (d.type === 2 && !streams.has(d.name)) streams.set(d.name, getStream(d));
+    if (d.type === 2 && ['WordDocument', '0Table', '1Table'].includes(d.name) && !streams.has(d.name)) {
+      streams.set(d.name, getStream(d));
+    }
   }
   return streams;
 }

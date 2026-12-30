@@ -16,6 +16,63 @@ import {
 } from './utils.js';
 import { $, $$, isApkMode, syncStatusCode, openModal, confirmModal } from './modals.js';
 
+const backupNames = { local: '本机存储', lan: '电脑同步', webdav: 'WebDAV 云端', saf: 'SAF 防丢目录' };
+
+function backupStatusRows(sync, apk, isLocalServer) {
+  const statuses = sync.getBackupTargetStatuses();
+  return Object.entries(backupNames).map(([key, name]) => {
+    const { ok, lastAt, version, pending, error, failed } = statuses[key];
+    const unavailable = (key === 'saf' && !apk) || (key === 'webdav' && !apk && !isLocalServer);
+    const partial = key === 'saf' && ok && failed > 0;
+    const fault = !partial && (ok === false || error);
+    const ready = !unavailable && !partial && !pending && !fault && ok;
+    const color = fault ? '#ce4848' : ready ? '#3a8f5d' : '#ce8b21';
+    const label = unavailable ? (key === 'saf' ? '仅手机可用' : '请在电脑端操作')
+      : fault ? '失败' : partial ? '部分失败' : pending ? '待处理' : ready ? '正常' : '未确认';
+    return `<div class="setting-row" style="gap:.6rem;padding:.48rem 0;">
+      <div style="min-width:0;overflow-wrap:anywhere;">
+        <strong><span class="led-dot" style="background:${color};" aria-hidden="true"></span> ${name}</strong> · ${label}
+        <div class="muted-note mono" style="margin:0;font-size:.74rem;">${lastAt ? `上次成功 ${formatRelativeTime(lastAt)}` : '暂无成功记录'} · 版本 ${Number(version) || 0} · 待处理 ${Number(pending) || 0}</div>
+        ${error ? `<div class="error-note" style="margin:0;">${escapeHtml(error)}</div>` : ''}
+      </div>
+      <button type="button" class="mini-btn" data-backup-retry="${key}" aria-label="重试${name}" ${unavailable ? 'disabled' : ''}>重试</button>
+    </div>`;
+  }).join('');
+}
+
+const integrityLabels = {
+  orphanBook: '作品缺失', orphanVol: '分卷缺失',
+  volumeBookMismatch: '分卷跨作品', volumeKindMismatch: '分卷类型不符',
+  missingOutline: '绑定大纲缺失', outlineBookMismatch: '大纲跨作品', outlineKindMismatch: '绑定对象非大纲',
+  missingConflictParent: '冲突原稿缺失', duplicateVolumeOrder: '分卷序号重复', duplicateEntryOrder: '条目序号重复',
+};
+
+function integrityReport(r) {
+  const counts = Object.entries(integrityLabels).map(([key, label]) =>
+    `<span>${label} <strong>${r.details[key] || 0}</strong></span>`).join('');
+  const issues = r.anomalies.map((a) => {
+    const ids = [a.entryId, a.volumeId, a.bookId, a.volumeBookId, a.boundOutlineId, a.conflictOf, ...(a.ids || [])];
+    const info = [a.kind, a.volumeKind, a.order != null ? `序号 ${a.order}` : '', ...ids].filter(Boolean).join(' · ');
+    return `<li style="margin:.4rem 0;"><strong>${escapeHtml(integrityLabels[a.type] || a.type)}</strong> · ${escapeHtml(info)}</li>`;
+  }).join('');
+  return `<p class="muted-note">${r.ok ? '未发现结构异常' : `发现 ${r.anomalies.length} 处结构异常`} · 冲突副本 ${r.conflicts} 份</p>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(9rem,1fr));gap:.35rem;font-size:.82rem;">${counts}</div>
+    ${issues ? `<ol tabindex="0" aria-label="结构异常明细（只读）" style="max-height:32dvh;overflow:auto;overflow-wrap:anywhere;padding-inline-start:1.5rem;font-size:.8rem;">${issues}</ol>` : ''}`;
+}
+
+function safMessage({ mainBackupOk, written = 0, failed = 0, skipped, noDir }) {
+  if (noDir) return '请先选择防丢备份目录';
+  if (skipped) return '正在进行另一轮备份，请稍候';
+  if (!mainBackupOk) return `主全库备份 JSON 写入失败（已写入 ${written} 个其他文件，失败 ${failed} 个），请检查手机存储空间`;
+  if (failed) return `主备份已保存，但 ${failed} 个镜像文件写入失败（成功 ${written} 个）`;
+  return `全量备份完成（已写入 ${written} 个文件）`;
+}
+
+function checkedResult(result) {
+  if (result.ok === false) throw new Error(result.error?.message || result.error || '操作失败');
+  return result;
+}
+
 export function renderSyncView(ctx) {
   const {
     store, getSync, ui, isNightMode, tap, toast,
@@ -35,11 +92,17 @@ export function renderSyncView(ctx) {
   let qrSvg = '';
   const qrValue = ui.qrMode === 'apk' ? selectedLan?.apkDeepLink : selectedLan?.pairUrl;
   if (isLocalServer && qrValue) {
-    try { qrSvg = renderQrSvg(qrValue, { sizePx: 196, margin: 3 }); } catch { qrSvg = ''; }
+    try { qrSvg = renderQrSvg(qrValue, { sizePx: 196, margin: 3 }); } catch {
+      qrSvg = '<p style="color:#473521;max-width:12rem;">配对链接过长，无法生成二维码，请直接复制下方网址与 PIN</p>';
+    }
   }
   const beams = store.listBeams();
   const s = store.settings;
   const wdLocal = s.webdavLocal || {};
+  const refreshPanel = () => {
+    const panel = $('#backupTargetRows', container);
+    if (panel && ui.view === 'sync') panel.innerHTML = backupStatusRows(sync, apk, isLocalServer);
+  };
 
   container.innerHTML = `
     <header class="page-header">
@@ -83,6 +146,11 @@ export function renderSyncView(ctx) {
           <label for="autoSyncToggle">停笔自动双向同步</label>
           <input type="checkbox" id="autoSyncToggle" ${s.autoSync ? 'checked' : ''} />
         </div>
+      </section>
+
+      <section class="sync-block" aria-label="四目标备份状态">
+        <h2>备份状态</h2>
+        <div id="backupTargetRows">${backupStatusRows(sync, apk, isLocalServer)}</div>
       </section>
 
       ${!isLocalServer ? `
@@ -167,11 +235,11 @@ export function renderSyncView(ctx) {
             <label for="awdUser" class="field-label">账号</label>
             <input type="text" id="awdUser" class="full-input" value="${escapeHtml(wdLocal.username || '')}" />
             <label for="awdPass" class="field-label">应用专用密码</label>
-            <input type="password" id="awdPass" class="full-input" value="${escapeHtml(wdLocal.password || '')}" placeholder="应用专用密码" />
+            <input type="password" id="awdPass" class="full-input" value="" autocomplete="new-password" placeholder="${wdLocal.password ? '已安全保存（留空保持不变，输入 CLEAR 清除）' : '应用专用密码'}" />
             <label for="awdPath" class="field-label">远端路径</label>
             <input type="text" id="awdPath" class="full-input" value="${escapeHtml(wdLocal.remotePath || 'mojian/mojian-sync.json')}" />
             <label for="awdE2ee" class="field-label">端到端加密口令（可选 · AES-256-GCM）</label>
-            <input type="password" id="awdE2ee" class="full-input" value="${escapeHtml(wdLocal.e2eeKey || '')}" placeholder="留空不加密；填写后云端仅存密文" />
+            <input type="password" id="awdE2ee" class="full-input" value="" autocomplete="new-password" placeholder="${wdLocal.e2eeKey ? '已安全保存（留空保持不变，输入 CLEAR 清除）' : '留空不加密，填写后云端仅存密文'}" />
             <label class="setting-row" style="border-bottom:0;"><span>停笔自动增量云同步</span><input id="awdAutoChk" type="checkbox" ${wdLocal.autoBackup ? 'checked' : ''} /></label>
             <div class="btn-row">
               <button type="submit" class="btn-secondary">保存</button>
@@ -262,7 +330,7 @@ export function renderSyncView(ctx) {
           <form id="webdavForm" style="padding:0.5rem 0 0.75rem;">
             <label for="wdUrl" class="field-label">服务器地址</label><input type="url" id="wdUrl" class="full-input" value="${escapeHtml(info?.webdav?.url || '')}" placeholder="https://dav.jianguoyun.com/dav/" />
             <label for="wdUser" class="field-label">账号</label><input type="text" id="wdUser" class="full-input" value="${escapeHtml(info?.webdav?.username || '')}" />
-            <label for="wdPass" class="field-label">应用专用密码 ${info?.webdav?.hasPassword ? '(已保存)' : ''}</label><input type="password" id="wdPass" class="full-input" placeholder="${info?.webdav?.hasPassword ? '留空保持已保存密码' : '应用专用密码'}" />
+            <label for="wdPass" class="field-label">应用专用密码 ${info?.webdav?.hasPassword ? '(已保存)' : ''}</label><input type="password" id="wdPass" class="full-input" placeholder="${info?.webdav?.hasPassword ? '留空保持已保存密码，输入 CLEAR 清除' : '应用专用密码'}" />
             <label for="wdPath" class="field-label">远端路径</label><input type="text" id="wdPath" class="full-input" value="${escapeHtml(info?.webdav?.remotePath || 'mojian/mojian-sync.json')}" />
             <label for="wdE2ee" class="field-label">端到端加密口令 ${info?.webdav?.hasE2eeKey ? '(已保存)' : '(可选 · AES-256-GCM)'}</label><input type="password" id="wdE2ee" class="full-input" placeholder="${info?.webdav?.hasE2eeKey ? '留空保持已保存口令；输入 CLEAR 清除' : '与手机端保持一致，留空则不加密'}" />
             <div class="btn-row">
@@ -420,7 +488,12 @@ export function renderSyncView(ctx) {
       });
     } catch { toast('请长按输入框粘贴 mojian:// 链接'); }
   });
-  $('#autoSyncToggle')?.addEventListener('change', (e) => { store.updateSettings({ autoSync: e.target.checked }); toast(e.target.checked ? '已开启自动同步' : '已切换手动同步'); });
+  $('#autoSyncToggle')?.addEventListener('change', (e) => {
+    const autoSync = e.target.checked;
+    store.updateSettings({ autoSync });
+    if (!autoSync) sync.cancelScheduledSync();
+    toast(autoSync ? '已开启自动同步' : '已切换手动同步');
+  });
   $('#safAutoToggle')?.addEventListener('change', (e) => { store.updateSettings({ safAutoBackup: e.target.checked }); toast(e.target.checked ? '已开启自动防丢镜像' : '已关闭自动防丢镜像'); });
   $('#editDeviceBtn')?.addEventListener('click', openDeviceDialog);
   $('#syncAppearanceBtn')?.addEventListener('click', openAppearanceDialog);
@@ -505,12 +578,18 @@ export function renderSyncView(ctx) {
     };
     globalThis.AndroidBridge?.chooseBackupDir?.();
   });
-  $('#runSafBackupBtn')?.addEventListener('click', async () => {
+  const runSafBackup = async () => {
     toast('正在全量镜像到手机目录…');
-    const r = await sync.syncSafMirror({ full: true });
-    toast(r.ok ? `已镜像写入 ${r.written} 个文件` : (r.noDir ? '请先选择防丢备份目录' : '写入失败'));
-    rerender();
-  });
+    try {
+      const result = await sync.syncSafMirror({ full: true });
+      toast(safMessage(result), result.ok && !result.failed ? 2400 : 5000);
+      if (ui.view === 'sync' && !result.skipped) rerender();
+    } catch (err) {
+      toast(err.message || '备份失败');
+      refreshPanel();
+    }
+  };
+  $('#runSafBackupBtn')?.addEventListener('click', runSafBackup);
   $('#clearSafDirBtn')?.addEventListener('click', () => {
     globalThis.__mojianBackupDirChanged = () => {
       if (ui.view === 'sync') rerender();
@@ -539,7 +618,6 @@ export function renderSyncView(ctx) {
   });
   $('#integrityCheckBtn')?.addEventListener('click', () => {
     const r = verifyLibraryIntegrity(store.state);
-    const healthy = r.orphanBook === 0 && r.orphanVol === 0 && r.conflicts === 0;
     openModal({
       title: '本地书库完整性自检',
       bodyHtml: `<div class="stat-ledger" style="margin-top:0;">
@@ -548,9 +626,7 @@ export function renderSyncView(ctx) {
         <div class="stat-cell"><span class="stat-k">正文总字数</span><span class="stat-v mono">${formatNumber(r.totalWords)}</span></div>
         <div class="stat-cell"><span class="stat-k">空正文章节</span><span class="stat-v mono">${r.emptyChapters}</span></div>
       </div>
-      <p class="muted-note" style="color:${healthy ? 'var(--ink)' : 'var(--accent)'};">
-        ${healthy ? '结构完好：无孤立卷、无孤立章节、无未处理冲突副本。' : `发现异常：孤立作品引用 ${r.orphanBook} 条 / 孤立分卷引用 ${r.orphanVol} 条 / 冲突副本 ${r.conflicts} 份。`}
-      </p>`,
+      ${integrityReport(r)}`,
       footerHtml: `<button type="submit" value="cancel" class="btn-primary">完成</button>`,
     });
   });
@@ -575,15 +651,24 @@ export function renderSyncView(ctx) {
           $$('[data-restore-srvbk]', form).forEach((btn) => btn.addEventListener('click', async () => {
             const name = btn.dataset.restoreSrvbk;
             if (!await confirmModal('恢复历史备份', `确定将电脑端书库恢复到 ${name} 吗？（当前状态会先留档）`, '恢复', true)) return;
-            const rr = await fetch('/api/backups/restore', {
-              method: 'POST', headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ name }),
-            });
-            const rj = await rr.json();
-            if (!rr.ok || !rj.ok) { toast(rj.error || '恢复失败'); return; }
-            await sync.syncNow({ manual: true });
-            toast('已恢复历史备份并同步至本机');
-            dlg.close(); rerender(); renderSidebarTree();
+            const buttons = $$('[data-restore-srvbk]', form);
+            buttons.forEach((b) => { b.disabled = true; });
+            try {
+              const rj = await sync.restoreServerBackup(name);
+              // The current engine already waits and returns the original server sequence as targetSeq.
+              if (!rj.ok && rj.targetSeq == null) { toast(rj.error || '恢复失败'); return; }
+              const targetSeq = rj.targetSeq ?? rj.globalSeq;
+              const sr = rj.targetSeq != null ? rj : await sync.waitForSyncToReach(rj.globalSeq).catch(() => ({ ok: false }));
+              const reached = sr.ok && (store.state.lastPullSeq || 0) >= (targetSeq || 0);
+              toast(reached ? '已恢复历史备份并同步至本机' : '电脑端已恢复备份，但本机尚未拉取完成，请点「立即同步」重试', 5000);
+              if (form.contains(btn)) dlg.close();
+              if (ui.view === 'sync') rerender();
+              renderSidebarTree();
+            } catch (err) {
+              toast(err.message || '恢复失败');
+            } finally {
+              buttons.forEach((b) => { b.disabled = false; });
+            }
           }));
         },
       });
@@ -593,33 +678,89 @@ export function renderSyncView(ctx) {
     try { const r = await sync.triggerMirror(); toast(`已镜像 ${r.fileCount} 份 TXT`); } catch (err) { toast(err.message); }
   });
 
+  const readSecret = (input, saved) => input.value === 'CLEAR' ? '' : (input.value || saved || '');
   const getAwd = () => ({
-    url: $('#awdUrl')?.value.trim() || '',
-    username: $('#awdUser')?.value.trim() || '',
-    password: $('#awdPass')?.value || '',
-    remotePath: $('#awdPath')?.value.trim() || 'mojian/mojian-sync.json',
-    e2eeKey: $('#awdE2ee')?.value || '',
-    autoBackup: Boolean($('#awdAutoChk')?.checked),
+    url: $('#awdUrl').value.trim(),
+    username: $('#awdUser').value.trim(),
+    password: readSecret($('#awdPass'), store.settings.webdavLocal?.password),
+    remotePath: $('#awdPath').value.trim() || 'mojian/mojian-sync.json',
+    e2eeKey: readSecret($('#awdE2ee'), store.settings.webdavLocal?.e2eeKey),
+    autoBackup: $('#awdAutoChk').checked,
   });
-  $('#apkWebdavForm')?.addEventListener('submit', (e) => { e.preventDefault(); store.updateSettings({ webdavLocal: getAwd() }); store.flush(); toast('已保存直连 WebDAV'); });
-  $('#awdTestBtn')?.addEventListener('click', async () => { try { const r = await sync.runLocalWebdav('test', getAwd()); toast(r.message); } catch (err) { toast(err.message); } });
-  $('#awdPushBtn')?.addEventListener('click', async () => { try { store.updateSettings({ webdavLocal: getAwd() }); const r = await sync.runLocalWebdav('push', getAwd()); toast(r.message); rerender(); } catch (err) { toast(err.message); } });
-  $('#awdPullBtn')?.addEventListener('click', async () => { try { store.updateSettings({ webdavLocal: getAwd() }); const r = await sync.runLocalWebdav('pull', getAwd()); toast(r.message); rerender(); renderSidebarTree(); } catch (err) { toast(err.message); } });
-
   const getWd = () => {
-    const rawKey = $('#wdE2ee')?.value || '';
+    const rawKey = $('#wdE2ee').value;
+    const password = $('#wdPass').value;
     const out = {
-      url: $('#wdUrl')?.value.trim() || '',
-      username: $('#wdUser')?.value.trim() || '',
-      password: $('#wdPass')?.value || '',
-      remotePath: $('#wdPath')?.value.trim() || 'mojian/mojian-sync.json',
+      url: $('#wdUrl').value.trim(),
+      username: $('#wdUser').value.trim(),
+      remotePath: $('#wdPath').value.trim() || 'mojian/mojian-sync.json',
     };
+    if (password === 'CLEAR') out.clearPassword = true;
+    else if (password) out.password = password;
     if (rawKey === 'CLEAR') out.clearE2eeKey = true;
     else if (rawKey) out.e2eeKey = rawKey;
     return out;
   };
-  $('#webdavForm')?.addEventListener('submit', async (e) => { e.preventDefault(); try { await sync.saveWebdavConfig(getWd()); toast('已保存 WebDAV'); rerender(); } catch (err) { toast(err.message); } });
-  $('#wdTestBtn')?.addEventListener('click', async () => { try { toast((await sync.runWebdavAction('test', getWd())).message); } catch (err) { toast(err.message); } });
-  $('#wdPushBtn')?.addEventListener('click', async () => { try { await sync.saveWebdavConfig(getWd()); toast((await sync.runWebdavAction('push')).message); rerender(); } catch (err) { toast(err.message); } });
-  $('#wdPullBtn')?.addEventListener('click', async () => { try { await sync.saveWebdavConfig(getWd()); toast((await sync.runWebdavAction('pull')).message); rerender(); renderSidebarTree(); } catch (err) { toast(err.message); } });
+  const webdavAction = async (action, mobile) => {
+    try {
+      const cfg = mobile ? getAwd() : getWd();
+      if (action !== 'test') {
+        if (mobile) {
+          store.updateSettings({ webdavLocal: cfg });
+          checkedResult(await store.flush());
+        } else {
+          checkedResult(await sync.saveWebdavConfig(cfg));
+        }
+      }
+      if (action === 'save') {
+        toast(mobile ? '已保存直连 WebDAV' : '已保存 WebDAV');
+      } else {
+        const result = mobile ? await sync.runLocalWebdav(action, cfg)
+          : action === 'push' ? await sync.pcWebdavAction('push')
+          : action === 'pull' ? await sync.pcWebdavAction('pull')
+          : await sync.pcWebdavAction('test', cfg);
+        toast(checkedResult(result).message || '操作完成');
+        if (action === 'pull' || (mobile && action === 'push')) renderSidebarTree();
+      }
+      if (action !== 'test' && ui.view === 'sync') rerender();
+    } catch (err) {
+      toast(err.message, 5000);
+      refreshPanel();
+    }
+  };
+  $('#apkWebdavForm')?.addEventListener('submit', (e) => { e.preventDefault(); webdavAction('save', true); });
+  $('#awdTestBtn')?.addEventListener('click', () => webdavAction('test', true));
+  $('#awdPushBtn')?.addEventListener('click', () => webdavAction('push', true));
+  $('#awdPullBtn')?.addEventListener('click', () => webdavAction('pull', true));
+  $('#webdavForm')?.addEventListener('submit', (e) => { e.preventDefault(); webdavAction('save', false); });
+  $('#wdTestBtn')?.addEventListener('click', () => webdavAction('test', false));
+  $('#wdPushBtn')?.addEventListener('click', () => webdavAction('push', false));
+  $('#wdPullBtn')?.addEventListener('click', () => webdavAction('pull', false));
+
+  $('#backupTargetRows').addEventListener('click', async (event) => {
+    const btn = event.target.closest('[data-backup-retry]');
+    if (!btn || btn.disabled) return;
+    const key = btn.dataset.backupRetry;
+    btn.disabled = true;
+    btn.textContent = '处理中…';
+    try {
+      if (key === 'saf') return await runSafBackup();
+      if (key === 'local') {
+        checkedResult(await store.flush());
+        toast('本机存储已保存');
+      } else if (key === 'lan') {
+        checkedResult(await sync.syncNow({ manual: true, awaitInFlight: true }));
+        toast('电脑同步完成');
+        renderSidebarTree();
+      } else if (key === 'webdav') {
+        const result = apk ? await sync.runLocalWebdav('push') : await sync.pcWebdavAction('sync');
+        toast(checkedResult(result).message || 'WebDAV 同步完成');
+        renderSidebarTree();
+      }
+    } catch (err) {
+      toast(err.message, 5000);
+    } finally {
+      refreshPanel();
+    }
+  });
 }

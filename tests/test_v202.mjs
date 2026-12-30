@@ -197,12 +197,14 @@ const srvProc = spawn(process.execPath, [path.join(ROOT, 'server.mjs')], {
 });
 try {
   await waitUntil(async () => (await fetch(`${base}/api/ping`)).ok);
+  const { localToken } = await (await fetch(`${base}/api/local-session`)).json();
+  const adminHeaders = { 'Content-Type': 'application/json', 'X-Mojian-Local-Token': localToken };
 
   // 5a. Spoofed Host (non-strict loopback) -> 403
   const spoofStatus = await new Promise((resolve, reject) => {
     const req = http.request({
       host: '127.0.0.1', port, path: '/api/apply-desktop-update', method: 'POST',
-      headers: { Host: 'evil.example.com:3780', 'Content-Type': 'application/json' },
+      headers: { ...adminHeaders, Host: 'evil.example.com:3780' },
     }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
     req.on('error', reject);
     req.end(JSON.stringify({ url: 'https://github.com/Moiradimension/mojian/releases/download/v9.0.0/a.zip', version: '9.0.0' }));
@@ -211,32 +213,32 @@ try {
 
   // 5b. HTTP non-official URL -> 400
   const rHttp = await fetch(`${base}/api/apply-desktop-update`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    method: 'POST', headers: adminHeaders,
     body: JSON.stringify({ url: 'http://evil.example.com/win.zip', version: '9.0.0' }),
   });
   assert.equal(rHttp.status, 400, 'HTTP URL must be rejected');
 
   // 5c. Mirror without SHA-256 -> 400
   const rMirror = await fetch(`${base}/api/apply-desktop-update`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    method: 'POST', headers: adminHeaders,
     body: JSON.stringify({ url: 'https://mirror.example.com/win.zip', version: '9.0.0', allowMirror: true, mirrorHost: 'mirror.example.com' }),
   });
   assert.equal(rMirror.status, 400, 'Mirror without SHA-256 must be rejected');
 
   // 5d. Downgrade / same version -> 400
   const rDown = await fetch(`${base}/api/apply-desktop-update`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    method: 'POST', headers: adminHeaders,
     body: JSON.stringify({ url: 'https://github.com/Moiradimension/mojian/releases/download/v1.0.0/a.zip', version: '1.0.0' }),
   });
   assert.equal(rDown.status, 400, 'Downgrade version must be rejected');
 
   const rSame = await fetch(`${base}/api/apply-desktop-update`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    method: 'POST', headers: adminHeaders,
     body: JSON.stringify({ url: 'https://github.com/Moiradimension/mojian/releases/download/v2.0.2/a.zip', version: pkgVer }),
   });
   assert.equal(rSame.status, 400, 'Same version must be rejected');
 
-  await fetch(`${base}/api/shutdown`, { method: 'POST' });
+  await fetch(`${base}/api/shutdown`, { method: 'POST', headers: adminHeaders });
   console.log('✓ 5. /api/apply-desktop-update security guards (403/HTTP/mirror-SHA/downgrade) passed');
 } finally {
   try { srvProc.kill(); } catch { /* ignore */ }

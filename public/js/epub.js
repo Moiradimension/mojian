@@ -167,8 +167,13 @@ export function buildEpubBytes(book, chapters, opts = {}) {
   const cv = resolveBookCover(book, 0);
   const imgMatch = typeof cv.image === 'string' ? cv.image.match(/^data:(image\/(?:jpeg|png|webp));base64,/i) : null;
   const hasImg = Boolean(imgMatch);
-  const rawImgHref = hasImg ? (imgMatch[1].toLowerCase().includes('png') ? 'cover.png' : 'cover.jpg') : 'cover.svg';
   const rawImgMediaType = hasImg ? imgMatch[1].toLowerCase() : 'image/svg+xml';
+  const rawImgHref = {
+    'image/jpeg': 'cover.jpg',
+    'image/png': 'cover.png',
+    'image/webp': 'cover.webp',
+    'image/svg+xml': 'cover.svg',
+  }[rawImgMediaType];
   const hasOverlaySvg = hasImg && !cv.hideOverlayText;
 
   const files = [

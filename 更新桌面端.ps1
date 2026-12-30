@@ -90,18 +90,58 @@ function Test-ZipMagic([string]$path) {
   }
 }
 
+function Expand-UpdateZip([string]$tmpZip, [string]$tmpDir) {
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  $tmpDirFull = [System.IO.Path]::GetFullPath($tmpDir).TrimEnd([System.IO.Path]::DirectorySeparatorChar) + [System.IO.Path]::DirectorySeparatorChar
+  [System.IO.Directory]::CreateDirectory($tmpDirFull) | Out-Null
+  $archive = [System.IO.Compression.ZipFile]::OpenRead($tmpZip)
+  try {
+    $buffer = New-Object byte[] 65536
+    [long]$remaining = 300MB
+    foreach ($entry in $archive.Entries) {
+      $destPath = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($tmpDirFull, $entry.FullName))
+      if (!$destPath.StartsWith($tmpDirFull, [System.StringComparison]::OrdinalIgnoreCase) -or
+          [System.IO.Path]::IsPathRooted($entry.FullName) -or $entry.FullName.Contains(':')) {
+        throw "检测到非法压缩包路径 (Zip Slip): $($entry.FullName)"
+      }
+      if ($entry.Length -gt $remaining) { throw '更新包解压后超过 300MB。' }
+      if ($entry.FullName -match '[\\/]$') {
+        if ($entry.Length -ne 0) { throw "压缩包目录项异常: $($entry.FullName)" }
+        [System.IO.Directory]::CreateDirectory($destPath) | Out-Null
+        continue
+      }
+      [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($destPath)) | Out-Null
+      $source = $entry.Open()
+      try {
+        $dest = [System.IO.File]::Open($destPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write)
+        try {
+          # 同时限制实际写入字节，不能仅依赖 ZIP 目录声明的长度。
+          while (($count = $source.Read($buffer, 0, $buffer.Length)) -gt 0) {
+            $remaining -= $count
+            if ($remaining -lt 0) { throw '更新包解压后超过 300MB。' }
+            $dest.Write($buffer, 0, $count)
+          }
+          if ($dest.Length -ne $entry.Length) { throw "压缩包文件长度异常: $($entry.FullName)" }
+        } finally { $dest.Dispose() }
+      } finally { $source.Dispose() }
+    }
+  } finally { $archive.Dispose() }
+}
+
 function Copy-WithRetry([string]$src, [string]$dst, [bool]$isDir, [int]$maxRetries = 8, [int]$delayMs = 300) {
   for ($attempt = 1; $attempt -le $maxRetries; $attempt++) {
     try {
       if ($isDir) {
         if (Test-Path -LiteralPath $dst) {
-          Get-ChildItem -LiteralPath $dst -Force -ErrorAction SilentlyContinue | ForEach-Object {
+          Get-ChildItem -LiteralPath $dst -Force -ErrorAction Stop | ForEach-Object {
             Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction Stop
           }
         } else {
           New-Item -ItemType Directory -Force -Path $dst | Out-Null
         }
-        Copy-Item -Path (Join-Path $src '*') -Destination $dst -Recurse -Force -ErrorAction Stop
+        Get-ChildItem -LiteralPath $src -Force | ForEach-Object {
+          Copy-Item -LiteralPath $_.FullName -Destination $dst -Recurse -Force -ErrorAction Stop
+        }
       } else {
         Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop
       }
@@ -119,36 +159,69 @@ function Copy-WithRetry([string]$src, [string]$dst, [bool]$isDir, [int]$maxRetri
   }
 }
 
-function Restore-FromRollback([string]$rollbackDir, [string]$root, [string[]]$items, [string[]]$dirItems) {
+function Restore-FromRollback([string]$rollbackDir, [string]$root, [string[]]$items, [string[]]$dirItems, [hashtable]$preExisting) {
   Write-UpdateLog "正在从回滚备份恢复旧版本：$rollbackDir" 'WARN'
+  $failedItems = @()
   foreach ($item in $items) {
     $rb = Join-Path $rollbackDir $item
-    if (!(Test-Path -LiteralPath $rb)) { continue }
     $dst = Join-Path $root $item
     try {
-      Copy-WithRetry $rb $dst ($dirItems -contains $item) 6 250
+      if ($preExisting[$item] -eq $true) {
+        if (!(Test-Path -LiteralPath $rb)) { throw "缺少回滚备份：$rb" }
+        Copy-WithRetry $rb $dst ($dirItems -contains $item) 6 250
+      } elseif ($preExisting[$item] -eq $false -and (Test-Path -LiteralPath $dst)) {
+        Remove-Item -LiteralPath $dst -Recurse -Force -ErrorAction Stop
+      }
     } catch {
+      $failedItems += $item
       Write-UpdateLog "回滚项失败：$item — $($_.Exception.Message)" 'ERROR'
     }
   }
+  return $failedItems
 }
 
-function Wait-ForServerVersion([int]$port, [string]$expectedVer, [int]$timeoutSec) {
-  $deadline = (Get-Date).AddSeconds([Math]::Max(3, $timeoutSec))
-  while ((Get-Date) -lt $deadline) {
-    try {
-      $resp = Invoke-RestMethod -Uri "http://127.0.0.1:$port/api/ping" -TimeoutSec 2
-      if ($resp -and $resp.ok -and $resp.version) {
-        if ((Compare-MojianSemver ([string]$resp.version) $expectedVer) -ge 0) {
-          Write-UpdateLog "健康检查通过：127.0.0.1:$port 已运行 v$($resp.version)"
-          return $true
+function Wait-ForServerVersion([int]$port, [string]$expectedVer, [int]$timeoutSec, [long]$launchTs) {
+  $statusPath = Join-Path $env:TEMP 'mojian-desktop-port.json'
+  $deadline = [DateTime]::UtcNow.AddSeconds([Math]::Max(3, $timeoutSec))
+  Add-Type -AssemblyName System.Net.Http
+  $handler = New-Object System.Net.Http.HttpClientHandler
+  $handler.UseProxy = $false
+  $handler.AllowAutoRedirect = $false
+  $client = [System.Net.Http.HttpClient]::new($handler)
+  try {
+    $client.Timeout = [TimeSpan]::FromSeconds(2)
+    $probeFallbacks = $false
+    while ([DateTime]::UtcNow -lt $deadline) {
+      $ports = @($port)
+      try {
+        $status = Get-Content -LiteralPath $statusPath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
+        $activePort = [int]$status.port
+        if ([long]$status.startedAt -ge ($launchTs - 2000) -and $activePort -ge 3780 -and $activePort -le 3790) {
+          $ports += $activePort
         }
-        Write-UpdateLog "检测到旧版本 v$($resp.version)，继续等待新版本 v$expectedVer 启动…" 'WARN'
+      } catch { } # 启动器可能尚未写完状态文件
+      if ($probeFallbacks) { $ports += @(3780) + (3782..3790) }
+
+      # 并发探测，避免多个未监听端口串行超时耗尽健康检查时间。
+      $probes = [ordered]@{}
+      foreach ($candidate in ($ports | Select-Object -Unique)) {
+        $probes["$candidate"] = $client.GetStringAsync("http://127.0.0.1:$candidate/api/ping")
       }
-    } catch { }
-    Start-Sleep -Milliseconds 600
-  }
-  return $false
+      foreach ($candidate in $probes.Keys) {
+        try {
+          $resp = $probes[$candidate].GetAwaiter().GetResult() | ConvertFrom-Json
+          if ($resp.ok -and $resp.app -eq 'mojian' -and $resp.version -and
+              (Compare-MojianSemver ([string]$resp.version) $expectedVer) -ge 0) {
+            Write-UpdateLog "健康检查通过：127.0.0.1:$candidate 已运行 v$($resp.version)"
+            return $true
+          }
+        } catch { }
+      }
+      if ($probeFallbacks) { Start-Sleep -Milliseconds 400 }
+      $probeFallbacks = $true
+    }
+    return $false
+  } finally { $client.Dispose() }
 }
 
 $tmpDir = ''
@@ -209,7 +282,7 @@ try {
 
   Write-UpdateLog '[3/6] 校验更新包完整性 (SHA-256)...'
   if ($shaToVerify -match '^[a-f0-9]{64}$') {
-    $actualSha = (Get-FileHash -Path $tmpZip -Algorithm SHA256).Hash.ToLowerInvariant()
+    $actualSha = (Get-FileHash -LiteralPath $tmpZip -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actualSha -ne $shaToVerify) {
       throw "SHA-256 校验失败！预期 $shaToVerify，实际 $actualSha，已中止更新。"
     }
@@ -219,10 +292,10 @@ try {
   }
 
   # 解压并校验结构（兼容有无顶层目录包裹）
-  $tmpDir = Join-Path $env:TEMP "mojian-win-unpack-$stamp-$(Get-Random)"
-  $rollbackDir = Join-Path $env:TEMP "mojian-win-rollback-$stamp"
-  Add-Type -AssemblyName System.IO.Compression.FileSystem
-  [System.IO.Compression.ZipFile]::ExtractToDirectory($tmpZip, $tmpDir)
+  $transactionId = [guid]::NewGuid().ToString('N')
+  $tmpDir = Join-Path $env:TEMP "mojian-win-unpack-$stamp-$transactionId"
+  $rollbackDir = Join-Path $env:TEMP "mojian-win-rollback-$stamp-$transactionId"
+  Expand-UpdateZip $tmpZip $tmpDir
 
   $unpackRoot = $tmpDir
   if (!(Test-Path -LiteralPath (Join-Path $unpackRoot 'package.json'))) {
@@ -233,15 +306,35 @@ try {
       throw '压缩包结构异常：未找到 package.json，已中止替换。'
     }
   }
+  $dirItems = @('public', 'desktop')
+  foreach ($item in $dirItems) {
+    if (!(Test-Path -LiteralPath (Join-Path $unpackRoot $item) -PathType Container)) {
+      throw "更新包缺少必要目录：$item"
+    }
+  }
+  $requiredFiles = @('package.json', 'public\index.html')
+  foreach ($item in @('server.mjs', '墨笺.exe', '更新桌面端.ps1', 'desktop\MojianDesktop.cs')) {
+    if (Test-Path -LiteralPath (Join-Path $root $item)) { $requiredFiles += $item }
+  }
+  foreach ($item in $requiredFiles) {
+    if (!(Test-Path -LiteralPath (Join-Path $unpackRoot $item) -PathType Leaf)) {
+      throw "更新包缺少必要文件：$item"
+    }
+  }
   $newVer = (Get-Content -LiteralPath (Join-Path $unpackRoot 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json).version
-  if ($newVer -and (Compare-MojianSemver $curVer $newVer) -ge 0) {
+  if (!$newVer) { throw '更新包 package.json 缺少版本号。' }
+  if ((Compare-MojianSemver $curVer $newVer) -ge 0) {
     Write-UpdateLog "目标包版本 v$newVer 不高于当前版本 v$curVer，拒绝降级/重复覆盖。"
     exit 0
   }
 
   Write-UpdateLog "[4/6] 停止旧进程 (端口 $Port) 并备份本地数据..."
   try {
-    Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$Port/api/shutdown" -ContentType 'application/json' -Body '{}' -TimeoutSec 2 | Out-Null
+    $session = Invoke-RestMethod -Method Get -Uri "http://127.0.0.1:$Port/api/local-session" -MaximumRedirection 0 -TimeoutSec 2
+    $tok = $session.localToken
+    if ($tok) {
+      Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$Port/api/shutdown" -Headers @{ 'X-Mojian-Local-Token' = $tok } -ContentType 'application/json' -Body '{}' -MaximumRedirection 0 -TimeoutSec 2 | Out-Null
+    }
   } catch { }
   if ($WaitPid -gt 0) {
     for ($i = 0; $i -lt 30; $i++) {
@@ -267,16 +360,18 @@ try {
 
   Write-UpdateLog '[5/6] 替换程序文件（保留 data/ 与签名密钥，支持瞬时文件锁重试）...'
   $items = @('public', 'desktop', 'package.json', 'README.md', 'server.mjs', '墨笺.exe', '启动墨笺.cmd', '更新桌面端.ps1', '放行防火墙.ps1')
-  $dirItems = @('public', 'desktop')
-
-  New-Item -ItemType Directory -Force -Path $rollbackDir | Out-Null
+  $preExisting = @{}
+  New-Item -ItemType Directory -Path $rollbackDir | Out-Null
   foreach ($item in $items) {
     $dst = Join-Path $root $item
-    if (Test-Path -LiteralPath $dst) {
-      Copy-Item -LiteralPath $dst -Destination (Join-Path $rollbackDir $item) -Recurse -Force
+    $preExisting[$item] = Test-Path -LiteralPath $dst
+    if ($preExisting[$item]) {
+      Copy-WithRetry $dst (Join-Path $rollbackDir $item) ($dirItems -contains $item)
     }
   }
 
+  $startedProcess = $null
+  $exePath = Join-Path $root '墨笺.exe'
   try {
     foreach ($item in $items) {
       $src = Join-Path $unpackRoot $item
@@ -284,43 +379,48 @@ try {
       $dst = Join-Path $root $item
       Copy-WithRetry $src $dst ($dirItems -contains $item) 8 300
     }
-  } catch {
-    Restore-FromRollback $rollbackDir $root $items $dirItems
-    throw
-  }
 
-  $exeStarted = $false
-  $exePath = Join-Path $root '墨笺.exe'
-  if (-not $NoRestart -and (Test-Path -LiteralPath $exePath)) {
-    Write-UpdateLog '[6/6] 重新启动 墨笺.exe 并验证健康状态...'
-    Start-Process -FilePath $exePath -WorkingDirectory $root
-    $exeStarted = $true
-  }
-
-  if ($exeStarted -or $VerifyHealth) {
-    $healthy = Wait-ForServerVersion $Port $newVer $HealthTimeoutSec
-    if (-not $healthy) {
-      Write-UpdateLog "重启后健康检查失败：127.0.0.1:$Port 未能在 ${HealthTimeoutSec}s 内确认 v$newVer 启动，正在自动回滚！" 'ERROR'
-      if (-not $TargetRoot) {
-        Get-Process -Name '墨笺' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-        Start-Sleep -Milliseconds 400
-      }
-      Restore-FromRollback $rollbackDir $root $items $dirItems
-      if (-not $NoRestart -and (Test-Path -LiteralPath $exePath)) {
-        Start-Process -FilePath $exePath -WorkingDirectory $root
-        Write-UpdateLog '已重新拉起回滚后的旧版 墨笺.exe。'
-      }
-      Show-UpdateErrorPopup "更新到 v$newVer 后未能通过启动健康检查（端口 $Port），已自动回滚到 v$curVer。"
-      exit 1
+    $launchTs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    if (-not $NoRestart -and (Test-Path -LiteralPath $exePath)) {
+      Write-UpdateLog '[6/6] 重新启动 墨笺.exe 并验证健康状态...'
+      $startedProcess = Start-Process -FilePath $exePath -WorkingDirectory $root -ArgumentList @('--preferred-port', "$Port") -PassThru -ErrorAction Stop
     }
+    if ($startedProcess -or $VerifyHealth) {
+      if (!(Wait-ForServerVersion $Port $newVer $HealthTimeoutSec $launchTs)) {
+        throw "重启后健康检查失败：未能在 ${HealthTimeoutSec}s 内确认 v$newVer 启动（首选端口 $Port）。"
+      }
+    }
+  } catch {
+    $cause = $_.Exception.Message
+    Write-UpdateLog "$cause 正在自动回滚。" 'ERROR'
+    if ($startedProcess) {
+      try {
+        if (!$startedProcess.HasExited) {
+          $startedProcess.Kill()
+          $startedProcess.WaitForExit(2000) | Out-Null
+        }
+      } catch { Write-UpdateLog "停止新版进程失败：$($_.Exception.Message)" 'WARN' }
+    }
+    $failedItems = @(Restore-FromRollback $rollbackDir $root $items $dirItems $preExisting)
+    if ($failedItems.Count -gt 0) {
+      throw "$cause 回滚未完成，失败项：$($failedItems -join '、')。备份目录：$rollbackDir"
+    }
+    Write-UpdateLog "已回滚到 v$curVer。" 'WARN'
+    if (-not $NoRestart -and $preExisting['墨笺.exe']) {
+      try {
+        Start-Process -FilePath $exePath -WorkingDirectory $root -ArgumentList @('--preferred-port', "$Port") -ErrorAction Stop
+        Write-UpdateLog '已重新拉起回滚后的旧版 墨笺.exe。'
+      } catch { throw "$cause 文件已回滚，但旧版启动失败：$($_.Exception.Message)" }
+    }
+    throw "$cause 已自动回滚到 v$curVer。"
   }
 
   # 仅在更新与健康检查全部成功后清理回滚目录与临时 zip
   if ($rollbackDir -and (Test-Path -LiteralPath $rollbackDir)) {
-    Remove-Item -Recurse -Force $rollbackDir -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $rollbackDir -Recurse -Force -ErrorAction SilentlyContinue
   }
   if (($CleanupZip -or $ownsTmpZip) -and $tmpZip -and (Test-Path -LiteralPath $tmpZip)) {
-    Remove-Item -Force $tmpZip -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $tmpZip -Force -ErrorAction SilentlyContinue
     Write-UpdateLog "已清理临时更新包: $tmpZip"
   }
   Write-UpdateLog "[6/6] 已安全更新到 v$newVer！（日志：$LogPath）"
@@ -332,10 +432,10 @@ try {
   exit 1
 } finally {
   if ($ownsTmpZip -and $tmpZip -and (Test-Path -LiteralPath $tmpZip)) {
-    Remove-Item -Force $tmpZip -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $tmpZip -Force -ErrorAction SilentlyContinue
   }
   if ($tmpDir -and (Test-Path -LiteralPath $tmpDir)) {
-    Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
   }
   Get-ChildItem -LiteralPath $env:TEMP -Directory -Filter 'mojian-win-rollback-*' -ErrorAction SilentlyContinue |
     Sort-Object LastWriteTime -Descending | Select-Object -Skip 3 |

@@ -1,5 +1,56 @@
 // Shared utility helpers for 墨笺 (MoJian)
 
+const localSessions = new Map();
+
+export async function fetchLocalAdmin(baseUrl, pathname, bodyObj = {}, opts = {}) {
+  const base = String(baseUrl || globalThis.location?.origin || '').replace(/\/+$/, '');
+  const body = JSON.stringify(bodyObj);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let token = localSessions.get(base);
+    if (!token) {
+      const session = await fetch(base + '/api/local-session', {
+        cache: 'no-store', redirect: 'error', signal: opts.signal,
+      });
+      const data = await session.json().catch(() => ({}));
+      if (!session.ok || !data.ok || !data.localToken) throw new Error(data.error || '无法获取本机管理令牌');
+      token = data.localToken;
+      localSessions.set(base, token);
+    }
+    const response = await fetch(base + pathname, {
+      ...opts, method: 'POST', redirect: 'error', body,
+      headers: { ...opts.headers, 'Content-Type': 'application/json', 'X-Mojian-Local-Token': token },
+    });
+    if (response.status !== 403) return response;
+    if (localSessions.get(base) === token) localSessions.delete(base);
+    if (attempt === 1) return response;
+  }
+}
+
+export function validateHttpsMirrorUrl(raw) {
+  const value = String(raw || '').trim();
+  if (!/^https:\/\/[^/]/i.test(value) || /[\\\s?#]/.test(value) || /^https:\/\/[^/]*@/i.test(value)) return false;
+  try {
+    const url = new URL(value);
+    const host = url.hostname.toLowerCase().replace(/\.+$/, '');
+    if (url.protocol !== 'https:' || url.username || url.password || !host ||
+        host === 'localhost' || host.endsWith('.localhost')) return false;
+    // URL normalizes abbreviated IPv4, integer literals and compressed IPv6.
+    if (host.startsWith('[')) {
+      // Exclude unspecified, loopback, IPv4-compatible/mapped, ULA, link/site local and multicast.
+      return !/^\[(?:::|f[cd][\da-f]{2}:|fe[89a-f][\da-f]:|ff[\da-f]{2}:)/.test(host);
+    }
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
+      const [a, b] = host.split('.').map(Number);
+      return !(a === 0 || a === 10 || a === 127 || a >= 224 ||
+        (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254) ||
+        (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168));
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function uid(prefix = '') {
   const core = globalThis.crypto?.randomUUID
     ? globalThis.crypto.randomUUID()
@@ -341,6 +392,10 @@ export async function decryptE2eePayload(envelopeJson, passphrase) {
   const env = typeof envelopeJson === 'string' ? JSON.parse(envelopeJson) : envelopeJson;
   const isValidEnv = Boolean(env && (env.mojianE2EE || env.format === 'mojian-e2ee-v1') && env.salt && env.iv && env.ct);
   if (!isValidEnv) throw new Error('不是加密备份格式');
+  const iter = Number(env.iter ?? 100000);
+  if (!Number.isFinite(iter) || !Number.isInteger(iter) || iter < 10000 || iter > 1000000) {
+    throw new Error('加密参数迭代次数异常，已拒绝解密');
+  }
   if (!globalThis.crypto?.subtle) throw new Error('当前环境不支持 Web Crypto 解密');
   if (!passphrase) throw new Error('请填写加密口令以解密云端数据');
   const salt = base64ToBytes(env.salt);
@@ -348,7 +403,7 @@ export async function decryptE2eePayload(envelopeJson, passphrase) {
   const ct = base64ToBytes(env.ct);
   const keyMat = await crypto.subtle.importKey('raw', new TextEncoder().encode(passphrase), 'PBKDF2', false, ['deriveKey']);
   const aesKey = await crypto.subtle.deriveKey(
-    { name: 'PBKDF2', salt, iterations: Number(env.iter) || 100000, hash: 'SHA-256' },
+    { name: 'PBKDF2', salt, iterations: iter, hash: 'SHA-256' },
     keyMat, { name: 'AES-GCM', length: 256 }, false, ['decrypt']
   );
   try {
@@ -419,16 +474,28 @@ export function formatBookAsMarkdown(book, volumes, entries) {
   parts.push('');
 
   const bookVols = volumes
-    .filter((v) => v.bookId === book.id && !v.deletedAt)
+    .filter((v) => v.bookId === book.id && !v.deletedAt && !v.purged)
     .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+  const used = new Set();
 
   for (const vol of bookVols) {
     const list = entries
-      .filter((e) => e.volumeId === vol.id && !e.deletedAt)
+      .filter((e) => e.volumeId === vol.id && !e.deletedAt && !e.purged)
       .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
     if (!list.length) continue;
     parts.push(`## ${vol.title}`, '');
     for (const e of list) {
+      used.add(e.id);
+      parts.push(`### ${e.title || '无标题'}`, '', e.content || '', '');
+    }
+  }
+
+  const unvolumed = entries
+    .filter((e) => !used.has(e.id) && !e.deletedAt && !e.purged)
+    .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+  if (unvolumed.length) {
+    if (bookVols.length) parts.push('## 未分卷', '');
+    for (const e of unvolumed) {
       parts.push(`### ${e.title || '无标题'}`, '', e.content || '', '');
     }
   }

@@ -12,9 +12,9 @@ export function syncStatusCode(status) {
   return { synced: '已同步', 'local-ready': '待连接', syncing: '同步中', pending: '待同步', conflict: '有冲突', 'needs-pair': '未配对' }[status] || '本地';
 }
 
-export function highlightSnippet(text, query) {
+export function highlightSnippet(text, query, normalizedText) {
   const src = String(text || '');
-  const idx = src.toLowerCase().indexOf(query.toLowerCase());
+  const idx = (normalizedText ?? src.toLowerCase()).indexOf(query.toLowerCase());
   if (idx < 0) return escapeHtml(stripForPreview(src, 86));
   const start = Math.max(0, idx - 26), end = Math.min(src.length, idx + query.length + 52);
   return `${escapeHtml((start > 0 ? '…' : '') + src.slice(start, idx).replace(/\n/g, ' '))}<mark class="hit">${escapeHtml(src.slice(idx, idx + query.length))}</mark>${escapeHtml(src.slice(idx + query.length, end).replace(/\n/g, ' ') + (end < src.length ? '…' : ''))}`;

@@ -23,8 +23,127 @@ export function createEditorController(ctx) {
     renderSidebarTree, syncSidebarExpandBtn, syncWidget, updateDesktopRefVisibility,
     openBookFindReplaceModal, openChapterMetaDialog, openMoveEntryDialog,
     openAppearanceDialog, openNameGeneratorModal, createAndOpenEntry,
-    resetUndo, recordUndo, performUndo, performRedo,
+    resetUndo, snapshotUndo, restoreUndo, recordUndo, performUndo, performRedo,
   } = ctx;
+
+  const cursorKey = 'mojian:cursorPos:v1';
+  let cursorTimer;
+  try {
+    const saved = JSON.parse(localStorage.getItem(cursorKey) || '[]');
+    for (const [id, pos] of saved.slice(-30)) {
+      if (typeof id === 'string' && Number.isInteger(pos?.start) && Number.isInteger(pos.end)) ui.cursorPosCache.set(id, pos);
+    }
+  } catch { /* Storage can be disabled. Keep the in-memory cache. */ }
+
+  function saveCursorPosition() {
+    clearTimeout(cursorTimer);
+    const base = ui.editorBaseline, ta = $('#editorTextarea');
+    if (ui.view !== 'editor' || !base || !ta || ui.readingMode) return;
+    const { selectionStart: start, selectionEnd: end, scrollTop, value } = ta;
+    ui.cursorPosCache.delete(base.entryId);
+    ui.cursorPosCache.set(base.entryId, {
+      start, end, scrollTop, rev: base.rev,
+      anchorBefore: value.slice(Math.max(0, start - 16), start), anchorAfter: value.slice(start, start + 16),
+    });
+    while (ui.cursorPosCache.size > 30) ui.cursorPosCache.delete(ui.cursorPosCache.keys().next().value);
+    try { localStorage.setItem(cursorKey, JSON.stringify([...ui.cursorPosCache])); } catch {}
+  }
+
+  function scheduleCursorSave() {
+    clearTimeout(cursorTimer);
+    cursorTimer = setTimeout(saveCursorPosition, 350);
+  }
+
+  function restoreCursorPosition(entry) {
+    const ta = $('#editorTextarea'), saved = ui.cursorPosCache.get(entry.id);
+    if (!saved) { ta.setSelectionRange(ta.value.length, ta.value.length); ta.scrollTop = 0; return; }
+    let start = saved.start;
+    const before = saved.anchorBefore || '', after = saved.anchorAfter || '';
+    if (saved.rev !== (entry.rev || 1)) {
+      for (const [anchor, offset] of [[before + after, before.length], [before, before.length], [after, 0]]) {
+        if (!anchor) continue;
+        let best = -1;
+        for (let i = ta.value.indexOf(anchor); i >= 0; i = ta.value.indexOf(anchor, i + 1)) {
+          if (best < 0 || Math.abs(i + offset - start) < Math.abs(best - start)) best = i + offset;
+        }
+        if (best >= 0) { start = best; break; }
+      }
+    }
+    ta.setSelectionRange(start, start + saved.end - saved.start);
+    ta.scrollTop = start === saved.start ? saved.scrollTop : Math.max(0, measureCaretTopPx(ta, start) - ta.clientHeight * 0.36);
+  }
+
+  function setEditorBaseline(entry, baseSeq = entry.serverSeq || 0) {
+    ui.editorBaseline = {
+      entryId: entry.id, baseSeq, rev: entry.rev || 1, title: entry.title || '', content: entry.content || '',
+    };
+    ui.editorHasLocalDraft = false;
+  }
+
+  function hasLocalDraft() {
+    const base = ui.editorBaseline;
+    ui.editorHasLocalDraft = Boolean(base && base.entryId === ui.activeEntryId &&
+      ($('#editorTitleInput').value !== base.title || $('#editorTextarea').value !== base.content));
+    return ui.editorHasLocalDraft;
+  }
+
+  function invalidateFind() {
+    ui.findMatches = []; ui.findIndex = 0;
+    if (!$('#findBar').hidden) runChapterFind();
+    else clearEditorBackdrop();
+  }
+
+  function acceptProgrammaticEdit() {
+    const entry = store.state.entries[ui.activeEntryId];
+    if (ui.view !== 'editor' || !entry || entry.deletedAt || entry.purged) return;
+    if ($('#editorTextarea').value !== (entry.content || '') || $('#editorTitleInput').value !== (entry.title || '')) return;
+    setEditorBaseline(entry);
+    invalidateFind();
+    ctx.updateSyncBadges();
+  }
+
+  function beforeApplyRemoteEntry(local, remote) {
+    if (ui.view !== 'editor' || ui.activeEntryId !== remote.id || !hasLocalDraft()) return;
+    // Register even an in-progress IME edit before SyncEngine checks dirty/rev or rescues a purge.
+    const base = ui.editorBaseline;
+    if (local.id !== base.entryId) return;
+    local.baseSeq = base.baseSeq;
+    recordUndo($('#editorTextarea').value);
+    commitEditorChange();
+  }
+
+  function refreshActiveEntry(notify = false) {
+    const base = ui.editorBaseline;
+    if (ui.view !== 'editor' || !base || base.entryId !== ui.activeEntryId) return;
+    const entry = store.state.entries[base.entryId];
+    const changed = !entry || (entry.title || '') !== base.title || (entry.content || '') !== base.content;
+    if (hasLocalDraft()) {
+      if (changed || entry.deletedAt || entry.purged) commitEditorChange({ trackWords: false });
+      return;
+    }
+    if (!entry || entry.deletedAt || entry.purged) { navigate('shelf'); return; }
+    if (changed) {
+      for (const [input, value] of [[$('#editorTitleInput'), entry.title], [$('#editorTextarea'), entry.content]]) {
+        const { selectionStart, selectionEnd, selectionDirection, scrollTop, scrollLeft } = input;
+        input.value = value || '';
+        input.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
+        input.scrollTop = scrollTop; input.scrollLeft = scrollLeft;
+      }
+      ui.undoCache.delete(entry.id);
+      resetUndo(entry.content || '');
+      invalidateFind();
+      ui.entryLoadWordCount = ui.lastMilestoneWords = countNovelWords(entry.content || '');
+      updateEditorWordCount();
+      renderReaderView();
+      if (notify) toast('已同步更新当前章节');
+    }
+    setEditorBaseline(entry);
+    $('#editorStatusSelect').value = entry.status || 'draft';
+    if (document.activeElement !== $('#authorNoteInput') && $('#authorNoteInput').value !== (entry.authorNote || '')) renderAuthorNoteBar(entry);
+    renderBoundOutlineStrip(entry);
+    updateChapterNavStrip(entry);
+    updateEditorClueBadge(entry);
+  }
 
   function renderPunctToolbar() {
     const scroll = $('#punctScroll'); if (!scroll) return;
@@ -89,9 +208,10 @@ export function createEditorController(ctx) {
   }
 
   function getMatchedCluesForText(bookId, text) {
-    if (!bookId || !text) return [];
+    if (!bookId) return [];
     return store.listEntries({ bookId, kind: 'world' }).filter((c) => {
       if (c.clueStatus === 'resolved') return false;
+      if (c.plantedEntryId === ui.activeEntryId) return true;
       const raw = String(c.title || '').replace(/^伏笔\s*[·・:：\-]\s*/, '').replace(/（.*）|\(.*\)/g, '').trim();
       if (raw.length < 2) return false;
       const parts = raw.split(/[\/／、,，\s]+/).map((p) => p.trim()).filter((p) => p.length >= 2);
@@ -138,37 +258,71 @@ export function createEditorController(ctx) {
   }
 
   function toggleReadingMode(forceVal = null) {
+    if (!ui.readingMode) saveCursorPosition();
     ui.readingMode = forceVal !== null ? Boolean(forceVal) : !ui.readingMode;
     tap('light');
     renderReaderView();
     if (ui.readingMode) toast('已进入阅读预览（左右滑翻章，轻点退出）');
   }
 
+  function clueTools(entry) {
+    const chapters = getOrderedBookEntries(entry.bookId);
+    const positions = new Map(chapters.map((ch, i) => [ch.id, i]));
+    const titles = new Map();
+    for (const ch of chapters) titles.set(ch.title, titles.has(ch.title) ? '' : ch.id);
+    const here = positions.get(entry.id) ?? chapters.length - 1;
+    const planted = (clue) => clue.plantedEntryId || (clue.clueChapter && titles.get(clue.clueChapter));
+    const span = (clue) => {
+      const index = positions.get(planted(clue));
+      return clue.clueStatus !== 'resolved' && index !== undefined && index <= here ? here - index : null;
+    };
+    const controls = (clue) => {
+      const id = escapeHtml(clue.id), distance = span(clue);
+      return `<div class="clue-actions">
+        ${distance !== null ? `<small class="clue-span${distance > 10 ? ' overdue' : ''}">已埋 ${distance} 章未回收</small>` : ''}
+        ${positions.has(planted(clue)) ? `<button type="button" class="mini-btn" data-plant="${id}">跳至埋设</button>` : ''}
+        ${positions.has(clue.resolvedEntryId) ? `<button type="button" class="mini-btn" data-resolved="${id}">跳至回收</button>` : ''}
+        ${clue.clueStatus !== 'resolved' && entry.kind === 'chapter' ? `<button type="button" class="mini-btn" data-resolve-here="${id}">在本章标记回收</button>` : ''}
+      </div>`;
+    };
+    const bind = (root, refresh) => {
+      $$('[data-plant], [data-resolved], [data-resolve-here]', root).forEach((button) => button.addEventListener('click', () => {
+        const { plant, resolved, resolveHere } = button.dataset;
+        const clue = store.state.entries[plant || resolved || resolveHere];
+        if (!clue || clue.deletedAt || clue.purged || clue.bookId !== entry.bookId) return;
+        if (resolveHere) {
+          if (entry.id !== ui.activeEntryId) return;
+          store.updateEntry(clue.id, { clueStatus: 'resolved', resolvedEntryId: ui.activeEntryId || '' });
+          getSync()?.scheduleSync(300);
+          updateEditorClueBadge(entry);
+          refresh();
+          toast('已在本章回收伏笔');
+          return;
+        }
+        const target = store.state.entries[plant ? planted(clue) : clue.resolvedEntryId];
+        if (!target || target.deletedAt || target.purged || target.bookId !== entry.bookId) { toast('目标章节已不存在'); return; }
+        root.closest('dialog')?.close();
+        ui.pendingClueAnchor = { entryId: target.id, anchor: plant && typeof clue.clueAnchor === 'string' ? clue.clueAnchor : '' };
+        navigate('editor', { entryId: target.id, bookId: target.bookId });
+      }));
+    };
+    return { controls, bind, span };
+  }
+
   function openClueQuickPreview() {
     const entry = store.state.entries[ui.activeEntryId];
     if (!entry?.bookId) return;
     const matched = getMatchedCluesForText(entry.bookId, `${entry.title || ''}\n${$('#editorTextarea').value || ''}`);
-    if (!matched.length) { toast('本章暂无命中待回收伏笔'); return; }
+    const tools = clueTools(entry);
     openModal({
       title: `本章命中伏笔 (${matched.length})`,
       bodyHtml: matched.map((c) => `<div class="snap-card">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;">
-          <strong>${escapeHtml(c.title)}</strong>
-          <button type="button" class="mini-btn" data-qres-clue="${escapeHtml(c.id)}">标为已回收</button>
-        </div>
-        <div class="muted-note" style="margin:0.25rem 0 0;white-space:pre-wrap;">${escapeHtml(stripForPreview(c.content, 160))}</div>
+        <strong>${escapeHtml(c.title)}</strong>
+        <div class="muted-note">${escapeHtml(stripForPreview(c.content, 160))}</div>
+        ${tools.controls(c)}
       </div>`).join(''),
-      footerHtml: `<button type="submit" value="cancel" class="btn-primary">完成</button>`,
-      onMount: (form, dlg) => {
-        $$('[data-qres-clue]', form).forEach((b) => b.addEventListener('click', () => {
-          const cid = b.dataset.qresClue;
-          store.updateEntry(cid, { clueStatus: 'resolved' });
-          getSync()?.scheduleSync(300);
-          updateEditorClueBadge(entry);
-          toast('已标为已回收');
-          dlg.close();
-        }));
-      },
+      footerHtml: '<button type="submit" value="cancel" class="btn-primary">完成</button>',
+      onMount: (form, dlg) => tools.bind(form, () => { dlg.close(); updateDesktopRefVisibility(); }),
     });
   }
 
@@ -206,23 +360,7 @@ export function createEditorController(ctx) {
     details.open = false;
   }
 
-  function loadEditorEntry(entryId, { preserveReadingMode = false } = {}) {
-    const entry = store.state.entries[entryId];
-    if (!entry || entry.deletedAt || entry.purged) { navigate('shelf'); return; }
-    ui.activeEntryId = entry.id;
-    ui.activeBookId = entry.bookId || ui.activeBookId;
-    ui.showBoundOutline = false;
-    if (!preserveReadingMode) ui.readingMode = false;
-    store.state.lastEntryId = entry.id;
-    store.queuePersist('meta');
-
-    const book = entry.bookId ? store.state.books[entry.bookId] : null;
-    const crumbEl = $('#editorCrumb');
-    if (crumbEl) crumbEl.textContent = book ? book.title.replace(/^示例\s*[·・]\s*/, '').slice(0, 8) : (entry.kind === 'idea' ? '断片' : '返回');
-    $('#editorTitleInput').value = entry.title || '';
-    $('#editorTextarea').value = entry.content || '';
-    $('#editorStatusSelect').value = entry.status || 'draft';
-
+  function renderConflictBanner(entry) {
     const cb = $('#editorConflictBanner');
     if (entry.conflictOf) {
       const orig = store.state.entries[entry.conflictOf];
@@ -241,7 +379,27 @@ export function createEditorController(ctx) {
         toast('已保留为独立章节');
       });
     } else cb.hidden = true;
+  }
 
+  function loadEditorEntry(entryId, { preserveReadingMode = false } = {}) {
+    const entry = store.state.entries[entryId];
+    if (!entry || entry.deletedAt || entry.purged) { navigate('shelf'); return; }
+    ui.activeEntryId = entry.id;
+    setEditorBaseline(entry);
+    ui.activeBookId = entry.bookId || ui.activeBookId;
+    ui.showBoundOutline = false;
+    if (!preserveReadingMode) ui.readingMode = false;
+    store.state.lastEntryId = entry.id;
+    store.queuePersist('meta');
+
+    const book = entry.bookId ? store.state.books[entry.bookId] : null;
+    const crumbEl = $('#editorCrumb');
+    if (crumbEl) crumbEl.textContent = book ? book.title.replace(/^示例\s*[·・]\s*/, '').slice(0, 8) : (entry.kind === 'idea' ? '断片' : '返回');
+    $('#editorTitleInput').value = entry.title || '';
+    $('#editorTextarea').value = entry.content || '';
+    $('#editorStatusSelect').value = entry.status || 'draft';
+
+    renderConflictBanner(entry);
     renderBoundOutlineStrip(entry);
     updateChapterNavStrip(entry);
     updateEditorClueBadge(entry);
@@ -251,12 +409,7 @@ export function createEditorController(ctx) {
 
     const cachedUndo = ui.undoCache.get(entry.id);
     if (cachedUndo && cachedUndo.lastSnapText === (entry.content || '')) {
-      ui.undoBase = entry.content || '';
-      ui.undoOps = cachedUndo.undoOps;
-      ui.redoOps = cachedUndo.redoOps;
-      ui.lastSnapText = cachedUndo.lastSnapText;
-      $('#btnUndo')?.setAttribute('aria-disabled', String(ui.undoOps.length === 0));
-      $('#btnRedo')?.setAttribute('aria-disabled', String(ui.redoOps.length === 0));
+      restoreUndo(cachedUndo);
     } else {
       resetUndo(entry.content || '');
     }
@@ -266,7 +419,7 @@ export function createEditorController(ctx) {
     ui.lastMilestoneWords = initStats.words;
     ui.lastAutoSnapHash = `${entry.title}\n${entry.content}`;
     $('#findBar').hidden = true;
-    clearEditorBackdrop();
+    invalidateFind();
     updateEditorWordCount(initStats);
     updateDesktopRefVisibility();
     renderReaderView();
@@ -276,6 +429,7 @@ export function createEditorController(ctx) {
       const q = ui.pendingSearchJump.query;
       ui.pendingSearchJump = null;
       setTimeout(() => {
+        if (ui.view !== 'editor' || ui.activeEntryId !== entry.id) return;
         const fb = $('#findBar'), fi = $('#findInput');
         if (fb && fi) {
           fb.hidden = false;
@@ -287,6 +441,18 @@ export function createEditorController(ctx) {
           }
         }
       }, 60);
+    } else if (ui.pendingClueAnchor?.entryId === entry.id) {
+      const { anchor } = ui.pendingClueAnchor;
+      ui.pendingClueAnchor = null;
+      const ta = $('#editorTextarea');
+      const start = anchor ? ta.value.indexOf(anchor) : 0;
+      if (start < 0) toast('已跳至埋设章节，原文片段已变化');
+      const pos = Math.max(0, start);
+      ta.setSelectionRange(pos, start >= 0 ? pos + anchor.length : pos);
+      ta.scrollTop = Math.max(0, measureCaretTopPx(ta, pos) - ta.clientHeight * 0.36);
+      if (start >= 0 && anchor) renderEditorBackdrop([[pos, pos + anchor.length]]);
+    } else {
+      restoreCursorPosition(entry);
     }
 
     if ((entry.content || '').trim().length > 20) {
@@ -304,17 +470,17 @@ export function createEditorController(ctx) {
   }
 
   function leaveEditor({ keepReadingMode = false } = {}) {
+    if (hasLocalDraft()) { recordUndo($('#editorTextarea').value); commitEditorChange(); }
+    saveCursorPosition();
+    ui.editorBaseline = null;
+    ui.isComposing = false;
     stopTtsRead();
     clearEditorBackdrop();
     if (ui.autoSnapTimer) { clearInterval(ui.autoSnapTimer); ui.autoSnapTimer = null; }
     const cur = store.state.entries[ui.activeEntryId];
     if (cur && !cur.deletedAt && !cur.purged) {
       if (ui.undoCache.has(cur.id)) ui.undoCache.delete(cur.id);
-      ui.undoCache.set(cur.id, {
-        undoOps: [...ui.undoOps],
-        redoOps: [...ui.redoOps],
-        lastSnapText: $('#editorTextarea')?.value ?? cur.content ?? '',
-      });
+      ui.undoCache.set(cur.id, snapshotUndo());
       while (ui.undoCache.size > 5) {
         const oldest = ui.undoCache.keys().next().value;
         ui.undoCache.delete(oldest);
@@ -358,7 +524,8 @@ export function createEditorController(ctx) {
     const speedStr = (sessionDelta >= 40 && elapsedMin >= 0.5)
       ? ` · 约 ${Math.round((sessionDelta / elapsedMin) * 60)} 字/时`
       : '';
-    $('#editorWordCount').textContent = `${total.toLocaleString('en-US')} 字${sessionDelta > 0 ? ` (+${sessionDelta})` : ''}`;
+    $('#editorWordCount').textContent = `${total.toLocaleString('en-US')} 字`;
+    $('#editorWordDelta').textContent = sessionDelta > 0 ? `(+${sessionDelta})` : '';
     $('#editorSubStats').textContent = `汉字 ${stats.han} · ${stats.paragraphs} 段${speedStr}`;
     $('#focusWordBadge').textContent = `${total}`;
 
@@ -641,7 +808,9 @@ export function createEditorController(ctx) {
           const cid = btn.dataset.resolveClue;
           const clue = store.state.entries[cid];
           if (!clue) return;
-          store.updateEntry(cid, { clueStatus: 'resolved' });
+          store.updateEntry(cid, { clueStatus: 'resolved', resolvedEntryId: ui.activeEntryId || '' });
+          updateEditorClueBadge(entry);
+          updateDesktopRefVisibility();
           getSync()?.scheduleSync(300);
           toast(`已回收伏笔：${clue.title}`);
           dlg.close();
@@ -650,6 +819,7 @@ export function createEditorController(ctx) {
         $$('[data-fix-issue]', form).forEach((btn) => btn.addEventListener('click', () => {
           const it = res.issues[Number(btn.dataset.fixIssue)];
           if (!it || it.replace === null || it.replace === undefined) return;
+          if (ta.value.slice(it.index, it.index + it.length) !== it.match) { dlg.close(); toast('正文已变化，请重新校对'); return; }
           ta.setRangeText(it.replace, it.index, it.index + it.length, 'end');
           recordUndo(ta.value);
           commitEditorChange({ trackWords: false });
@@ -704,11 +874,41 @@ export function createEditorController(ctx) {
   }
 
   function commitEditorChange({ trackWords = true } = {}) {
-    const entry = store.state.entries[ui.activeEntryId];
-    if (!entry) return;
+    const base = ui.editorBaseline;
+    if (!base || base.entryId !== ui.activeEntryId) return;
+    let entry = store.state.entries[ui.activeEntryId];
+    const title = $('#editorTitleInput').value;
     const content = $('#editorTextarea').value;
+    invalidateFind();
+    if (!hasLocalDraft()) return;
     const stats = analyzeChapterText(content);
-    store.updateEntry(entry.id, { title: $('#editorTitleInput').value, content }, { trackWords });
+    // A sibling window or an awaited pull may already have replaced the entity.
+    // Never attach old DOM text to that entity's newer serverSeq.
+    if (!entry || entry.purged || entry.deletedAt || (entry.content || '') !== base.content || (entry.title || '') !== base.title) {
+      if (entry && !entry.deletedAt && !entry.purged && entry.content === content && entry.title === title) {
+        setEditorBaseline(entry);
+      } else {
+        const live = entry && !entry.purged && !entry.deletedAt;
+        const draft = store.createEntry({ title, content, kind: live ? entry.kind : 'idea',
+          bookId: live ? entry.bookId : null, volumeId: live ? entry.volumeId : null });
+        if (live) store.updateEntry(draft.id, { conflictOf: entry.id, conflictSourceLabel: '本机草稿' });
+        ui.activeEntryId = store.state.lastEntryId = draft.id;
+        store.queuePersist('meta');
+        entry = draft;
+        setEditorBaseline(draft);
+        renderConflictBanner(draft);
+        if (live) ctx.queueConflicts([draft.id]);
+        else toast('原章节已删除，本机草稿已另存到断片', 6000);
+      }
+    } else {
+      // Acknowledgement of the same text is safe even if it arrived mid-keystroke.
+      const seq = entry.serverSeq ?? base.baseSeq;
+      entry.baseSeq = seq;
+      store.updateEntry(entry.id, { title, content }, { trackWords });
+      setEditorBaseline(entry, seq);
+    }
+    scheduleCursorSave();
+    ctx.updateSyncBadges();
     updateEditorWordCount(stats);
     if (trackWords && entry.kind === 'chapter' && store.settings.milestoneToast !== false) {
       const wc = stats.words;
@@ -774,12 +974,46 @@ export function createEditorController(ctx) {
     return false;
   }
 
-  function applyEditorAction(action) {
+  function entryVersion(entry) {
+    return { id: entry.id, rev: entry.rev || 1, serverSeq: entry.serverSeq || 0, content: entry.content || '', title: entry.title || '' };
+  }
+
+  function matchesVersion(entry, version) {
+    return entry && !entry.deletedAt && !entry.purged && entry.id === version.id &&
+      (entry.rev || 1) === version.rev && (entry.serverSeq || 0) === version.serverSeq &&
+      (entry.content || '') === version.content && (entry.title || '') === version.title;
+  }
+
+  async function saveCheckedSnapshot(cur, reason) {
+    const snap = await store.saveSnapshot(cur, reason).catch(() => null);
+    if (!snap) toast('快照保存失败，请检查存储空间');
+    return snap;
+  }
+
+  function stillEditing(version) {
+    return ui.unlocked && ui.view === 'editor' && ui.activeEntryId === version.id &&
+      matchesVersion(store.state.entries[version.id], version) &&
+      $('#editorTextarea').value === version.content && $('#editorTitleInput').value === version.title;
+  }
+
+  async function protectChapter(cur, reason = 'auto') {
+    const version = entryVersion(cur);
+    if (stillEditing(version)) {
+      if (!await saveCheckedSnapshot(cur, reason)) return false;
+      if (stillEditing(version)) return true;
+    }
+    toast('章节已变化，请确认后重试');
+    return false;
+  }
+
+  async function applyEditorAction(action) {
     const ta = $('#editorTextarea'), entry = store.state.entries[ui.activeEntryId];
     if (!entry) return;
     switch (action) {
       case 'jump-newline': tap('light'); jumpOutAndNewline(); break;
       case 'read-mode': toggleReadingMode(); break;
+      case 'theme': ctx.toggleDayNight(); break;
+      case 'reference': openRefDrawer(); break;
       case 'indent': tap('light'); insertIntoEditor('　　'); break;
       case 'undo': tap('light'); performUndo(); break;
       case 'redo': tap('light'); performRedo(); break;
@@ -839,7 +1073,8 @@ export function createEditorController(ctx) {
         const before = ta.value;
         const formatted = beautifyNovelText(before, { indent: store.settings.autoIndent, blankLineBetween: false, fixQuotes: true });
         if (formatted === before) { toast('排版已整齐'); return; }
-        tap('light'); store.saveSnapshot(entry, 'auto'); ta.value = formatted; recordUndo(formatted);
+        if (!await protectChapter(entry)) return;
+        tap('light'); ta.value = formatted; recordUndo(formatted);
         commitEditorChange({ trackWords: false }); toast('已排版（缩进 / 引号 / 去空行）'); break;
       }
       case 'find': {
@@ -852,21 +1087,27 @@ export function createEditorController(ctx) {
         if (entry.bookId) openBookFindReplaceModal(entry.bookId); else toast('请先转入某部作品');
         break;
       case 'snapshots': openSnapshotsDialog(entry.id); break;
-      case 'save-snap': tap('strong'); store.saveSnapshot(entry, 'manual').then(() => toast('已存快照')); break;
+      case 'save-snap':
+        tap('strong');
+        if (await saveCheckedSnapshot(entry, 'manual')) toast('已存快照');
+        break;
       case 'split': {
         if (!entry.bookId) { toast('请先将断片转入作品'); return; }
         const pos = ta.selectionStart ?? Math.floor(ta.value.length / 2);
         if (pos < 5 || pos >= ta.value.length - 5) { toast('请先把光标放到要拆分的正文中间位置'); return; }
         const head = ta.value.slice(0, pos).trimEnd();
         const tail = ta.value.slice(pos).trimStart();
-        store.saveSnapshot(entry, 'auto');
+        if (!await protectChapter(entry)) return;
         store.updateEntry(entry.id, { content: head });
         const siblings = store.listEntries({ bookId: entry.bookId, volumeId: entry.volumeId, kind: entry.kind });
         const idx = siblings.findIndex((x) => x.id === entry.id);
         const nextCh = store.createEntry({ bookId: entry.bookId, volumeId: entry.volumeId, title: `${entry.title || '章节'}（下）`, content: tail, kind: entry.kind, status: 'wip', order: idx + 1 }, { trackWords: false });
         const updatedSiblings = [...siblings.slice(0, idx + 1), nextCh, ...siblings.slice(idx + 1)];
         store.applySiblingOrder(updatedSiblings);
-        ta.value = head; resetUndo(head); updateEditorWordCount();
+        ta.value = head; resetUndo(head); invalidateFind(); updateEditorWordCount();
+        setEditorBaseline(store.state.entries[entry.id], ui.editorBaseline.baseSeq);
+        updateChapterNavStrip(entry);
+        ctx.updateSyncBadges();
         getSync()?.scheduleSync(300);
         toast('已拆分为两章，可从目录打开下篇');
         break;
@@ -875,16 +1116,31 @@ export function createEditorController(ctx) {
         if (!entry.bookId) return;
         const sibs = store.listEntries({ bookId: entry.bookId, volumeId: entry.volumeId, kind: entry.kind });
         const idx = sibs.findIndex((x) => x.id === entry.id);
-        const nxt = sibs[idx + 1];
-        if (!nxt) { toast('当前已是本卷最后一章'); return; }
-        confirmModal('与下一章合并', `将《${nxt.title || '下一章'}》的正文追加到本章末尾，并将下一章移入回收站。确定合并吗？`, '合并').then((ok) => {
-          if (!ok) return;
-          store.saveSnapshot(entry, 'auto');
-          const merged = `${ta.value.trimEnd()}\n\n${nxt.content || ''}`;
-          ta.value = merged; recordUndo(merged); commitEditorChange({ trackWords: false });
-          store.softDeleteEntry(nxt.id);
-          getSync()?.scheduleSync(300); toast('已合并两章');
-        });
+        const next = sibs[idx + 1];
+        if (idx < 0 || !next) { toast('当前已是本卷最后一章'); return; }
+        const nxtId = next.id, curSnap = entryVersion(entry), nextSnap = entryVersion(next);
+        if (!await confirmModal('与下一章合并', `将《${next.title || '下一章'}》的正文追加到本章末尾，并将下一章移入回收站。确定合并吗？`, '合并')) return;
+        const verifyPair = () => {
+          const cur = store.state.entries[ui.activeEntryId], nxt = store.state.entries[nxtId];
+          if (stillEditing(curSnap) && matchesVersion(nxt, nextSnap)) {
+            const list = store.listEntries({ bookId: cur.bookId, volumeId: cur.volumeId, kind: cur.kind });
+            const pos = list.findIndex((e) => e.id === cur.id);
+            if (pos >= 0 && list[pos + 1]?.id === nxtId) return { cur, nxt };
+          }
+          toast('章节内容或顺序已变化，请重新确认合并');
+          return null;
+        };
+        let pair = verifyPair();
+        if (!pair || !await saveCheckedSnapshot(pair.cur, 'restore')) return;
+        pair = verifyPair();
+        if (!pair || !await saveCheckedSnapshot(pair.nxt, 'restore')) return;
+        pair = verifyPair();
+        if (!pair) return;
+        ta.value = `${pair.cur.content.trimEnd()}\n\n${pair.nxt.content || ''}`;
+        recordUndo(ta.value); commitEditorChange({ trackWords: false });
+        store.softDeleteEntry(nxtId);
+        updateChapterNavStrip(pair.cur);
+        getSync()?.scheduleSync(300); toast('已合并两章');
         break;
       }
       case 'names': openNameGeneratorModal(); break;
@@ -922,6 +1178,7 @@ export function createEditorController(ctx) {
     const bookId = entry?.bookId || ui.activeBookId;
     const tabs = [['outline', '细纲'], ['character', '人物'], ['world', '伏笔'], ['compare', '对照'], ['anno', '批注'], ['names', '起名'], ['neighbors', '章节']];
     let body = '';
+    const clues = ui.refTab === 'world' && entry?.bookId ? clueTools(entry) : null;
 
     if (ui.refTab === 'compare') {
       const otherChs = bookId ? store.listEntries({ bookId, kind: 'chapter' }).filter((c) => c.id !== entry?.id) : [];
@@ -963,12 +1220,15 @@ export function createEditorController(ctx) {
         </button>
       </div>`).join('') || `<p class="muted-note">暂无章节。</p>`;
     } else {
-      const list = store.listEntries({ bookId, kind: ui.refTab });
-      body = `<div class="btn-row" style="margin:0 0 0.65rem;"><button type="button" class="btn-primary" id="refQuickAddBtn">+ 新建${KIND_LABELS[ui.refTab]}卡</button></div>
+      const list = store.listEntries({ bookId, kind: ui.refTab })
+        .filter((c) => !clues || !ui.overdueCluesOnly || clues.span(c) > 10);
+      body = `<div class="btn-row" style="margin:0 0 0.65rem;"><button type="button" class="btn-primary" id="refQuickAddBtn">+ 新建${KIND_LABELS[ui.refTab]}卡</button>
+        ${clues ? `<button type="button" class="mini-btn ${ui.overdueCluesOnly ? 'active' : ''}" aria-pressed="${!!ui.overdueCluesOnly}" id="overdueCluesBtn">超 10 章未回收</button>` : ''}</div>
         ${list.map((c) => {
           const isBound = ui.refTab === 'outline' && entry?.boundOutlineId === c.id;
           return `<details class="details-box" open>
             <summary><span>${isBound ? '● ' : ''}${escapeHtml(c.title || '无题')}</span></summary>
+            ${clues ? clues.controls(c) : ''}
             <div style="white-space:pre-wrap;font-size:0.84rem;line-height:1.65;color:var(--ink-2);padding:0.25rem 0 0.45rem;">${escapeHtml(c.content || '')}</div>
             <div class="btn-row" style="margin:0 0 0.4rem;">
               ${ui.refTab === 'outline' && entry ? `<button type="button" class="mini-btn ${isBound ? 'active' : ''}" data-bind-outline="${escapeHtml(c.id)}">${isBound ? '已钉选细纲' : '钉选到本章'}</button>` : ''}
@@ -1010,15 +1270,28 @@ export function createEditorController(ctx) {
       getSync()?.scheduleSync(300); renderBoundOutlineStrip(entry); renderRefPanelContent(container);
       toast(target ? '已钉选本章细纲' : '已取消钉选');
     }));
+    clues?.bind(container, () => renderRefPanelContent(container));
+    $('#overdueCluesBtn', container)?.addEventListener('click', () => {
+      ui.overdueCluesOnly = !ui.overdueCluesOnly;
+      renderRefPanelContent(container);
+    });
     $('#refQuickAddBtn', container)?.addEventListener('click', () => {
       const kind = ui.refTab;
+      const ta = $('#editorTextarea');
+      const selectedText = ta.value.slice(ta.selectionStart, ta.selectionEnd).trim();
       openModal({
         title: `新建${KIND_LABELS[kind]}卡`,
         bodyHtml: `<label for="qcT" class="field-label">标题 / 姓名</label><input id="qcT" type="text" class="full-input" autofocus /><label for="qcB" class="field-label">备注</label><textarea id="qcB" class="full-textarea"></textarea>${kind === 'world' ? `<label for="qcClue" class="field-label">伏笔章节（可选）</label><input id="qcClue" type="text" class="full-input" placeholder="如：第3章埋 / 第12章收" />` : ''}`,
         onSubmit: (form) => {
           const t = $('#qcT', form).value.trim(), c = $('#qcB', form).value.trim(); if (!t && !c) return false;
           const vol = store.listVolumes(bookId, kind)[0] || store.createVolume({ bookId, title: `${KIND_LABELS[kind]}库`, kind });
-          store.createEntry({ bookId, volumeId: vol.id, title: t || `新${KIND_LABELS[kind]}`, content: c, kind, status: 'wip', clueStatus: kind === 'world' ? 'planted' : '', clueChapter: $('#qcClue', form)?.value.trim() || '' }, { trackWords: false });
+          const planted = kind === 'world' && entry?.kind === 'chapter';
+          store.createEntry({ bookId, volumeId: vol.id, title: t || `新${KIND_LABELS[kind]}`, content: c, kind, status: 'wip',
+            clueStatus: kind === 'world' ? 'planted' : '',
+            clueChapter: $('#qcClue', form)?.value.trim() || (planted ? entry.title : ''),
+            plantedEntryId: planted ? entry.id : '', clueAnchor: planted ? selectedText.slice(0, 40) : null,
+          }, { trackWords: false });
+          updateEditorClueBadge(entry);
           getSync()?.scheduleSync(300); renderRefPanelContent(container);
         },
       });
@@ -1037,8 +1310,12 @@ export function createEditorController(ctx) {
     const q = $('#findInput').value, text = $('#editorTextarea').value;
     ui.findMatches = []; ui.findIndex = 0;
     if (q) {
-      const ql = q.toLowerCase(), tl = text.toLowerCase(); let idx = 0;
-      while ((idx = tl.indexOf(ql, idx)) !== -1) { ui.findMatches.push([idx, idx + q.length]); idx += Math.max(1, q.length); }
+      // Lowercasing the entire text can expand characters and shift later UTF-16 offsets.
+      const literal = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const needle = q.toLowerCase();
+      for (const match of text.matchAll(new RegExp(literal, 'giu'))) {
+        if (match[0].toLowerCase() === needle) ui.findMatches.push([match.index, match.index + match[0].length]);
+      }
     }
     $('#findCount').textContent = ui.findMatches.length ? `1/${ui.findMatches.length}` : '0/0';
     if (!$('#findBar')?.hidden && ui.findMatches.length) renderEditorBackdrop(ui.findMatches.slice(0, 200));
@@ -1066,11 +1343,12 @@ export function createEditorController(ctx) {
     safeShowModal(dlg);
     const curEntry = store.state.entries[entryId];
     const [localSnaps, serverSnaps] = await Promise.all([store.listSnapshots(entryId), getSync()?.fetchServerSnapshots(entryId) || []]);
+    if (!dlg.open || dlg.dataset.conflictOpen || ui.activeEntryId !== entryId) return;
     const seen = new Set();
     const merged = [...localSnaps, ...serverSnaps]
       .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
       .filter((s) => {
-        const k = `${Math.floor((s.createdAt || 0) / 5000)}:${s.wordCount}:${(s.content || '').slice(0, 30)}`;
+        const k = `${s.title || ''}\u0000${s.content || ''}`;
         if (seen.has(k)) return false; seen.add(k); return true;
       });
     if (!merged.length) { box.innerHTML = `<div class="empty-box">${EMPTY_SVG}暂无快照。</div>`; return; }
@@ -1100,12 +1378,12 @@ export function createEditorController(ctx) {
     $$('[data-restore-snap]', box).forEach((b) => b.addEventListener('click', async () => {
       const snap = merged[Number(b.dataset.restoreSnap)], cur = store.state.entries[entryId];
       if (!snap || !cur) return;
-      await store.saveSnapshot(cur, 'restore');
-      store.updateEntry(entryId, { title: snap.title || cur.title, content: snap.content || '' });
+      if (!await protectChapter(cur, 'restore') || !dlg.open || dlg.dataset.conflictOpen) return;
+      store.updateEntry(entryId, { title: snap.title ?? cur.title, content: snap.content || '' });
       dlg.close();
       if (ui.view === 'editor' && ui.activeEntryId === entryId) {
-        $('#editorTitleInput').value = snap.title || cur.title; $('#editorTextarea').value = snap.content || '';
-        resetUndo(snap.content || ''); updateEditorWordCount();
+        refreshActiveEntry();
+        ctx.updateSyncBadges();
       }
       getSync()?.scheduleSync(300); toast('已恢复快照');
     }));
@@ -1122,21 +1400,29 @@ export function createEditorController(ctx) {
     return `${mm}-${dd} ${hh}:${mi}`;
   }
 
-  function openConflictMergeDialog(copyId, opts = {}) {
+  function openConflictMergeDialog(copyId) {
+    const dlg = $('#snapshotsDialog'), box = $('#snapshotsContent');
+    if (dlg.dataset.conflictOpen || dlg.open || !ui.unlocked) return;
     const copy = store.state.entries[copyId];
     const orig = copy?.conflictOf ? store.state.entries[copy.conflictOf] : null;
     if (!copy || !orig || copy.deletedAt || copy.purged || orig.deletedAt || orig.purged) {
-      if (Array.isArray(opts.queue) && opts.queue.length) {
-        const nextId = opts.queue[0];
-        openConflictMergeDialog(nextId, { queue: opts.queue.slice(1), total: opts.total, index: (opts.index || 1) + 1 });
-      } else {
-        toast('原版本已不存在');
-      }
+      toast('原版本已不存在');
+      setTimeout(ctx.drainConflictQueue, 0);
       return;
     }
-    const queue = Array.isArray(opts.queue) ? opts.queue : [];
-    const total = Number(opts.total || (queue.length + 1));
-    const idxNow = Number(opts.index || 1);
+    const origSnap = entryVersion(orig), copySnap = entryVersion(copy);
+    let applied = false, reload = false, saving = false, closed = false;
+    const currentPair = () => {
+      if (closed || !dlg.open || !ui.unlocked || !dlg.dataset.conflictOpen) return null;
+      const liveOrig = store.state.entries[origSnap.id], liveCopy = store.state.entries[copySnap.id];
+      if (matchesVersion(liveOrig, origSnap) && matchesVersion(liveCopy, copySnap) && liveCopy.conflictOf === liveOrig.id) {
+        return { liveOrig, liveCopy };
+      }
+      reload = true;
+      toast('检测到另一端刚刚更新了正文，已重新加载最新差异');
+      dlg.close();
+      return null;
+    };
 
     const selfId = String(store.settings.deviceId || '');
     const origDevId = String(copy.conflictOrigDeviceId || orig.deviceId || '');
@@ -1158,11 +1444,20 @@ export function createEditorController(ctx) {
       if (h.type === 'change') h.choice = defaultChoice;
     }
 
-    const dlg = $('#snapshotsDialog'), box = $('#snapshotsContent');
-    $('#snapshotsTitle').textContent = total > 1 ? `同步版本冲突合并（${idxNow}/${total}）` : '同步版本冲突合并';
+    $('#snapshotsTitle').textContent = ui.conflictQueue.length > 1 ? `同步版本冲突合并（剩余 ${ui.conflictQueue.length}）` : '同步版本冲突合并';
     dlg.dataset.conflictOpen = '1';
-    const clearConflictFlag = () => { delete dlg.dataset.conflictOpen; $('#snapshotsTitle').textContent = '历史版本'; };
-    dlg.addEventListener('close', clearConflictFlag, { once: true });
+    const onClose = () => {
+      closed = true;
+      delete dlg.dataset.conflictOpen;
+      $('#snapshotsTitle').textContent = '历史版本';
+      if (applied || (!reload && ui.unlocked)) {
+        ui.conflictQueue = ui.conflictQueue.filter((id) => id !== copyId);
+        if (applied) ui.deferredConflictIds.delete(copyId);
+        else ui.deferredConflictIds.add(copyId);
+      }
+      setTimeout(ctx.drainConflictQueue, 0);
+    };
+    dlg.addEventListener('close', onClose, { once: true });
 
     const renderHunks = () => {
       const savedScroll = box.scrollTop;
@@ -1221,11 +1516,12 @@ export function createEditorController(ctx) {
         ).join('')}
         <div class="btn-row" style="justify-content:flex-end;margin-top:1rem;">
           <button type="button" class="btn-secondary" id="conflictLaterBtn">暂不合并（保留两篇）</button>
-          <button type="button" class="btn-primary" id="applyConflictMergeBtn">${queue.length ? '应用并处理下一篇' : '应用选择并归并'}</button>
+          <button type="button" class="btn-primary" id="applyConflictMergeBtn">${ui.conflictQueue.length > 1 ? '应用并处理下一篇' : '应用选择并归并'}</button>
         </div>`;
       box.scrollTop = savedScroll;
 
       const setAll = (choice) => {
+        if (saving) return;
         for (const h of hunks) if (h.type === 'change') h.choice = choice;
         renderHunks();
       };
@@ -1237,6 +1533,7 @@ export function createEditorController(ctx) {
       });
 
       $$('[data-hc]', box).forEach((b) => b.addEventListener('click', () => {
+        if (saving) return;
         hunks[Number(b.dataset.hc)].choice = b.dataset.v; renderHunks();
       }));
       $('#applyConflictMergeBtn', box)?.addEventListener('click', async () => {
@@ -1247,28 +1544,46 @@ export function createEditorController(ctx) {
           else if (h.choice === 'new') mergedLines.push(...h.newLines);
           else mergedLines.push(...h.oldLines, ...h.newLines);
         }
-        await store.saveSnapshot(orig, 'restore');
-        await store.saveSnapshot(copy, 'restore');
-        store.updateEntry(orig.id, { content: mergedLines.join('\n') });
-        store.softDeleteEntry(copy.id);
-        await store.flush();
-        getSync()?.scheduleSync(300);
-        if (queue.length > 0) {
-          const nextId = queue[0];
-          toast(`已合并《${orig.title || '无题'}》，继续处理下一处冲突`);
-          openConflictMergeDialog(nextId, { queue: queue.slice(1), total, index: idxNow + 1 });
-        } else {
+        if (saving) return;
+        saving = true;
+        const applyBtn = $('#applyConflictMergeBtn', box);
+        applyBtn.disabled = true;
+        try {
+          let pair = currentPair();
+          if (!pair) return;
+          const savedOrig = await saveCheckedSnapshot(pair.liveOrig, 'restore');
+          pair = currentPair();
+          if (!pair || !savedOrig) return;
+          const savedCopy = await saveCheckedSnapshot(pair.liveCopy, 'restore');
+          pair = currentPair();
+          if (!pair || !savedCopy) return;
+          const { liveOrig, liveCopy } = pair;
+          store.updateEntry(liveOrig.id, { content: mergedLines.join('\n') });
+          store.softDeleteEntry(liveCopy.id);
+          applied = true;
           dlg.close();
-          navigate('editor', { entryId: orig.id });
+          if (ui.activeEntryId === liveCopy.id || ui.conflictQueue.length <= 1) {
+            navigate('editor', { entryId: liveOrig.id });
+          } else ctx.renderCurrentView();
+          renderSidebarTree();
+          if (!(await store.flush()).ok) return;
+          getSync()?.scheduleSync(300);
           toast('已合并冲突并保留两份历史快照');
+        } finally {
+          saving = false;
+          applyBtn.disabled = false;
         }
       });
     };
     renderHunks();
-    safeShowModal(dlg);
+    if (!safeShowModal(dlg)) {
+      dlg.removeEventListener('close', onClose);
+      delete dlg.dataset.conflictOpen;
+    }
   }
 
   return {
+    saveCursorPosition, scheduleCursorSave, hasLocalDraft, invalidateFind, beforeApplyRemoteEntry, refreshActiveEntry, saveCheckedSnapshot, acceptProgrammaticEdit,
     renderPunctToolbar, renderBoundOutlineStrip, updateEditorClueBadge, renderReaderView,
     toggleReadingMode, openClueQuickPreview, openCharQuickPreview, loadEditorEntry, leaveEditor,
     updateEditorWordCount, stepChapter, updateSelectionActionBar, openQuickAnnoDialog,

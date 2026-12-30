@@ -1,19 +1,19 @@
 {
-  "version": "2.0.4",
-  "versionCode": 35,
-  "publishedAt": "2026-12-28T04:50:00Z",
-  "htmlUrl": "https://github.com/Moiradimension/mojian/releases/tag/v2.0.4",
-  "notes": "墨笺 v2.0.4：移动端编辑顶栏精简与窄屏适配、电脑端在线设备真实状态显示、以及新版 A/B 冲突合并体验。精简编辑顶栏（校对保留在更多菜单与设置面板中），确保 360dp 窄屏单行清爽不重叠；电脑端无其他设备连接时清晰显示「待连接」与「暂无其他设备连接」；同步产生冲突时自动弹出合并窗口，提供清晰的 A/B 来源设备与时间字数对比卡片、中性双色差异块，以及「全部采用 A / 全部采用 B / 全部保留两份」一键批量选择。",
+  "version": "2.1.0",
+  "versionCode": 36,
+  "publishedAt": "2026-12-30T06:12:00Z",
+  "htmlUrl": "https://github.com/Moiradimension/mojian/releases/tag/v2.1.0",
+  "notes": "墨笺 v2.1.0：重大可靠性、安全加固与写作体验里程碑版本。完整修复两轮深度审查全部 92 项缺陷并落地 7 项高价值写作优化：IndexedDB v4 独立 dirty 分表防多窗口互抹与迁移/读库故障恢复保护；本机回环 CSRF 令牌防护、封面 XSS 阻断、APK 签名证书校验、DOCX 压缩炸弹/修订移动修复与更新器 Zip Slip/统一事务回滚；换库前置 expectedStoreId 拦截、远端删除前抢救未同步草稿、WebDAV 三方基线防覆盖、跨书移动后整书快照安全回滚与 QR V7/V8 修复；全新升级按章记忆光标与滚动位置、全书替换逐处 ±24 字预览与一键整书快照撤回、伏笔稳定章 ID 跨章追踪、360dp 窄屏与大字号顶栏优先级折叠，以及本机/电脑/WebDAV/SAF 四目标独立备份状态看板。",
   "apkAsset": {
-    "name": "mojian-v2.0.4.apk",
-    "url": "https://github.com/Moiradimension/mojian/releases/download/v2.0.4/mojian-v2.0.4.apk",
-    "size": 5557400,
-    "sha256": "68f399b01a53c70fab238790cd08cd3b9147bf06b0147b0e3e0d6f48c029e63f"
+    "name": "mojian-v2.1.0.apk",
+    "url": "https://github.com/Moiradimension/mojian/releases/download/v2.1.0/mojian-v2.1.0.apk",
+    "size": 5594264,
+    "sha256": "e03c9d7488be7071b53497ba8bf78950962f0ea4db86b10f9626fa8cd7fbedc5"
   },
   "winAsset": {
-    "name": "mojian-windows-v2.0.4.zip",
-    "url": "https://github.com/Moiradimension/mojian/releases/download/v2.0.4/mojian-windows-v2.0.4.zip",
-    "size": 5612487,
-    "sha256": "66355711109b69d557af54174d139825aa732ea4690b9526143c61d1ac583dbf"
+    "name": "mojian-windows-v2.1.0.zip",
+    "url": "https://github.com/Moiradimension/mojian/releases/download/v2.1.0/mojian-windows-v2.1.0.zip",
+    "size": 5654090,
+    "sha256": "cc9931e1643b16d9165502f1e4e0361081d549c98c036e6c01d70e44a785a48b"
   }
 }

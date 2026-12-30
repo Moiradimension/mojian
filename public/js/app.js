@@ -41,7 +41,7 @@ import {
 } from './dialogs-settings.js';
 import {
   countNovelWords, escapeHtml, copyText, hapticTap, hashPin, verifyPin,
-  decryptE2eePayload, isImeComposing, isPrivateLanUrl,
+  decryptE2eePayload, isImeComposing, isPrivateLanUrl, downloadTextFile,
 } from './utils.js';
 
 const store = new LocalStore();
@@ -63,7 +63,8 @@ const ui = {
   entryLoadWordCount: 0, entryLoadAt: 0,
   unlocked: false, unlockedBooks: new Set(), hiddenAt: 0, isComposing: false, ttsActive: false,
   pendingUpdate: null,
-  conflictQueue: [],
+  conflictQueue: [], deferredConflictIds: new Set(),
+  editorBaseline: null, editorHasLocalDraft: false, cursorPosCache: new Map(), pendingClueAnchor: null,
   loadedFontFaces: new Map(),
 };
 
@@ -162,6 +163,16 @@ function syncWidget() {
 }
 
 async function drainPendingAfterUnlock() {
+  if (!ui.unlocked || !sync) return;
+  if (ui.recoveryAction) {
+    const action = ui.recoveryAction;
+    ui.recoveryAction = null;
+    action();
+  }
+  if (ui.pendingLatest) {
+    ui.pendingLatest = false;
+    openLatestChapter();
+  }
   if (globalThis.__pendingMojianShare) {
     const sh = globalThis.__pendingMojianShare;
     globalThis.__pendingMojianShare = null;
@@ -175,17 +186,32 @@ async function drainPendingAfterUnlock() {
   drainConflictQueue();
 }
 
+function queueConflicts(ids, manual = false) {
+  if (manual) for (const id of ids) ui.deferredConflictIds.delete(id);
+  for (const id of ids) {
+    if (id && !ui.deferredConflictIds.has(id) && !ui.conflictQueue.includes(id)) ui.conflictQueue.push(id);
+  }
+  drainConflictQueue();
+}
+
 function drainConflictQueue() {
-  if (!ui.unlocked || !Array.isArray(ui.conflictQueue) || !ui.conflictQueue.length) return;
-  const dlg = $('#snapshotsDialog');
-  if (dlg?.open && dlg.dataset.conflictOpen === '1') return;
-  const ids = Array.from(new Set(ui.conflictQueue));
-  ui.conflictQueue = [];
-  if (!ids.length) return;
-  editor.openConflictMergeDialog(ids[0], { queue: ids.slice(1), total: ids.length, index: 1 });
+  if (!ui.unlocked || $('dialog[open]') || $('#snapshotsDialog')?.dataset.conflictOpen) return;
+  const entries = store.state.entries;
+  ui.conflictQueue = ui.conflictQueue.filter((id) => {
+    const copy = entries[id], orig = entries[copy?.conflictOf];
+    return !ui.deferredConflictIds.has(id) && copy && orig && !copy.deletedAt && !copy.purged && !orig.deletedAt && !orig.purged;
+  });
+  const id = ui.conflictQueue.find((id) => [entries[id], entries[entries[id].conflictOf]].every((e) =>
+    !store.settings.appLockHash || !store.state.books[e.bookId]?.locked || ui.unlockedBooks.has(e.bookId)));
+  if (id) editor.openConflictMergeDialog(id);
 }
 
 function showBootLockState() {
+  $$('dialog[open]').forEach((d) => { try { d.close(); } catch {} });
+  try { $$('[popover]:popover-open').forEach((p) => p.hidePopover()); } catch {}
+  $('#editorMoreMenu')?._fallbackClose?.();
+  $('#app').inert = true;
+  editor.stopTtsRead();
   const scr = $('#bootScreen');
   if (!scr) return;
   ui.unlocked = false;
@@ -221,6 +247,7 @@ function triggerBiometricUnlock() {
 }
 
 function checkBookUnlocked(bookId, onUnlocked = null) {
+  if (store.settings.appLockHash && !ui.unlocked) return false;
   const book = store.state.books[bookId];
   if (!book?.locked || ui.unlockedBooks.has(bookId) || !store.settings.appLockHash) return true;
   const proceed = () => {
@@ -234,13 +261,14 @@ function checkBookUnlocked(bookId, onUnlocked = null) {
     onMount: (form, dlg) => {
       $('#bkBioBtn', form)?.addEventListener('click', () => {
         globalThis.__mojianBiometricResult = (ok) => {
-          if (ok) { ui.unlockedBooks.add(bookId); dlg.close(); proceed(); }
+          if (ok && ui.unlocked && dlg.open) { ui.unlockedBooks.add(bookId); dlg.close(); proceed(); }
         };
         globalThis.AndroidBridge?.promptBiometric?.('解锁私密作品', book.title);
       });
     },
     onSubmit: async (form) => {
       const ok = await verifyPin($('#bkPinI', form).value.trim(), store.settings.appLockHash);
+      if (!ui.unlocked || !form.closest('dialog')?.open) return false;
       if (!ok) { const e = $('#bkPinErr', form); e.textContent = '密码不正确'; e.hidden = false; return false; }
       ui.unlockedBooks.add(bookId);
       setTimeout(proceed, 0);
@@ -253,10 +281,12 @@ function dismissBootScreen() {
   const scr = $('#bootScreen');
   if (!scr || scr.hidden) return;
   ui.unlocked = true;
+  $('#app').inert = false;
   scr.classList.remove('is-locked', 'is-shake');
   if ($('#lockForm')) $('#lockForm').hidden = true;
   scr.classList.add('is-exiting');
   const finish = () => {
+    if (!ui.unlocked) return;
     scr.hidden = true;
     scr.classList.remove('is-exiting');
   };
@@ -280,6 +310,7 @@ function maybeLockApp() {
   showBootLockState();
 }
 
+let badgeTimer;
 function updateSyncBadges() {
   const status = sync?.status || 'offline';
   const code = syncStatusCode(status);
@@ -287,8 +318,84 @@ function updateSyncBadges() {
     if (d) d.setAttribute('data-status', status);
   }
   if ($('#desktopSyncBadge .sync-label')) $('#desktopSyncBadge .sync-label').textContent = code;
-  if ($('#editorSyncText')) $('#editorSyncText').textContent = code;
+  const pending = store.hasPendingWrites();
+  const label = store.lastFlushError ? '写入失败' : pending ? '写入中…' :
+    (status === 'offline' || status === 'error' || status === 'pending') ? '已存' : code;
+  $('#editorSyncText').textContent = label;
+  $('#editorSyncBtn').setAttribute('aria-label', `${label}，查看备份状态`);
+  if (store.lastFlushError || pending) $('#editorSyncBtn .led-dot').dataset.status = store.lastFlushError ? 'error' : 'pending';
+  clearTimeout(badgeTimer);
+  if (pending && !store.lastFlushError) badgeTimer = setTimeout(updateSyncBadges, 250);
   if ($('#mobSyncDot')) $('#mobSyncDot').hidden = !(status === 'conflict' || status === 'needs-pair' || status === 'pending');
+}
+
+function openBackupTargetsModal() {
+  if (!sync || !ui.unlocked) return;
+  const apk = isApkMode();
+  const targets = [
+    ['local', store.db ? '本机存储 (IndexedDB)' : '本机存储 (浏览器备用)', '立即落盘'],
+    ['lan', '电脑局域网同步', '立即同步'],
+    ['webdav', 'WebDAV 云端同步', '上传/同步'],
+    ['saf', '手机防丢目录 (SAF)', '立即备份'],
+  ];
+  openModal({
+    title: '多目标备份状态',
+    bodyHtml: targets.map(([key, name, action]) => `<section class="backup-target" data-target="${key}">
+      <strong>${name}</strong><button class="mini-btn" type="button">${action}</button>
+      <span class="muted-note"></span><small class="error-note" role="alert" hidden></small></section>`).join(''),
+    footerHtml: '<button type="button" class="ghost-link" id="fullSyncLink">打开完整同步页</button><button type="submit" class="btn-primary" value="cancel">完成</button>',
+    onMount(form, dlg) {
+      const rows = $$('[data-target]', form);
+      const errors = {};
+      let busy = '';
+      const refresh = () => {
+        const statuses = sync.getBackupTargetStatuses();
+        const wd = apk ? store.settings.webdavLocal : sync.serverInfo?.webdav;
+        const configured = wd?.url && wd.username && (apk ? wd.password : wd.hasPassword);
+        const folder = apk && globalThis.AndroidBridge?.getBackupDirLabel?.();
+        const { local, lan, saf } = statuses;
+        const summary = {
+          local: local.error ? '写入失败' : local.pending ? '写入中…' : '已存',
+          lan: `${sync.baseUrl ? syncStatusCode(sync.status) : '未连接'} · seq ${lan.globalSeq} · 待同步 ${lan.pending} 项`,
+          webdav: `${configured ? '已配置' : '未配置'} · ${store.hasWebdavPending() ? '有待上传更改' : '无待上传更改'}`,
+          saf: !apk ? '仅安卓客户端可用' : `${folder ? '已绑定 ' + folder : '未绑定目录'} · 写入 ${saf.written} · 失败 ${saf.failed}`,
+        };
+        for (const row of rows) {
+          const key = row.dataset.target, state = statuses[key];
+          const time = state.lastAt || (key === 'webdav' && wd?.lastWebdavSyncAt);
+          const error = errors[key] || state.error || (key === 'lan' && sync.lastError) || '';
+          $('span', row).textContent = summary[key] + (key === 'saf' && !apk ? '' :
+            ` · 上次${key === 'local' ? '落盘' : key === 'saf' ? '备份' : '同步'} ${time ? new Date(time).toLocaleString('zh-CN') : '暂无记录'}`);
+          $('small', row).hidden = !error;
+          $('small', row).textContent = error;
+          const button = $('button', row);
+          button.disabled = !!busy || (key === 'saf' && !folder) || (key === 'webdav' && !configured) || (key === 'lan' && !sync.baseUrl);
+          button.textContent = busy === key ? '处理中…' : targets.find(([id]) => id === key)[2];
+        }
+      };
+      for (const row of rows) $('button', row).addEventListener('click', async () => {
+        const key = row.dataset.target;
+        busy = key;
+        delete errors[key];
+        refresh();
+        try {
+          const result = await ({
+            local: () => store.flush(),
+            lan: () => sync.syncNow({ manual: true, awaitInFlight: true }),
+            webdav: () => apk ? sync.runLocalWebdav('push') : sync.runWebdavAction('push'),
+            saf: () => sync.syncSafMirror({ full: true }),
+          })[key]();
+          if (result?.skipped || !result?.ok) errors[key] = result?.error?.message || result?.error || (result?.skipped ? '正在备份，请稍后重试' : '操作未完成');
+          if (key === 'webdav') refreshLibrary();
+        } catch (err) { errors[key] = err.message; }
+        finally { busy = ''; refresh(); updateSyncBadges(); }
+      });
+      $('#fullSyncLink', form).addEventListener('click', () => { dlg.close(); navigate('sync'); });
+      refresh();
+      const timer = setInterval(refresh, 1000);
+      dlg.addEventListener('close', () => clearInterval(timer), { once: true });
+    },
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -299,6 +406,7 @@ function startFocusTimer(minutes) {
   if (!minutes) {
     ui.timerEndAt = null;
     $('#timerChip').hidden = true;
+    $('#editorTimerSubChip').hidden = true;
     $('#focusTimerBadge').textContent = '';
     return;
   }
@@ -311,12 +419,15 @@ function startFocusTimer(minutes) {
     const str = `${mm}:${ss}`;
     $('#timerChip').textContent = str;
     $('#timerChip').hidden = false;
+    $('#editorTimerSubChip').textContent = str;
+    $('#editorTimerSubChip').hidden = false;
     $('#focusTimerBadge').textContent = `${str} · `;
     if (left === 0) {
       clearInterval(ui.timerInterval); ui.timerInterval = null; ui.timerEndAt = null;
       tap('strong');
       toast('本轮拼字完成，休息一下吧', 5000);
       $('#timerChip').hidden = true;
+      $('#editorTimerSubChip').hidden = true;
       $('#focusTimerBadge').textContent = '';
     }
   };
@@ -405,7 +516,14 @@ const appCtx = {
   applyParagraphFocus: () => editor.applyParagraphFocus(),
   updateEditorWordCount: (s) => editor.updateEditorWordCount(s),
   insertIntoEditor: (o, c) => editor.insertIntoEditor(o, c),
-  resetUndo: (t) => undoCtrl.resetUndo(t),
+  resetUndo: (t) => {
+    undoCtrl.resetUndo(t);
+    editor.acceptProgrammaticEdit();
+  },
+  snapshotUndo: () => undoCtrl.snapshotState(),
+  restoreUndo: (snapshot) => undoCtrl.restoreState(snapshot),
+  openBackupTargetsModal, drainConflictQueue, queueConflicts, onBookDeleted, updateSyncBadges,
+  toggleDayNight: () => toggleDayNight(),
   recordUndo: (t) => undoCtrl.recordUndo(t),
   performUndo: () => undoCtrl.performUndo(),
   performRedo: () => undoCtrl.performRedo(),
@@ -423,7 +541,10 @@ const appCtx = {
   openAddRelationDialog: (bid) => openAddRelationDialogMod(appCtx, bid),
   openBookSnapshotsModal: (bid) => openBookSnapshotsModalMod(appCtx, bid),
   openProofreadModal: () => editor.openProofreadModal(),
-  openBookDialog: (bid) => openBookDialogMod(appCtx, bid),
+  openBookDialog: (bid) => {
+    const open = () => openBookDialogMod(appCtx, bid);
+    if (!bid || checkBookUnlocked(bid, open)) open();
+  },
   openBookActionSheet: (bid) => openBookActionSheetMod(appCtx, bid),
   openNewVolumeDialog: (bid, k) => openNewVolumeDialogMod(appCtx, bid, k),
   openDeleteVolumeDialog: (vid) => openDeleteVolumeDialogMod(appCtx, vid),
@@ -445,6 +566,32 @@ const renderSearchView = () => renderSearchViewMod(appCtx);
 // ---------------------------------------------------------------------------
 // Navigation & Locked-Book Guards
 // ---------------------------------------------------------------------------
+function clearBatchSelection() {
+  ui.batchMode = false;
+  ui.batchSelected.clear();
+}
+
+function onBookDeleted(bookId) {
+  ui.unlockedBooks.delete(bookId);
+  if (ui.activeBookId !== bookId) return;
+  ui.activeBookId = null;
+  clearBatchSelection();
+  if (ui.view === 'book' || ui.view === 'editor') navigate('shelf');
+}
+
+function continueWriting(entry) {
+  if (!entry || entry.deletedAt || entry.purged) return;
+  const open = () => navigate('editor', { bookId: entry.bookId, entryId: entry.id });
+  if (!entry.bookId || checkBookUnlocked(entry.bookId, open)) open();
+}
+
+function openLatestChapter() {
+  const latest = Object.values(store.state.entries)
+    .filter((e) => !e.deletedAt && !e.purged && e.kind === 'chapter')
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
+  continueWriting(latest);
+}
+
 function navigate(view, opts = {}) {
   // Enforce book lock on direct book or chapter entry jumps
   if (view === 'book' && opts.bookId) {
@@ -455,7 +602,7 @@ function navigate(view, opts = {}) {
     if (ent?.bookId && !checkBookUnlocked(ent.bookId, () => navigate('editor', opts))) return;
   }
 
-  if (ui.view === 'editor' && view !== 'editor') editor.leaveEditor();
+  if (ui.view === 'editor' && (view !== 'editor' || opts.entryId !== ui.activeEntryId)) editor.leaveEditor();
   if (view !== 'editor') {
     ui.focusMode = false;
     $('#app').classList.remove('focus-mode');
@@ -465,10 +612,7 @@ function navigate(view, opts = {}) {
     $('#viewEditor').style.transform = '';
   }
 
-  if (view !== 'book') {
-    ui.batchMode = false;
-    ui.batchSelected.clear();
-  }
+  clearBatchSelection();
   ui.prevView = ui.view;
   ui.view = view;
   if (opts.bookId !== undefined) ui.activeBookId = opts.bookId;
@@ -500,7 +644,10 @@ function renderCurrentView() {
     case 'ideas':  renderIdeasView(); break;
     case 'search': renderSearchView(); break;
     case 'sync':   renderSyncView(); break;
-    case 'editor': editor.loadEditorEntry(ui.activeEntryId); break;
+    case 'editor':
+      if (ui.editorBaseline?.entryId === ui.activeEntryId && !ui.pendingSearchJump && !ui.pendingClueAnchor) editor.refreshActiveEntry();
+      else editor.loadEditorEntry(ui.activeEntryId);
+      break;
   }
 }
 
@@ -667,7 +814,7 @@ function installPlatformFallbacks() {
         if (view === 'ideas') navigate('ideas');
         else if (action === 'continue') {
           const last = store.state.lastEntryId && store.state.entries[store.state.lastEntryId];
-          if (last && !last.deletedAt && !last.purged) navigate('editor', { entryId: last.id });
+          continueWriting(last);
         }
       }
     } catch { /* ignore */ }
@@ -716,6 +863,8 @@ function installKeyboardViewportHandler() {
 // Global Events
 // ---------------------------------------------------------------------------
 function bindGlobalEvents() {
+  $('#dismissRescueBtn').addEventListener('click', () => { $('#rescuedDraftBanner').hidden = true; });
+  document.addEventListener('close', () => setTimeout(drainConflictQueue, 0), true);
   $('#bioUnlockBtn')?.addEventListener('click', triggerBiometricUnlock);
   $('#lockForm')?.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -773,7 +922,7 @@ function bindGlobalEvents() {
       const b = store.state.books[delBook.dataset.delBook]; if (!b) return;
       const doDel = async () => {
         if (await confirmModal('删除作品', `确定将《${b.title}》移入回收站吗？`, '删除', true)) {
-          store.deleteBook(b.id); await store.flush(); sync.scheduleSync(300); toast('已移入回收站'); renderCurrentView(); renderSidebarTree();
+          store.deleteBook(b.id); onBookDeleted(b.id); await store.flush(); sync.scheduleSync(300); toast('已移入回收站'); renderCurrentView(); renderSidebarTree();
         }
       };
       if (checkBookUnlocked(b.id, doDel)) await doDel();
@@ -785,16 +934,18 @@ function bindGlobalEvents() {
       if (checkBookUnlocked(bid, () => appCtx.openExportBookModal(bid))) appCtx.openExportBookModal(bid);
       return;
     }
-    const bt = t.closest('[data-book-tab]'); if (bt) { ui.activeBookTab = bt.dataset.bookTab; renderBookView(); return; }
-    const wf = t.closest('[data-world-filter]'); if (wf) { ui.worldFilter = wf.dataset.worldFilter; renderBookView(); return; }
+    const bt = t.closest('[data-book-tab]'); if (bt) { clearBatchSelection(); ui.activeBookTab = bt.dataset.bookTab; renderBookView(); return; }
+    const wf = t.closest('[data-world-filter]'); if (wf) { clearBatchSelection(); ui.worldFilter = wf.dataset.worldFilter; renderBookView(); return; }
     const cc = t.closest('[data-cycle-clue]');
     if (cc) {
       const ent = store.state.entries[cc.dataset.cycleClue]; if (!ent) return;
       const order = ['pending', 'planted', 'resolved'];
       const next = order[(order.indexOf(ent.clueStatus || 'pending') + 1) % order.length];
-      store.updateEntry(ent.id, { clueStatus: next }); tap('light'); sync.scheduleSync(300); renderBookView(); toast(`伏笔：${CLUE_LABELS[next]}`); return;
+      const chapter = store.state.entries[ui.activeEntryId];
+      const resolvedEntryId = next === 'resolved' && chapter?.kind === 'chapter' && chapter.bookId === ent.bookId && !chapter.deletedAt && !chapter.purged ? chapter.id : '';
+      store.updateEntry(ent.id, { clueStatus: next, resolvedEntryId }); tap('light'); sync.scheduleSync(300); renderBookView(); toast(`伏笔：${CLUE_LABELS[next]}`); return;
     }
-    const mc = t.closest('[data-merge-conflict]'); if (mc) return editor.openConflictMergeDialog(mc.dataset.mergeConflict);
+    const mc = t.closest('[data-merge-conflict]'); if (mc) return queueConflicts([mc.dataset.mergeConflict], true);
     const nv = t.closest('[data-new-entry-vol]'); if (nv) { e.preventDefault(); e.stopPropagation(); return createAndOpenEntry(ui.activeBookId, nv.dataset.newEntryVol, nv.dataset.newEntryKind || 'chapter'); }
     const rv = t.closest('[data-rename-vol]');
     if (rv) {
@@ -847,10 +998,7 @@ function bindGlobalEvents() {
   $('#desktopExpandBtn')?.addEventListener('click', toggleDesktopSidebar);
   $('#editorSidebarToggle')?.addEventListener('click', toggleDesktopSidebar);
   $('#editorBackBtn')?.addEventListener('click', () => globalThis.__mojianBack());
-  $('#editorSyncBtn')?.addEventListener('click', async () => {
-    const r = await sync.syncNow({ manual: true });
-    toast(r.ok ? (r.conflicts?.length ? `发现 ${r.conflicts.length} 处冲突，已弹出合并对比` : (sync.status === 'local-ready' ? '本机已存 · 暂无其他设备连接' : '已同步')) : (r.needsPair ? '需要配对码' : '本地已存'));
-  });
+  $('#editorSyncBtn')?.addEventListener('click', openBackupTargetsModal);
   $('#editorReadModeBtn')?.addEventListener('click', () => editor.toggleReadingMode());
   $('#editorClueBadge')?.addEventListener('click', () => editor.openClueQuickPreview());
 
@@ -904,7 +1052,9 @@ function bindGlobalEvents() {
       const cur = store.state.entries[ui.activeEntryId];
       if (!cur?.bookId) { toast('当前不是作品章节'); return; }
       const volId = store.listVolumes(cur.bookId, 'world')[0]?.id || store.createVolume({ bookId: cur.bookId, title: '设定与伏笔', kind: 'world' }).id;
-      store.createEntry({ bookId: cur.bookId, volumeId: volId, title: `伏笔 · ${quote.split('\n')[0].slice(0, 14)}`, content: quote, kind: 'world', status: 'wip', clueStatus: 'planted', clueChapter: cur.title || '' });
+      store.createEntry({ bookId: cur.bookId, volumeId: volId, title: `伏笔 · ${quote.split('\n')[0].slice(0, 14)}`, content: quote, kind: 'world', status: 'wip', clueStatus: 'planted', clueChapter: cur.title || '', plantedEntryId: cur.id, clueAnchor: quote.slice(0, 40) });
+      editor.updateEditorClueBadge(cur);
+      updateDesktopRefVisibility();
       sync.scheduleSync(300); toast('已记入设定/伏笔');
     } else if (act === 'anno') {
       editor.openQuickAnnoDialog(quote);
@@ -944,6 +1094,7 @@ function bindGlobalEvents() {
   });
 
   const ta = $('#editorTextarea');
+  for (const event of ['scroll', 'selectionchange', 'select', 'keyup', 'pointerup']) ta?.addEventListener(event, editor.scheduleCursorSave);
   ta?.addEventListener('compositionstart', () => { ui.isComposing = true; });
   ta?.addEventListener('compositionend', () => {
     ui.isComposing = false;
@@ -962,13 +1113,14 @@ function bindGlobalEvents() {
   ta?.addEventListener('pointerup', () => setTimeout(() => editor.updateSelectionActionBar(), 40));
   ta?.addEventListener('blur', () => setTimeout(() => { const bar = $('#selActionBar'); if (bar && !bar.matches(':hover')) bar.hidden = true; }, 120));
   ta?.addEventListener('input', () => {
-    if ($('#editorBackdrop')?.innerHTML) editor.clearEditorBackdrop();
     if (!ui.isComposing) {
       undoCtrl.recordUndo(ta.value);
       editor.commitEditorChange({ trackWords: true });
       editor.applyTypewriterScroll();
       if (store.settings.paraFocus) editor.applyParagraphFocus();
     } else {
+      editor.hasLocalDraft();
+      editor.invalidateFind();
       editor.updateEditorWordCount();
     }
   });
@@ -1020,13 +1172,29 @@ function bindGlobalEvents() {
   $('#findNextBtn')?.addEventListener('click', () => editor.jumpToFindMatch(1));
   $('#findCloseBtn')?.addEventListener('click', () => { $('#findBar').hidden = true; editor.clearEditorBackdrop(); ta?.focus(); });
   $('#replaceOneBtn')?.addEventListener('click', () => {
-    const q = $('#findInput').value, rep = $('#replaceInput').value; if (!q || !ui.findMatches.length) return;
-    const [s, en] = ui.findMatches[ui.findIndex];
-    ta.setRangeText(rep, s, en, 'end'); undoCtrl.recordUndo(ta.value); editor.commitEditorChange({ trackWords: false }); editor.runChapterFind(); toast('已替换 1 处');
+    const q = $('#findInput').value, rep = $('#replaceInput').value;
+    const [start, end] = ui.findMatches[ui.findIndex] || [];
+    if (!q || start === undefined || ta.value.slice(start, end).toLowerCase() !== q.toLowerCase()) {
+      editor.runChapterFind();
+      return;
+    }
+    ta.setRangeText(rep, start, end, 'end');
+    undoCtrl.recordUndo(ta.value); editor.commitEditorChange({ trackWords: false }); toast('已替换 1 处');
   });
   $('#replaceAllBtn')?.addEventListener('click', () => {
-    const q = $('#findInput').value, rep = $('#replaceInput').value; if (!q || !ui.findMatches.length) return;
-    const c = ui.findMatches.length; ta.value = ta.value.split(q).join(rep); undoCtrl.recordUndo(ta.value); editor.commitEditorChange({ trackWords: false }); editor.runChapterFind(); toast(`已全换 ${c} 处`);
+    editor.runChapterFind();
+    const matches = ui.findMatches, rep = $('#replaceInput').value;
+    if (!matches.length) { toast('已全换 0 处'); return; }
+    const text = ta.value, parts = [];
+    let tail = text.length;
+    for (let i = matches.length - 1; i >= 0; i--) {
+      const [start, end] = matches[i];
+      parts.push(text.slice(end, tail), rep);
+      tail = start;
+    }
+    parts.push(text.slice(0, tail));
+    ta.value = parts.reverse().join('');
+    undoCtrl.recordUndo(ta.value); editor.commitEditorChange({ trackWords: false }); toast(`已全换 ${matches.length} 处`);
   });
 
   // Smart Import (.json, .mjenc, .doc/.docx, .txt/.md)
@@ -1065,11 +1233,18 @@ function bindGlobalEvents() {
         if (!text || !text.trim()) { toast('未从文件中提取到正文文字'); return; }
         const baseName = file.name.replace(/\.[^.]+$/, '') || '导入作品';
         const chapters = splitTxtIntoChapters(text, baseName);
-        if (chapters.length <= 1) {
-          const bid = ui.activeBookId || store.listBooks()[0]?.id || store.createBook({ title: baseName }).book.id;
+        const importSingle = () => {
+          const activeBook = ui.activeBookId ? store.state.books[ui.activeBookId] : null;
+          const valid = (book) => book && !book.deletedAt && !book.purged;
+          const book = valid(activeBook) ? activeBook : store.listBooks().find(valid) || store.createBook({ title: baseName }).book;
+          const bid = book.id;
+          if (!checkBookUnlocked(bid, importSingle)) return;
           const vid = store.listVolumes(bid, 'chapter')[0]?.id || store.createVolume({ bookId: bid, title: '第一卷', kind: 'chapter' }).id;
           store.createEntry({ bookId: bid, volumeId: vid, title: baseName, content: text, kind: 'chapter', status: 'draft' });
-          sync.scheduleSync(300); toast(`已导入《${file.name}》`); renderCurrentView(); renderSidebarTree();
+          sync.scheduleSync(300); toast(`已导入《${file.name}》到《${book.title}》`); renderCurrentView(); renderSidebarTree();
+        };
+        if (chapters.length <= 1) {
+          importSingle();
         } else {
           openModal({
             title: `智能切章预览 · 识别到 ${chapters.length} 章`,
@@ -1081,10 +1256,8 @@ function bindGlobalEvents() {
             footerHtml: `<button type="button" class="btn-secondary" id="importSingleBtn" style="margin-inline-end:auto;">存为单章</button><button type="submit" value="cancel" class="btn-secondary" formnovalidate>取消</button><button type="submit" value="ok" class="btn-primary">按 ${chapters.length} 章导入</button>`,
             onMount: (form, dlg) => {
               $('#importSingleBtn', form).addEventListener('click', () => {
-                const bid = ui.activeBookId || store.listBooks()[0]?.id || store.createBook({ title: baseName }).book.id;
-                const vid = store.listVolumes(bid, 'chapter')[0]?.id || store.createVolume({ bookId: bid, title: '第一卷', kind: 'chapter' }).id;
-                store.createEntry({ bookId: bid, volumeId: vid, title: baseName, content: text, kind: 'chapter', status: 'draft' });
-                sync.scheduleSync(300); dlg.close(); toast('已作为单章导入'); renderCurrentView(); renderSidebarTree();
+                dlg.addEventListener('close', importSingle, { once: true });
+                dlg.close();
               });
             },
             onSubmit: () => {
@@ -1121,8 +1294,9 @@ function bindGlobalEvents() {
   $('#pairOfflineBtn')?.addEventListener('click', () => { $('#pairDialog').close(); toast('已进入离线模式'); });
 
   // Global Keyboard Shortcuts (NEW-10: blocked while App Lock screen is active!)
-  document.addEventListener('keydown', (e) => {
+  document.addEventListener('keydown', async (e) => {
     if (store.settings.appLockHash && !ui.unlocked) return;
+    if ($('dialog[open]')) return;
     if (e.key === 'Escape' && ui.focusMode) { e.preventDefault(); editor.applyEditorAction('focus'); return; }
     if ((e.key === 'F11' || ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f')) && ui.view === 'editor') {
       e.preventDefault(); editor.applyEditorAction('focus'); return;
@@ -1153,15 +1327,21 @@ function bindGlobalEvents() {
     }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
       e.preventDefault();
-      if (ui.view === 'editor') { editor.commitEditorChange({ trackWords: false }); const cur = store.state.entries[ui.activeEntryId]; if (cur) store.saveSnapshot(cur, 'manual'); }
-      store.flush(); sync.syncNow({ manual: true }).then((r) => toast(r.ok ? '已保存并同步' : '已保存到本地')); return;
+      if (ui.view === 'editor') {
+        editor.commitEditorChange({ trackWords: false });
+        const cur = store.state.entries[ui.activeEntryId];
+        if (cur && !await editor.saveCheckedSnapshot(cur, 'manual')) return;
+      }
+      if (!(await store.flush()).ok) return;
+      const result = await sync.syncNow({ manual: true, awaitInFlight: true });
+      toast(result.ok && !store.hasDirty() ? '已保存并同步' : '已保存到本地'); return;
     }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); navigate('search'); setTimeout(() => $('#globalSearchInput')?.focus(), 50); return; }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f' && ui.view === 'editor') { e.preventDefault(); $('#findBar').hidden = false; $('#findInput')?.focus(); editor.runChapterFind(); }
   });
 
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') { ui.hiddenAt = Date.now(); store.flush(); }
+    if (document.visibilityState === 'hidden') { ui.hiddenAt = Date.now(); editor.saveCursorPosition(); store.flush(); }
     else {
       if (store.settings.appLockHash && (!ui.unlocked || (ui.hiddenAt && Date.now() - ui.hiddenAt > 15_000))) {
         maybeLockApp();
@@ -1174,12 +1354,54 @@ function bindGlobalEvents() {
       }
     }
   });
-  window.addEventListener('pagehide', () => store.flush());
+  window.addEventListener('pagehide', () => { editor.saveCursorPosition(); store.flush(); });
   window.addEventListener('resize', () => {
     if (ui.view === 'editor') {
       if (isDesktop() && $('#refSheetDialog')?.open) { $('#refSheetDialog').close(); ui.refOpenDesktop = true; }
       updateDesktopRefVisibility();
     }
+  });
+}
+
+function refreshLibrary() {
+  const book = store.state.books[ui.activeBookId];
+  if (ui.activeBookId && (!book || book.deletedAt || book.purged)) onBookDeleted(ui.activeBookId);
+  renderSidebarTree();
+  if (ui.view === 'editor') editor.refreshActiveEntry(true);
+  else if (document.activeElement !== $('#ideaInput') && !(ui.view === 'sync' && $('#viewSync').contains(document.activeElement))) renderCurrentView();
+  queueConflicts(Object.values(store.state.entries).filter((e) => e.conflictOf && !e.deletedAt && !e.purged).map((e) => e.id));
+}
+
+function waitForStorageRecovery() {
+  $('#app').inert = true;
+  $('#bootCaption').hidden = true;
+  const banner = $('#storageRecoveryBanner');
+  banner.hidden = false;
+  return new Promise((resolve) => {
+    const retry = async (action) => {
+      const controls = $$('button', banner);
+      controls.forEach((button) => { button.disabled = true; });
+      try {
+        await store.retryInit();
+        if (store.storageReadError) throw store.storageReadError;
+        ui.recoveryAction = action;
+        banner.hidden = true;
+        $('#bootCaption').hidden = false;
+        resolve();
+      } catch {
+        $('#bootCaption').hidden = false;
+        $('#bootCaption').textContent = '仍无法读取，原数据已保留';
+        controls.forEach((button) => { button.disabled = false; });
+      }
+    };
+    $('#retryStorageBtn').onclick = () => retry(null);
+    $('#recoveryExportBtn').onclick = () => retry(() => {
+      downloadTextFile('墨笺恢复备份.json', JSON.stringify(store.exportBackupObject()), 'application/json;charset=utf-8');
+    });
+    $('#recoveryImportBtn').onclick = () => retry(() => {
+      navigate('sync');
+      $('#importFileInput').click();
+    });
   });
 }
 
@@ -1225,10 +1447,11 @@ async function bootstrap() {
     toast(err?.message || '本地存储写入失败，请及时导出 JSON 备份', 6000);
   };
 
+  await store.init();
+  if (store.storageReadError) await waitForStorageRecovery();
   installPlatformFallbacks();
   installKeyboardViewportHandler();
   bindGlobalEvents();
-  await store.init();
   await initCustomFonts();
   applySettings();
 
@@ -1238,49 +1461,53 @@ async function bootstrap() {
 
   sync = new SyncEngine(store, (ev) => {
     updateSyncBadges();
+    if (ev.rescuedEntries?.length) {
+      $('#rescuedDraftBanner span').textContent = `远端彻底删除前，已抢救 ${ev.rescuedEntries.length} 篇未同步本机草稿。请在书架或搜索中查看「远端删除前抢救」。`;
+      $('#rescuedDraftBanner').hidden = false;
+    }
     if (ev.type === 'conflicts' && ev.conflicts?.length) {
-      renderCurrentView(); renderSidebarTree();
-      const newCopyIds = ev.conflicts.map((c) => c?.copyId).filter(Boolean);
-      if (newCopyIds.length) {
-        ui.conflictQueue = Array.from(new Set([...(ui.conflictQueue || []), ...newCopyIds]));
-        toast(`发现 ${newCopyIds.length} 处版本冲突，已打开合并对比`, 4000);
-        setTimeout(() => drainConflictQueue(), 80);
-      }
-    } else if (ev.type === 'presence') {
-      updateSyncBadges();
-      if (ui.view === 'sync') {
-        const active = document.activeElement;
-        if (!(active && active.matches('textarea, input') && $('#viewSync').contains(active))) renderSyncView();
-      }
+      queueConflicts(ev.conflicts.map((c) => c.copyId));
     } else if (ev.type === 'data-changed' && ev.pulledChanged) {
-      const active = document.activeElement;
-      const typing = (ui.view === 'editor' && (active === $('#editorTextarea') || active === $('#editorTitleInput') || active === $('#authorNoteInput')))
-        || (active && active.matches('textarea, input') && !$('#viewSync').hidden && $('#viewSync').contains(active))
-        || active === $('#ideaInput');
-      if (typing) toast('已收到另一端更新');
-      else renderCurrentView();
-      renderSidebarTree();
-    } else if (ev.type === 'info' && ui.view === 'sync') {
-      const active = document.activeElement;
-      if (!(active && active.matches('textarea, input') && $('#viewSync').contains(active))) renderSyncView();
-    } else if (ev.type === 'needs-pair') {
-      if (ui.unlocked) safeShowModal($('#pairDialog'));
+      refreshLibrary();
+    } else if (ev.type === 'info' || ev.type === 'presence') {
+      if (ev.info?.storeCorrupted !== undefined) $('#serverRecoveryBanner').hidden = !ev.info.storeCorrupted;
+      if (ui.view === 'sync' && !$('#viewSync').contains(document.activeElement)) renderSyncView();
+    } else if (ev.type === 'needs-pair' && ui.unlocked) {
+      safeShowModal($('#pairDialog'));
     }
   });
+  sync.beforeApplyRemoteEntry = editor.beforeApplyRemoteEntry;
+  store.onExternalUpdate = () => {
+    refreshLibrary();
+    updateSyncBadges();
+  };
 
   const pairedFromUrl = await sync.checkUrlPairing();
   navigate('shelf');
 
   if (!store.settings.appLockHash) {
     const waitLeft = Math.max(0, minSplashMs - (performance.now() - bootStart));
-    setTimeout(() => dismissBootScreen(), waitLeft);
+    setTimeout(() => { dismissBootScreen(); drainPendingAfterUnlock(); }, waitLeft);
   }
 
   const ping = await sync.ping();
-  if (ping.ok && ping.authed) {
-    await sync.fetchInfo();
-    sync.connectEvents();
-    await sync.syncNow();
+  const info = ping.ok && ping.authed ? await sync.fetchInfo() : null;
+  // Some SyncEngine versions omit storeCorrupted from the public ping result.
+  let corrupted = ping.storeCorrupted ?? info?.storeCorrupted;
+  if (ping.ok && corrupted === undefined && sync.baseUrl) {
+    try {
+      const response = await fetch(`${sync.baseUrl}/api/ping`, { headers: sync.headers(), cache: 'no-store', signal: AbortSignal.timeout(4500) });
+      corrupted = (await response.json()).storeCorrupted;
+    } catch { /* The server also refuses writes during recovery. */ }
+  }
+  $('#serverRecoveryBanner').hidden = !corrupted;
+  if (corrupted) {
+    renderCurrentView(); renderSidebarTree();
+  } else if (ping.ok && ping.authed) {
+    if (store.settings.autoSync !== false) {
+      sync.connectEvents();
+      await sync.syncNow();
+    }
     if (pairedFromUrl) toast('配对成功');
     renderCurrentView(); renderSidebarTree();
   } else if (ping.ok && !ping.authed) {
@@ -1290,12 +1517,8 @@ async function bootstrap() {
     renderCurrentView(); renderSidebarTree();
   }
 
-  // Handle pending deep link, Android share text, or desktop tray ?open=latest
   if (location.search.includes('open=latest')) {
-    const latest = Object.values(store.state.entries)
-      .filter((e) => !e.deletedAt && !e.purged && e.kind === 'chapter')
-      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
-    if (latest) navigate('editor', { bookId: latest.bookId, entryId: latest.id });
+    ui.pendingLatest = true;
     try { history.replaceState(null, '', location.pathname + (location.search.includes('desktop=1') ? '?desktop=1' : '')); } catch { /* ignore */ }
   }
   if (ui.unlocked) {
@@ -1303,7 +1526,7 @@ async function bootstrap() {
   }
   syncWidget();
   const wdBoot = store.settings.webdavLocal;
-  if (wdBoot?.autoBackup && wdBoot.url && wdBoot.username && wdBoot.password && globalThis.AndroidBridge?.webdavFetch) {
+  if (store.settings.autoSync !== false && wdBoot?.autoBackup && wdBoot.url && wdBoot.username && wdBoot.password && globalThis.AndroidBridge?.webdavFetch) {
     sync?.runLocalWebdav('auto-sync', wdBoot).then((r) => {
       if (r?.merged?.added || r?.merged?.merged) { renderCurrentView(); renderSidebarTree(); toast('已自动从云端拉取更新'); }
     }).catch(() => {});

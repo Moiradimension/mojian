@@ -198,7 +198,8 @@ function buildBaseMatrix(version) {
     for (let j = 0; j < centers.length; j++) {
       const r = centers[i];
       const c = centers[j];
-      if (fixed[r][c]) continue;
+      // Alignments may cross the timing lines. Only skip the three finder corners.
+      if ((r <= 8 && c <= 8) || (r <= 8 && c >= size - 9) || (r >= size - 9 && c <= 8)) continue;
       placeAlignment(mat, fixed, r, c);
     }
   }
@@ -240,9 +241,10 @@ function writeFormatInfo(mat, maskId) {
   const size = mat.length;
   // Level M indicator = 00
   const bits = bchFormatInfo((0b00 << 3) | maskId);
-  const getBit = (i) => (bits >> i) & 1;
+  // Both traversals start at the most significant format bit (ISO/IEC 18004 Fig. 25).
+  const getBit = (i) => (bits >> (14 - i)) & 1;
 
-  // Top-left copy (LSB at (8,0) per ISO/IEC 18004 Figure 25)
+  // Top-left copy
   for (let i = 0; i <= 5; i++) mat[8][i] = getBit(i);
   mat[8][7] = getBit(6);
   mat[8][8] = getBit(7);

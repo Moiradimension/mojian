@@ -107,20 +107,19 @@ if (!$keytool) {
 }
 if (!$keytool) { throw 'Cannot find keytool.exe' }
 
-$ksPass = $env:MOJIAN_KEYSTORE_PASS
 $ksAlias = if ($env:MOJIAN_KEY_ALIAS) { $env:MOJIAN_KEY_ALIAS } else { 'mojian' }
-if (!$ksPass) {
+if (!$env:MOJIAN_KEYSTORE_PASS) {
   throw 'Please set $env:MOJIAN_KEYSTORE_PASS before signing (kept out of source control for safety).'
 }
 
 if (!(Test-Path $keystore)) {
   & $keytool -genkeypair -keystore $keystore -alias $ksAlias `
     -keyalg RSA -keysize 2048 -validity 10000 `
-    -storepass $ksPass -keypass $ksPass `
+    -storepass:env MOJIAN_KEYSTORE_PASS -keypass:env MOJIAN_KEYSTORE_PASS `
     -dname "CN=MoJian, OU=App, O=MoJian, C=CN" | Out-Null
   if ($LASTEXITCODE -ne 0) { throw 'keytool failed' }
 }
-& $apksigner sign --ks $keystore --ks-pass "pass:$ksPass" --key-pass "pass:$ksPass" --ks-key-alias $ksAlias --out $outApk "$build\aligned.apk"
+& $apksigner sign --ks $keystore --ks-pass "env:MOJIAN_KEYSTORE_PASS" --key-pass "env:MOJIAN_KEYSTORE_PASS" --ks-key-alias $ksAlias --out $outApk "$build\aligned.apk"
 if ($LASTEXITCODE -ne 0) { throw 'apksigner failed' }
 
 & $apksigner verify --verbose $outApk | Select-Object -First 8

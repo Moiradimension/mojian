@@ -142,9 +142,11 @@ try {
   assert.equal(bkList.ok, true);
   assert.ok(bkList.backups.length >= 1, 'initial daily backup should exist');
   const firstName = bkList.backups[0].name;
-  const badName = await httpReq(testPort, '/api/backups/restore', 'POST', { 'Content-Type': 'application/json' }, JSON.stringify({ name: '../config.json' }));
+  const { localToken } = JSON.parse((await httpReq(testPort, '/api/local-session')).body);
+  const adminHeaders = { 'Content-Type': 'application/json', 'X-Mojian-Local-Token': localToken };
+  const badName = await httpReq(testPort, '/api/backups/restore', 'POST', adminHeaders, JSON.stringify({ name: '../config.json' }));
   assert.equal(badName.status, 400);
-  const restored = await httpReq(testPort, '/api/backups/restore', 'POST', { 'Content-Type': 'application/json' }, JSON.stringify({ name: firstName }));
+  const restored = await httpReq(testPort, '/api/backups/restore', 'POST', adminHeaders, JSON.stringify({ name: firstName }));
   assert.equal(restored.status, 200, `restore failed: ${restored.body}`);
   assert.equal(JSON.parse(restored.body).ok, true);
   console.log('PASS v1.6 server /api/lan-apk-info + /api/backups + safe restore + path traversal guard');

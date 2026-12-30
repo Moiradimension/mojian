@@ -11,6 +11,7 @@ import android.net.Uri;
 import android.widget.RemoteViews;
 
 import java.text.SimpleDateFormat;
+import java.util.Calendar;
 import java.util.Date;
 import java.util.Locale;
 
@@ -36,7 +37,18 @@ public class MojianWidgetProvider extends AppWidgetProvider {
         int goal = Math.max(100, sp.getInt("goal", 2000));
         int streak = sp.getInt("streak", 0);
         String lastTitle = sp.getString("lastTitle", "继续写作");
-        String dateTag = new SimpleDateFormat("MM/dd", Locale.US).format(new Date());
+        Calendar calendar = Calendar.getInstance();
+        Date today = calendar.getTime();
+        SimpleDateFormat dayFormat = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
+        String todayKey = dayFormat.format(today);
+        calendar.add(Calendar.DAY_OF_MONTH, -1);
+        String yesterdayKey = dayFormat.format(calendar.getTime());
+        String savedDayKey = sp.getString("dayKey", "");
+        if (!savedDayKey.isEmpty() && !todayKey.equals(savedDayKey)) {
+            words = 0;
+            if (!yesterdayKey.equals(savedDayKey)) streak = 0;
+        }
+        String dateTag = new SimpleDateFormat("MM/dd", Locale.US).format(today);
 
         RemoteViews views = new RemoteViews(context.getPackageName(), R.layout.widget_mojian);
         views.setTextViewText(R.id.widget_date, dateTag);

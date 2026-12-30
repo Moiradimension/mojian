@@ -12,6 +12,15 @@ export function diffSimplePatch(prev, next) {
   return { start, removed: prev.slice(start, endPrev), inserted: next.slice(start, endNext) };
 }
 
+// Patch fields are strings and numbers. Copy each patch as well as both arrays.
+export function snapshotState({ undoOps = [], redoOps = [], lastSnapText = '' }) {
+  return {
+    undoOps: undoOps.map((op) => ({ ...op })),
+    redoOps: redoOps.map((op) => ({ ...op })),
+    lastSnapText: String(lastSnapText ?? ''),
+  };
+}
+
 export function createUndoController({ ui, getTextarea, onStateChange, onCommit, toast }) {
   const updateUndoButtons = () => onStateChange?.(ui.undoOps.length, ui.redoOps.length);
 
@@ -23,18 +32,22 @@ export function createUndoController({ ui, getTextarea, onStateChange, onCommit,
     updateUndoButtons();
   };
 
+  const restoreState = (snapshot) => {
+    Object.assign(ui, snapshotState(snapshot), { lastUndoAt: 0 });
+    updateUndoButtons();
+  };
+
   const recordUndo = (nextText) => {
     if (ui.suppressUndo) return;
     const now = Date.now();
     const patch = diffSimplePatch(ui.lastSnapText, nextText);
     if (!patch) return;
     const last = ui.undoOps[ui.undoOps.length - 1];
-    // Merge rapid sequential single-char inserts within 600ms
+    // The editor may assign cached arrays directly. Never mutate them or their patches.
     if (last && now - ui.lastUndoAt < 600 && !patch.removed && !last.removed && patch.start === last.start + last.inserted.length && patch.inserted.length <= 2) {
-      last.inserted += patch.inserted;
+      ui.undoOps = [...ui.undoOps.slice(0, -1), { ...last, inserted: last.inserted + patch.inserted }];
     } else {
-      ui.undoOps.push(patch);
-      if (ui.undoOps.length > 200) ui.undoOps.shift();
+      ui.undoOps = [...ui.undoOps.slice(-199), patch];
     }
     ui.redoOps = [];
     ui.lastSnapText = nextText;
@@ -42,39 +55,43 @@ export function createUndoController({ ui, getTextarea, onStateChange, onCommit,
     updateUndoButtons();
   };
 
-  const performUndo = () => {
-    const op = ui.undoOps.pop();
-    if (!op) { toast('无更早记录'); return; }
+  const applyPatch = (redo) => {
+    const from = redo ? 'redoOps' : 'undoOps';
+    const to = redo ? 'undoOps' : 'redoOps';
+    const op = ui[from][ui[from].length - 1];
+    if (!op) { toast(redo ? '已至最新' : '无更早记录'); return null; }
     const ta = getTextarea();
     const cur = ta.value;
-    const next = cur.slice(0, op.start) + op.removed + cur.slice(op.start + op.inserted.length);
-    ui.redoOps.push(op);
+    const expected = redo ? op.removed : op.inserted;
+    const replacement = redo ? op.inserted : op.removed;
+    // An empty expected slice alone cannot detect edits elsewhere in the chapter.
+    if (!Number.isInteger(op.start) || op.start < 0 || op.start > cur.length ||
+        cur.slice(op.start, op.start + expected.length) !== expected || cur !== ui.lastSnapText) {
+      toast('正文已变化，无法应用此编辑记录');
+      return null;
+    }
+    const next = cur.slice(0, op.start) + replacement + cur.slice(op.start + expected.length);
+    const caret = op.start + replacement.length;
     ui.suppressUndo = true;
-    ta.value = next;
-    ta.setSelectionRange(op.start + op.removed.length, op.start + op.removed.length);
-    ui.lastSnapText = next;
-    ui.suppressUndo = false;
+    try {
+      ta.value = next;
+      ui[from] = ui[from].slice(0, -1);
+      ui[to] = [...ui[to], { ...op }];
+      ui.lastSnapText = next;
+      ui.lastUndoAt = 0;
+      ta.setSelectionRange(caret, caret);
+    } finally {
+      ui.suppressUndo = false;
+    }
     updateUndoButtons();
     onCommit({ trackWords: false });
-    toast('已撤回');
+    toast(redo ? '已恢复' : '已撤回');
   };
 
-  const performRedo = () => {
-    const op = ui.redoOps.pop();
-    if (!op) { toast('已至最新'); return; }
-    const ta = getTextarea();
-    const cur = ta.value;
-    const next = cur.slice(0, op.start) + op.inserted + cur.slice(op.start + op.removed.length);
-    ui.undoOps.push(op);
-    ui.suppressUndo = true;
-    ta.value = next;
-    ta.setSelectionRange(op.start + op.inserted.length, op.start + op.inserted.length);
-    ui.lastSnapText = next;
-    ui.suppressUndo = false;
-    updateUndoButtons();
-    onCommit({ trackWords: false });
-    toast('已恢复');
+  return {
+    updateUndoButtons, resetUndo, recordUndo,
+    performUndo: () => applyPatch(false),
+    performRedo: () => applyPatch(true),
+    snapshotState: () => snapshotState(ui), restoreState,
   };
-
-  return { updateUndoButtons, resetUndo, recordUndo, performUndo, performRedo };
 }

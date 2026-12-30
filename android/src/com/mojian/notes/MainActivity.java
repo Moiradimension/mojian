@@ -8,6 +8,7 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.Signature;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.hardware.biometrics.BiometricManager;
@@ -22,6 +23,8 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.CancellationSignal;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.security.keystore.KeyGenParameterSpec;
@@ -55,8 +58,10 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
@@ -71,7 +76,9 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.security.MessageDigest;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -83,6 +90,7 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -111,6 +119,10 @@ public class MainActivity extends Activity {
     private String pendingShareSubject = null;
     private String pendingShareText = null;
     private CancellationSignal bioCancel = null;
+    private final AtomicBoolean lanDiscovering = new AtomicBoolean(false);
+    private final Object ttsLock = new Object();
+    private static final int TTS_IDLE = 0, TTS_INITING = 1, TTS_READY = 2, TTS_FAILED = 3;
+    private volatile int ttsState = TTS_IDLE;
     private TextToSpeech tts = null;
     private boolean ttsReady = false;
     private String pendingTtsText = null;
@@ -196,9 +208,8 @@ public class MainActivity extends Activity {
             try { bioCancel.cancel(); } catch (Exception ignored) {}
             bioCancel = null;
         }
-        if (tts != null) {
-            try { tts.stop(); tts.shutdown(); } catch (Exception ignored) {}
-            tts = null;
+        synchronized (ttsLock) {
+            releaseTtsLocked(TTS_IDLE);
         }
         try { safExecutor.shutdownNow(); } catch (Exception ignored) {}
         if (webView != null) {
@@ -342,7 +353,7 @@ public class MainActivity extends Activity {
         return last == null ? uri.toString() : last;
     }
 
-    private Uri findChildDocument(Uri treeUri, String parentDocId, String name) {
+    private Uri findChildDocument(Uri treeUri, String parentDocId, String name) throws IOException {
         Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
         String[] proj = new String[]{
                 DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -350,16 +361,40 @@ public class MainActivity extends Activity {
                 DocumentsContract.Document.COLUMN_MIME_TYPE
         };
         try (Cursor c = getContentResolver().query(childrenUri, proj, null, null, null)) {
-            if (c != null) {
-                while (c.moveToNext()) {
-                    if (name.equals(c.getString(1))) {
-                        String docId = c.getString(0);
-                        return DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
-                    }
+            if (c == null) throw new IOException("无法读取备份目录");
+            while (c.moveToNext()) {
+                if (name.equals(c.getString(1))) {
+                    String docId = c.getString(0);
+                    return DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
                 }
             }
-        } catch (Exception ignored) {}
+        }
         return null;
+    }
+
+    // A provider can report success on flush but commit only part of the file on close.
+    private void writeVerifiedSafDocument(Uri destination, InputStream source) throws Exception {
+        byte[] buffer = new byte[16384];
+        MessageDigest sha = MessageDigest.getInstance("SHA-256");
+        try (InputStream in = source) {
+            if (in == null || destination == null) throw new IOException("无法打开备份文件");
+            try (OutputStream out = getContentResolver().openOutputStream(destination, "wt")) {
+                if (out == null) throw new IOException("无法写入备份文件");
+                int n;
+                while ((n = in.read(buffer)) != -1) {
+                    out.write(buffer, 0, n);
+                    sha.update(buffer, 0, n);
+                }
+                out.flush();
+            }
+        }
+        byte[] expected = sha.digest();
+        try (InputStream check = getContentResolver().openInputStream(destination)) {
+            if (check == null) throw new IOException("无法读取备份文件");
+            int n;
+            while ((n = check.read(buffer)) != -1) sha.update(buffer, 0, n);
+        }
+        if (!MessageDigest.isEqual(expected, sha.digest())) throw new IOException("备份写入校验失败");
     }
 
     private boolean writeSafFile(String relPath, String content, String mimeType) {
@@ -390,22 +425,57 @@ public class MainActivity extends Activity {
 
             String fileName = parts[parts.length - 1].trim().replaceAll("[\\\\/:*?\"<>|]", "_");
             if (fileName.isEmpty()) fileName = "mojian-backup.txt";
+            Uri parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, curDocId);
             Uri fileUri = findChildDocument(treeUri, curDocId, fileName);
-            if (fileUri == null) {
-                Uri parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, curDocId);
-                fileUri = DocumentsContract.createDocument(
-                        getContentResolver(), parentUri, mimeType == null ? "text/plain" : mimeType, fileName
-                );
-            }
-            if (fileUri == null) return false;
-
             byte[] bytes = (content == null ? "" : content).getBytes(StandardCharsets.UTF_8);
-            try (OutputStream os = getContentResolver().openOutputStream(fileUri, "wt")) {
-                if (os == null) return false;
-                os.write(bytes);
-                os.flush();
+            boolean json = fileName.toLowerCase(Locale.US).endsWith(".json");
+            if (json && bytes.length == 0) return false;
+            Uri temp = DocumentsContract.createDocument(getContentResolver(), parentUri,
+                    "application/octet-stream", fileName + ".tmp");
+            if (temp == null || temp.equals(fileUri)) return false;
+            boolean keepTemp = false;
+            try {
+                writeVerifiedSafDocument(temp, new ByteArrayInputStream(bytes));
+                Uri backup = null;
+                if (fileUri == null) {
+                    Uri renamed = null;
+                    try {
+                        renamed = DocumentsContract.renameDocument(getContentResolver(), temp, fileName);
+                    } catch (Exception ignored) {
+                        // Providers without rename support need a separate final document.
+                    }
+                    if (renamed != null) {
+                        keepTemp = true; // Some providers retain the same document ID after rename.
+                        return true;
+                    }
+                    fileUri = DocumentsContract.createDocument(getContentResolver(), parentUri,
+                            mimeType == null ? "text/plain" : mimeType, fileName);
+                    if (fileUri == null || fileUri.equals(temp)) return false;
+                } else if (json) {
+                    backup = findChildDocument(treeUri, curDocId, fileName + ".bak");
+                    if (backup == null) {
+                        backup = DocumentsContract.createDocument(getContentResolver(), parentUri,
+                                "application/octet-stream", fileName + ".bak");
+                    }
+                    if (backup == null || backup.equals(fileUri) || backup.equals(temp)) return false;
+                    writeVerifiedSafDocument(backup, getContentResolver().openInputStream(fileUri));
+                }
+                try {
+                    writeVerifiedSafDocument(fileUri, new ByteArrayInputStream(bytes));
+                    return true;
+                } catch (Exception failure) {
+                    // Keep the staged copy for recovery even if restoring the previous JSON fails.
+                    keepTemp = true;
+                    if (backup != null) {
+                        writeVerifiedSafDocument(fileUri, getContentResolver().openInputStream(backup));
+                    }
+                    return false;
+                }
+            } finally {
+                if (!keepTemp) {
+                    try { DocumentsContract.deleteDocument(getContentResolver(), temp); } catch (Exception ignored) {}
+                }
             }
-            return true;
         } catch (Exception e) {
             return false;
         }
@@ -588,16 +658,49 @@ public class MainActivity extends Activity {
             evalJs("window.__mojianTtsEvent && window.__mojianTtsEvent('done',0,0)");
             return;
         }
-        if (tts == null) {
+        if (isDestroyed() || isFinishing()) return;
+        synchronized (ttsLock) {
+            if (ttsState == TTS_READY && ttsReady) {
+                enqueueTtsChunksLocked(text, rate);
+                return;
+            }
             pendingTtsText = text;
             pendingTtsRate = rate;
-            tts = new TextToSpeech(this, status -> {
-                if (status == TextToSpeech.SUCCESS) {
-                    int r = tts.setLanguage(Locale.SIMPLIFIED_CHINESE);
-                    if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) {
-                        r = tts.setLanguage(Locale.CHINESE);
-                    }
-                    ttsReady = (r != TextToSpeech.LANG_MISSING_DATA && r != TextToSpeech.LANG_NOT_SUPPORTED);
+            if (ttsState == TTS_IDLE || ttsState == TTS_FAILED) {
+                ttsState = TTS_INITING;
+                try {
+                    // Some engines report failure before their constructor returns.
+                    Handler main = new Handler(Looper.getMainLooper());
+                    tts = new TextToSpeech(this, status -> main.post(() -> finishTtsInit(status)));
+                } catch (RuntimeException e) {
+                    releaseTtsLocked(TTS_FAILED);
+                }
+            }
+        }
+    }
+
+    private void releaseTtsLocked(int state) {
+        if (tts != null) {
+            try { tts.stop(); } catch (RuntimeException ignored) {}
+            try { tts.shutdown(); } catch (RuntimeException ignored) {}
+            tts = null;
+        }
+        pendingTtsText = null;
+        pendingTtsRate = 1.0f;
+        ttsReady = false;
+        ttsState = state;
+        if (state == TTS_FAILED) {
+            evalJs("window.__mojianTtsEvent && window.__mojianTtsEvent('unavailable',0,0)");
+        }
+    }
+
+    private void finishTtsInit(int status) {
+        synchronized (ttsLock) {
+            if (ttsState != TTS_INITING || tts == null) return;
+            try {
+                if (status == TextToSpeech.SUCCESS
+                        && (tts.setLanguage(Locale.SIMPLIFIED_CHINESE) >= TextToSpeech.LANG_AVAILABLE
+                        || tts.setLanguage(Locale.CHINESE) >= TextToSpeech.LANG_AVAILABLE)) {
                     tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
                         @Override public void onStart(String utteranceId) {
                             evalJs("window.__mojianTtsEvent && window.__mojianTtsEvent('start',0,0)");
@@ -611,28 +714,21 @@ public class MainActivity extends Activity {
                             evalJs("window.__mojianTtsEvent && window.__mojianTtsEvent('error',0,0)");
                         }
                     });
-                    if (pendingTtsText != null && ttsReady) {
+                    ttsReady = true;
+                    ttsState = TTS_READY;
+                    if (pendingTtsText != null) {
                         String t = pendingTtsText;
-                        float rt = pendingTtsRate;
                         pendingTtsText = null;
-                        enqueueTtsChunks(t, rt);
-                    } else if (!ttsReady) {
-                        evalJs("window.__mojianTtsEvent && window.__mojianTtsEvent('unavailable',0,0)");
+                        enqueueTtsChunksLocked(t, pendingTtsRate);
                     }
-                } else {
-                    evalJs("window.__mojianTtsEvent && window.__mojianTtsEvent('unavailable',0,0)");
+                    return;
                 }
-            });
-            return;
+            } catch (RuntimeException ignored) {}
+            releaseTtsLocked(TTS_FAILED);
         }
-        if (!ttsReady) {
-            evalJs("window.__mojianTtsEvent && window.__mojianTtsEvent('unavailable',0,0)");
-            return;
-        }
-        enqueueTtsChunks(text, rate);
     }
 
-    private void enqueueTtsChunks(String text, float rate) {
+    private void enqueueTtsChunksLocked(String text, float rate) {
         try {
             tts.stop();
             tts.setSpeechRate(Math.max(0.5f, Math.min(2.5f, rate)));
@@ -707,13 +803,20 @@ public class MainActivity extends Activity {
         @Override
         public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
             Uri uri = request.getUrl();
+            String scheme = uri.getScheme();
+            if ("mojian".equalsIgnoreCase(scheme)) {
+                if (request.isForMainFrame()) {
+                    pendingDeepLink = uri.toString();
+                    deliverPendingIfReady();
+                }
+                return true;
+            }
+            if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) return true;
             if (ASSET_HOST.equalsIgnoreCase(uri.getHost())) return false;
             try {
                 startActivity(new Intent(Intent.ACTION_VIEW, uri));
-                return true;
-            } catch (Exception e) {
-                return false;
-            }
+            } catch (Exception ignored) {}
+            return true;
         }
 
         // Prevent Android from killing the whole app if the WebView GPU/renderer process hiccups (e.g. ColorOS)
@@ -845,6 +948,7 @@ public class MainActivity extends Activity {
                     .putInt("words", words)
                     .putInt("goal", goal)
                     .putInt("streak", streak)
+                    .putString("dayKey", new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date()))
                     .putString("lastTitle", lastTitle == null ? "" : lastTitle)
                     .apply();
             runOnUiThread(() -> MojianWidgetProvider.refreshAll(MainActivity.this));
@@ -908,8 +1012,10 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void ttsStop() {
             runOnUiThread(() -> {
-                pendingTtsText = null;
-                if (tts != null) { try { tts.stop(); } catch (Exception ignored) {} }
+                synchronized (ttsLock) {
+                    pendingTtsText = null;
+                    if (tts != null) { try { tts.stop(); } catch (Exception ignored) {} }
+                }
             });
         }
 
@@ -1038,7 +1144,11 @@ public class MainActivity extends Activity {
         }
 
         private void discoverLanServersInternal(String reqId, String hintJson, boolean wrappedResult) {
-            new Thread(() -> {
+            if (!lanDiscovering.compareAndSet(false, true)) {
+                deliverLanResult(reqId, wrappedResult ? "{\"servers\":[],\"diag\":\"局域网扫描正在进行中\"}" : "[]");
+                return;
+            }
+            Runnable scan = () -> {
                 String lastHost = "";
                 int lastPort = 0;
                 List<Integer> extraPorts = new ArrayList<>();
@@ -1298,12 +1408,25 @@ public class MainActivity extends Activity {
                 } else {
                     payloadStr = arr.toString();
                 }
-                runOnUiThread(() -> {
-                    if (webView == null) return;
-                    evalJs("(function(){var cb=window.__mojianDiscoverCb&&window.__mojianDiscoverCb["
-                            + jsQuote(reqId) + "];if(cb)cb(" + jsQuote(payloadStr) + ");})()");
-                });
-            }).start();
+                deliverLanResult(reqId, payloadStr);
+            };
+            try {
+                new Thread(() -> {
+                    try {
+                        scan.run();
+                    } finally {
+                        lanDiscovering.set(false);
+                    }
+                }).start();
+            } catch (RuntimeException | Error e) {
+                lanDiscovering.set(false);
+                throw e;
+            }
+        }
+
+        private void deliverLanResult(String reqId, String payloadStr) {
+            evalJs("(function(){var cb=window.__mojianDiscoverCb&&window.__mojianDiscoverCb["
+                    + jsQuote(reqId) + "];if(cb)cb(" + jsQuote(payloadStr) + ");})()");
         }
 
         private void recordUdpReply(DatagramPacket in, Map<String, String> foundByUrl) {
@@ -1422,7 +1545,7 @@ public class MainActivity extends Activity {
                 long code = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P ? pi.getLongVersionCode() : pi.versionCode;
                 return "{\"version\":" + jsQuote(pi.versionName) + ",\"versionCode\":" + code + "}";
             } catch (Exception e) {
-                return "{\"version\":\"2.0.4\",\"versionCode\":35}";
+                return "{\"version\":\"2.1.0\",\"versionCode\":36}";
             }
         }
 
@@ -1466,15 +1589,19 @@ public class MainActivity extends Activity {
 
     private static boolean isPrivateLanHost(String h) {
         if (h == null) return false;
-        if ("localhost".equals(h) || "127.0.0.1".equals(h)) return true;
-        if (h.startsWith("192.168.") || h.startsWith("10.")) return true;
-        if (h.startsWith("172.")) {
-            String[] p = h.split("\\.");
-            if (p.length >= 2) {
-                try { int n = Integer.parseInt(p[1]); return n >= 16 && n <= 31; } catch (Exception ignored) {}
+        if ("localhost".equalsIgnoreCase(h) || "127.0.0.1".equals(h)) return true;
+        String[] octets = h.split("\\.", -1);
+        if (octets.length != 4) return false;
+        for (String octet : octets) {
+            if (octet.isEmpty() || octet.length() > 3 || (octet.length() > 1 && octet.charAt(0) == '0')) return false;
+            for (int i = 0; i < octet.length(); i++) {
+                if (octet.charAt(i) < '0' || octet.charAt(i) > '9') return false;
             }
+            if (Integer.parseInt(octet) > 255) return false;
         }
-        return false;
+        int second = Integer.parseInt(octets[1]);
+        return "10".equals(octets[0]) || ("192".equals(octets[0]) && second == 168)
+                || ("172".equals(octets[0]) && second >= 16 && second <= 31);
     }
 
     private static boolean isValidSha256Hex(String s) {
@@ -1491,8 +1618,9 @@ public class MainActivity extends Activity {
         try {
             URL u = new URL(urlStr);
             String h = u.getHost() == null ? "" : u.getHost().toLowerCase(Locale.US);
-            if ("http".equalsIgnoreCase(u.getProtocol()) && isPrivateLanHost(h) && urlStr.contains("/download/mojian.apk")) {
-                return true;
+            if (u.getUserInfo() != null) return false;
+            if ("http".equalsIgnoreCase(u.getProtocol())) {
+                return hasSha256 && isPrivateLanHost(h) && "/download/mojian.apk".equals(u.getPath());
             }
             if (!"https".equalsIgnoreCase(u.getProtocol())) return false;
             if ("github.com".equals(h) || "api.github.com".equals(h) || h.endsWith(".githubusercontent.com")) {
@@ -1514,6 +1642,24 @@ public class MainActivity extends Activity {
             sb.append(String.format(Locale.US, "%02x", b & 0xff));
         }
         return sb.toString();
+    }
+
+    private static Set<String> signerDigests(PackageInfo info) throws java.security.NoSuchAlgorithmException {
+        Set<String> digests = new LinkedHashSet<>();
+        if (info == null) return digests;
+        Signature[] signers;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            signers = info.signingInfo == null ? null : info.signingInfo.getApkContentsSigners();
+        } else {
+            signers = info.signatures;
+        }
+        if (signers != null) {
+            MessageDigest sha = MessageDigest.getInstance("SHA-256");
+            for (Signature signer : signers) {
+                digests.add(bytesToHex(sha.digest(signer.toByteArray())));
+            }
+        }
+        return digests;
     }
 
     private void emitUpdateProgress(String reqId, int percent, long received, long total, String status, String errMsg) {
@@ -1569,15 +1715,16 @@ public class MainActivity extends Activity {
         public void run() {
             HttpURLConnection conn = null;
             File outFile = UpdateFileProvider.getUpdateApkFile(MainActivity.this);
-            File partFile = new File(outFile.getParentFile(), UpdateFileProvider.APK_NAME + ".part");
+            File partFile = null;
             try {
-                if (partFile.exists()) partFile.delete();
+                // Concurrent downloads must never replace each other's verified input.
+                partFile = File.createTempFile("mojian-update-", ".apk", outFile.getParentFile());
                 boolean hasSha = isValidSha256Hex(expectedSha256);
                 String curUrl = initialUrl;
                 int redirects = 0;
                 while (true) {
                     if (!isAllowedUpdateUrl(curUrl, allowMirrorHost, hasSha)) {
-                        throw new IOException("拒绝不受信任的更新下载地址（镜像源需提供 SHA-256 校验值）");
+                        throw new IOException("拒绝不受信任的更新下载地址（镜像源和局域网下载需提供 SHA-256 校验值）");
                     }
                     conn = (HttpURLConnection) new URL(curUrl).openConnection();
                     conn.setConnectTimeout(15000);
@@ -1644,11 +1791,17 @@ public class MainActivity extends Activity {
                     }
                 }
                 // Verify APK package matches com.mojian.notes AND enforce anti-rollback versionCode check
-                PackageInfo archive = getPackageManager().getPackageArchiveInfo(partFile.getAbsolutePath(), 0);
-                if (archive == null || !getPackageName().equals(archive.packageName)) {
-                    throw new IOException("安装包签名包名不匹配");
+                int flags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                        ? PackageManager.GET_SIGNING_CERTIFICATES : PackageManager.GET_SIGNATURES;
+                PackageInfo archive = getPackageManager().getPackageArchiveInfo(partFile.getAbsolutePath(), flags);
+                PackageInfo installed = getPackageManager().getPackageInfo(getPackageName(), flags);
+                Set<String> archiveSigners = signerDigests(archive);
+                if (archiveSigners.isEmpty() || !archiveSigners.equals(signerDigests(installed))) {
+                    throw new IOException("安装包签名证书与当前应用不一致，已拒绝安装");
                 }
-                PackageInfo installed = getPackageManager().getPackageInfo(getPackageName(), 0);
+                if (!getPackageName().equals(archive.packageName)) {
+                    throw new IOException("安装包包名不匹配");
+                }
                 long curCode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P ? installed.getLongVersionCode() : installed.versionCode;
                 long newCode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P ? archive.getLongVersionCode() : archive.versionCode;
                 if (newCode < curCode) {
@@ -1660,7 +1813,7 @@ public class MainActivity extends Activity {
                 }
                 runOnUiThread(() -> triggerApkInstall(reqId));
             } catch (Exception e) {
-                if (partFile.exists()) partFile.delete();
+                if (partFile != null && partFile.exists()) partFile.delete();
                 emitUpdateProgress(reqId, 0, 0, 0, "error", e.getMessage() == null ? "下载失败" : e.getMessage());
             } finally {
                 if (conn != null) conn.disconnect();
@@ -1687,25 +1840,119 @@ public class MainActivity extends Activity {
         return kg.generateKey();
     }
 
-    private static final class RawHttpResult {
+    private static int effectivePort(URL url) {
+        return url.getPort() == -1 ? url.getDefaultPort() : url.getPort();
+    }
+
+    private static boolean sameOrigin(URL initial, URL target) {
+        return initial.getProtocol().equalsIgnoreCase(target.getProtocol())
+                && initial.getHost().equalsIgnoreCase(target.getHost())
+                && effectivePort(initial) == effectivePort(target);
+    }
+
+    private static void validateWebdavUrl(URL url) throws IOException {
+        String proto = url.getProtocol();
+        if (!"https".equalsIgnoreCase(proto) && !"http".equalsIgnoreCase(proto)) {
+            throw new IOException("不支持的协议: " + proto);
+        }
+        if (url.getHost().isEmpty() || url.getUserInfo() != null
+                || effectivePort(url) < 1 || effectivePort(url) > 65535) {
+            throw new IOException("WebDAV 地址无效");
+        }
+        if ("http".equalsIgnoreCase(proto) && !isPrivateLanHost(url.getHost())) {
+            throw new IOException("公网 WebDAV 必须使用 https://（仅局域网私网 IP 允许明文 http://）");
+        }
+    }
+
+    private static URL webdavRedirect(URL url, String location) throws IOException {
+        if (location == null || location.trim().isEmpty()) throw new IOException("WebDAV 重定向地址缺失");
+        URL nextUrl = new URL(url, location);
+        if ("https".equalsIgnoreCase(url.getProtocol()) && "http".equalsIgnoreCase(nextUrl.getProtocol())) {
+            throw new IOException("拒绝 HTTPS 降级重定向至 HTTP");
+        }
+        validateWebdavUrl(nextUrl);
+        return nextUrl;
+    }
+
+    private static final int WEBDAV_MAX_BYTES = 24 * 1024 * 1024;
+    // Leave room for JS escaping and UTF-16 encoding in each WebView transaction.
+    private static final int WEBDAV_CHUNK_CHARS = 64 * 1024;
+    private static final String WEBDAV_TOO_LARGE = "云端备份文件过大（超过 24MB），建议开启封面附件分离或在电脑端导出";
+
+    private static final class WebdavResult {
         int status;
+        final List<String> chunks = new ArrayList<>();
+        String etag = "";
+        String error;
+
+        void readBody(InputStream stream, int maxBytes) throws IOException {
+            if (stream == null) return;
+            // Count actual bytes, including when the server omits Content-Length or uses gzip.
+            InputStream limited = new FilterInputStream(stream) {
+                int remaining = maxBytes;
+
+                @Override public int read(byte[] b, int off, int len) throws IOException {
+                    int n = super.read(b, off, Math.min(len, remaining + 1));
+                    if (n > remaining) throw new IOException(maxBytes == WEBDAV_MAX_BYTES
+                            ? WEBDAV_TOO_LARGE : "WebDAV 目录响应过大");
+                    if (n > 0) remaining -= n;
+                    return n;
+                }
+            };
+            try (InputStreamReader reader = new InputStreamReader(limited, StandardCharsets.UTF_8)) {
+                char[] buf = new char[WEBDAV_CHUNK_CHARS];
+                int used = 0, n;
+                while ((n = reader.read(buf, used, buf.length - used)) != -1) {
+                    used += n;
+                    if (used == buf.length) {
+                        // Never pass half a surrogate pair through evaluateJavascript.
+                        int end = Character.isHighSurrogate(buf[used - 1]) ? used - 1 : used;
+                        chunks.add(new String(buf, 0, end));
+                        used -= end;
+                        if (used != 0) buf[0] = buf[end];
+                    }
+                }
+                if (used != 0) chunks.add(new String(buf, 0, used));
+            }
+        }
+    }
+
+    // Called on the UI thread. Wait for each evaluation before quoting the next chunk.
+    private void deliverWebdavResult(String id, WebdavResult result, int index) {
+        if (webView == null || isDestroyed() || isFinishing()) return;
+        String start = "(function(id){var cb=window.__mojianWebdavCallbacks&&window.__mojianWebdavCallbacks[id];";
+        String end = "})(" + jsQuote(id) + ");";
         String body;
-        String etag;
+        if (result.chunks.size() <= 1) {
+            body = result.chunks.isEmpty() ? "\"\"" : jsQuote(result.chunks.get(0));
+        } else {
+            start += "var buf=window.__mojianWebdavBuf||(window.__mojianWebdavBuf=Object.create(null));"
+                    + "if(!cb){delete buf[id];return false;}";
+            if (index < result.chunks.size()) {
+                String chunk = result.chunks.set(index, null);
+                String js = start + (index == 0 ? "buf[id]=[];" : "if(!buf[id])return false;")
+                        + "buf[id].push(" + jsQuote(chunk) + ");return true;" + end;
+                webView.evaluateJavascript(js, ok -> {
+                    if ("true".equals(ok)) deliverWebdavResult(id, result, index + 1);
+                });
+                return;
+            }
+            start += "var parts=buf[id];delete buf[id];if(!parts)return;";
+            body = "parts.join('')";
+        }
+        webView.evaluateJavascript(start + "if(cb)cb(" + result.status + "," + body + ","
+                + jsQuote(result.error) + "," + jsQuote(result.etag) + ");" + end, null);
     }
 
     // Zero-reflection HTTP/1.1 WebDAV helper for MKCOL & PROPFIND (safe on Android 14/15/16+)
-    private static RawHttpResult executeRawWebdavHttp(String method, String initialUrl, String authHeader, String ifMatch) throws IOException {
-        String curUrl = initialUrl;
+    private static WebdavResult executeRawWebdavHttp(String method, String initialUrl, String authHeader, String ifMatch) throws IOException {
+        URL origin = new URL(initialUrl);
+        URL url = origin;
         for (int redirect = 0; redirect <= 3; redirect++) {
-            URL url = new URL(curUrl);
-            String proto = url.getProtocol().toLowerCase(Locale.US);
+            validateWebdavUrl(url);
             String host = url.getHost();
-            if ("http".equals(proto) && !isPrivateLanHost(host)) {
-                throw new IOException("公网 WebDAV 必须使用 https://（仅局域网私网 IP 允许明文 http://）");
-            }
-            boolean isHttps = "https".equals(proto);
-            if (!isHttps && !"http".equals(proto)) throw new IOException("不支持的协议: " + proto);
-            int port = url.getPort() > 0 ? url.getPort() : (isHttps ? 443 : 80);
+            boolean isHttps = "https".equalsIgnoreCase(url.getProtocol());
+            int port = effectivePort(url);
             String path = url.getFile();
             if (path == null || path.isEmpty()) path = "/";
 
@@ -1714,6 +1961,7 @@ public class MainActivity extends Activity {
                 if (isHttps) {
                     SSLSocketFactory sf = (SSLSocketFactory) SSLSocketFactory.getDefault();
                     SSLSocket ssl = (SSLSocket) sf.createSocket();
+                    sock = ssl;
                     ssl.connect(new InetSocketAddress(host, port), 15000);
                     ssl.setSoTimeout(25000);
                     ssl.startHandshake();
@@ -1721,7 +1969,6 @@ public class MainActivity extends Activity {
                     if (!hv.verify(host, ssl.getSession())) {
                         throw new IOException("HTTPS 主机名证书校验失败: " + host);
                     }
-                    sock = ssl;
                 } else {
                     sock = new Socket();
                     sock.connect(new InetSocketAddress(host, port), 15000);
@@ -1733,7 +1980,9 @@ public class MainActivity extends Activity {
                 req.append(method.toUpperCase(Locale.US)).append(' ').append(path).append(" HTTP/1.1\r\n");
                 req.append("Host: ").append(hostHeader).append("\r\n");
                 req.append("User-Agent: Mojian-WebDAV/2.0\r\n");
-                req.append("Authorization: Basic ").append(authHeader).append("\r\n");
+                if (sameOrigin(origin, url)) {
+                    req.append("Authorization: Basic ").append(authHeader).append("\r\n");
+                }
                 if ("PROPFIND".equalsIgnoreCase(method)) {
                     req.append("Depth: 0\r\n");
                 }
@@ -1773,20 +2022,13 @@ public class MainActivity extends Activity {
                     if ("location".equals(k)) location = v;
                     else if ("etag".equals(k)) etag = v;
                 }
-                if ((status == 301 || status == 302 || status == 307 || status == 308) && location != null && redirect < 3) {
-                    curUrl = new URL(url, location).toString();
+                if (status == 301 || status == 302 || status == 307 || status == 308) {
+                    url = webdavRedirect(url, location);
                     continue;
                 }
-                ByteArrayOutputStream bodyBuf = new ByteArrayOutputStream();
-                byte[] tmp = new byte[4096];
-                int n, total = 0;
-                while ((n = bis.read(tmp)) != -1 && total < 2 * 1024 * 1024) {
-                    bodyBuf.write(tmp, 0, n);
-                    total += n;
-                }
-                RawHttpResult r = new RawHttpResult();
+                WebdavResult r = new WebdavResult();
                 r.status = status;
-                r.body = bodyBuf.toString(StandardCharsets.UTF_8.name());
+                r.readBody(bis, 2 * 1024 * 1024);
                 r.etag = etag;
                 return r;
             } finally {
@@ -1811,38 +2053,42 @@ public class MainActivity extends Activity {
 
         @Override
         public void run() {
-            int status = 0;
-            String respBody = "";
-            String respEtag = "";
-            String errMsg = null;
-            HttpURLConnection conn = null;
+            WebdavResult result;
             try {
-                URL url = new URL(urlStr);
-                String proto = url.getProtocol().toLowerCase(Locale.US);
-                String host = url.getHost() == null ? "" : url.getHost().toLowerCase(Locale.US);
-                if ("http".equals(proto) && !isPrivateLanHost(host)) {
-                    throw new IOException("公网 WebDAV 必须使用 https://（仅局域网私网 IP 允许明文 http://）");
-                }
                 String creds = (username == null ? "" : username) + ":" + (password == null ? "" : password);
                 String auth = Base64.encodeToString(creds.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
-
                 if ("MKCOL".equals(method) || "PROPFIND".equals(method)) {
-                    RawHttpResult raw = executeRawWebdavHttp(method, urlStr, auth, ifMatch);
-                    status = raw.status;
-                    respBody = raw.body;
-                    respEtag = raw.etag == null ? "" : raw.etag;
+                    result = executeRawWebdavHttp(method, urlStr, auth, ifMatch);
                 } else {
-                    conn = (HttpURLConnection) url.openConnection();
+                    result = executeHttp(auth);
+                }
+            } catch (Exception e) {
+                result = new WebdavResult();
+                result.error = e.getMessage() == null ? e.toString() : e.getMessage();
+            }
+            WebdavResult response = result;
+            runOnUiThread(() -> deliverWebdavResult(reqId, response, 0));
+        }
+
+        private WebdavResult executeHttp(String auth) throws IOException {
+            URL origin = new URL(urlStr);
+            validateWebdavUrl(origin);
+            URL url = origin;
+            boolean readOnly = "GET".equals(method) || "HEAD".equals(method);
+            byte[] data = body != null && !body.isEmpty() && ("PUT".equals(method) || "POST".equals(method))
+                    ? body.getBytes(StandardCharsets.UTF_8) : null;
+            for (int redirects = 0; redirects <= 5; redirects++) {
+                HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                try {
                     conn.setConnectTimeout(15000);
                     conn.setReadTimeout(25000);
-                    conn.setInstanceFollowRedirects(true);
+                    conn.setInstanceFollowRedirects(false);
                     conn.setRequestMethod(method);
-                    conn.setRequestProperty("Authorization", "Basic " + auth);
-                    if (!ifMatch.isEmpty()) {
-                        conn.setRequestProperty("If-Match", ifMatch);
+                    if (sameOrigin(origin, url)) {
+                        conn.setRequestProperty("Authorization", "Basic " + auth);
                     }
-                    if (body != null && !body.isEmpty() && ("PUT".equals(method) || "POST".equals(method))) {
-                        byte[] data = body.getBytes(StandardCharsets.UTF_8);
+                    if (!ifMatch.isEmpty()) conn.setRequestProperty("If-Match", ifMatch);
+                    if (data != null) {
                         conn.setDoOutput(true);
                         conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
                         conn.setFixedLengthStreamingMode(data.length);
@@ -1850,39 +2096,29 @@ public class MainActivity extends Activity {
                             os.write(data);
                         }
                     }
-                    status = conn.getResponseCode();
-                    String et = conn.getHeaderField("ETag");
-                    respEtag = et == null ? "" : et;
-                    InputStream is = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
-                    if (is != null) {
-                        ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                        byte[] buf = new byte[4096];
-                        int n;
-                        int totalBytes = 0;
-                        int maxBytes = 50 * 1024 * 1024;
-                        while ((n = is.read(buf)) != -1) {
-                            totalBytes += n;
-                            if (totalBytes > maxBytes) throw new IOException("远端文件过大 (>50MB)");
-                            baos.write(buf, 0, n);
+                    int status = conn.getResponseCode();
+                    if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+                        URL nextUrl = webdavRedirect(url, conn.getHeaderField("Location"));
+                        if (!readOnly && status != 307 && status != 308) {
+                            throw new IOException("拒绝 " + method + " 的不安全重定向 (HTTP " + status + ")");
                         }
-                        respBody = baos.toString(StandardCharsets.UTF_8.name());
+                        url = nextUrl;
+                        continue;
                     }
+                    WebdavResult result = new WebdavResult();
+                    result.status = status;
+                    String etag = conn.getHeaderField("ETag");
+                    if (etag != null) result.etag = etag;
+                    if (!"HEAD".equals(method)) {
+                        if (conn.getContentLengthLong() > WEBDAV_MAX_BYTES) throw new IOException(WEBDAV_TOO_LARGE);
+                        result.readBody(status >= 400 ? conn.getErrorStream() : conn.getInputStream(), WEBDAV_MAX_BYTES);
+                    }
+                    return result;
+                } finally {
+                    conn.disconnect();
                 }
-            } catch (Exception e) {
-                errMsg = e.getMessage() == null ? e.toString() : e.getMessage();
-            } finally {
-                if (conn != null) conn.disconnect();
             }
-            final int fStatus = status;
-            final String fBody = respBody;
-            final String fErr = errMsg;
-            final String fEtag = respEtag;
-            runOnUiThread(() -> {
-                if (webView == null) return;
-                String js = "(function(){var cb=window.__mojianWebdavCallbacks&&window.__mojianWebdavCallbacks["
-                        + jsQuote(reqId) + "];if(cb)cb(" + fStatus + "," + jsQuote(fBody) + "," + jsQuote(fErr) + "," + jsQuote(fEtag) + ");})();";
-                webView.evaluateJavascript(js, null);
-            });
+            throw new IOException("WebDAV 重定向次数过多");
         }
     }
 }

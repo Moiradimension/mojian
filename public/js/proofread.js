@@ -193,10 +193,9 @@ export function proofreadChapter(text, { characters = [], clues = [], ignoreWord
   const repWordRe = /([\u4e00-\u9fff])\1{1,2}/g;
   while ((m = repWordRe.exec(src)) !== null) {
     const seg = m[0];
-    if (seg.length === 2 && (allowRepeat.has(seg) || '的一了着啊呀呢吧嘛哦喔诶嗯唉呜哇喂'.indexOf(seg[0]) === -1)) {
-      if ('的了着是在不我你他她'.includes(seg[0])) {
-        push('repeat', '疑似重字', seg, m.index, '可能是打字连击误触', seg[0]);
-      }
+    if (allowRepeat.has(seg)) continue;
+    if (seg.length === 2 && '的了着是在不就都也把被我你他她'.includes(seg[0])) {
+      push('repeat', '疑似重字', seg, m.index, '可能是打字连击误触', seg[0]);
     } else if (seg.length >= 3) {
       push('repeat', '连续重复', seg, m.index, '检查是否重复输入', seg.slice(0, 2));
     }
@@ -289,18 +288,77 @@ export function proofreadChapter(text, { characters = [], clues = [], ignoreWord
 export function verifyLibraryIntegrity(state) {
   const books = state.books || {};
   const volumes = state.volumes || {};
-  const entries = Object.values(state.entries || {}).filter((e) => !e.deletedAt && !e.purged);
+  const allEntries = state.entries || {};
+  const active = (item) => item && !item.deletedAt && !item.purged;
+  const entries = Object.values(allEntries).filter(active);
+  const anomalies = [];
+  const details = {};
+  const report = (type, fields) => {
+    anomalies.push({ type, ...fields });
+    details[type] = (details[type] || 0) + 1;
+  };
+  const orders = new Map();
+  const checkOrder = (item, isVolume) => {
+    if (!Number.isFinite(item.order)) return;
+    const scope = [item.bookId, item.kind || 'chapter'];
+    if (!isVolume) scope.push(item.volumeId || null);
+    const key = JSON.stringify([...scope, item.order]);
+    if (orders.has(key)) {
+      report(isVolume ? 'duplicateVolumeOrder' : 'duplicateEntryOrder', {
+        bookId: item.bookId, kind: item.kind || 'chapter', volumeId: item.volumeId || null,
+        order: item.order, ids: [orders.get(key), item.id],
+      });
+    } else {
+      orders.set(key, item.id);
+    }
+  };
+  for (const v of Object.values(volumes)) {
+    if (active(v)) checkOrder(v, true);
+  }
   let orphanVol = 0;
   let orphanBook = 0;
   let emptyChapters = 0;
   let conflicts = 0;
   for (const e of entries) {
-    if (e.conflictOf) conflicts++;
-    if (e.bookId && (!books[e.bookId] || books[e.bookId].deletedAt)) orphanBook++;
-    if (e.volumeId && (!volumes[e.volumeId] || volumes[e.volumeId].deletedAt)) orphanVol++;
+    if (e.conflictOf) {
+      conflicts++;
+      const parent = allEntries[e.conflictOf];
+      if (!parent || parent.purged) report('missingConflictParent', { entryId: e.id, conflictOf: e.conflictOf });
+    }
+    if (e.bookId && !active(books[e.bookId])) {
+      orphanBook++;
+      report('orphanBook', { entryId: e.id, bookId: e.bookId });
+    }
+    if (e.volumeId) {
+      const v = volumes[e.volumeId];
+      const ref = { entryId: e.id, volumeId: e.volumeId };
+      if (!active(v)) {
+        orphanVol++;
+        report('orphanVol', ref);
+      } else {
+        if (v.bookId !== e.bookId) {
+          report('volumeBookMismatch', { ...ref, bookId: e.bookId, volumeBookId: v.bookId });
+        }
+        if ((v.kind || 'chapter') !== (e.kind || 'chapter')) {
+          report('volumeKindMismatch', { ...ref, kind: e.kind || 'chapter', volumeKind: v.kind || 'chapter' });
+        }
+      }
+    }
+    if (e.boundOutlineId) {
+      const outline = allEntries[e.boundOutlineId];
+      const ref = { entryId: e.id, boundOutlineId: e.boundOutlineId };
+      if (!active(outline)) report('missingOutline', ref);
+      else if (outline.bookId !== e.bookId) report('outlineBookMismatch', ref);
+      else if (outline.kind !== 'outline') report('outlineKindMismatch', ref);
+    }
+    checkOrder(e, false);
     if (e.kind === 'chapter' && !(e.content || '').trim()) emptyChapters++;
   }
-  const activeBooks = Object.values(books).filter((b) => !b.deletedAt && !b.purged).length;
+  const activeBooks = Object.values(books).filter(active).length;
   const totalWords = entries.filter((e) => e.kind === 'chapter').reduce((s, e) => s + (e.content || '').replace(/\s+/g, '').length, 0);
-  return { activeBooks, activeEntries: entries.length, totalWords, orphanBook, orphanVol, emptyChapters, conflicts };
+  const orphans = anomalies.filter(({ type }) => ['orphanBook', 'orphanVol', 'missingOutline', 'missingConflictParent'].includes(type));
+  return {
+    activeBooks, activeEntries: entries.length, totalWords, orphanBook, orphanVol, emptyChapters, conflicts,
+    ok: anomalies.length === 0, issues: anomalies, orphans, details, anomalies,
+  };
 }
