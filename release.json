@@ -8,12 +8,12 @@
     "name": "mojian-v2.1.0.apk",
     "url": "https://github.com/Moiradimension/mojian/releases/download/v2.1.0/mojian-v2.1.0.apk",
     "size": 5594264,
-    "sha256": "e03c9d7488be7071b53497ba8bf78950962f0ea4db86b10f9626fa8cd7fbedc5"
+    "sha256": "316fe7269429a2f418fca4c8113842acaee6d11afb070bd4d8a96f48b30fbfe9"
   },
   "winAsset": {
     "name": "mojian-windows-v2.1.0.zip",
     "url": "https://github.com/Moiradimension/mojian/releases/download/v2.1.0/mojian-windows-v2.1.0.zip",
-    "size": 5654090,
-    "sha256": "cc9931e1643b16d9165502f1e4e0361081d549c98c036e6c01d70e44a785a48b"
+    "size": 5654149,
+    "sha256": "1ae9fd398cb5cec9417abd600e9997f7f956fdec8d925c92761cd0d2babab6fd"
   }
 }

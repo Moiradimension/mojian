@@ -50,7 +50,7 @@ export function getDiagReport(appVersion = '') {
     nativeInfo.manufacturer ? `机型: ${nativeInfo.manufacturer} ${nativeInfo.model || ''} / Android ${nativeInfo.release || ''} (SDK ${nativeInfo.sdk || ''})` : `平台: ${navigator.platform || 'browser'}`,
     nativeInfo.webview ? `WebView: ${nativeInfo.webview}` : '',
     `屏幕: ${window.innerWidth}×${window.innerHeight} @${window.devicePixelRatio || 1}x`,
-    `UA: ${navigator.userAgent || ''}`,
+    `UA: ${typeof navigator !== 'undefined' ? (navigator.userAgent || '') : ''}`,
     `--- 最近事件 (${logs.length}) ---`,
     ...logs.slice().reverse().map((l) => `[${l.ts.slice(11, 19)}] ${l.level.toUpperCase()} ${l.tag}: ${l.msg}${l.extra ? `\n  ${l.extra}` : ''}`),
   ].filter(Boolean);

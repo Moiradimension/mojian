@@ -415,7 +415,7 @@ export async function decryptE2eePayload(envelopeJson, passphrase) {
 }
 
 export function detectDeviceLabel() {
-  const ua = navigator.userAgent || '';
+  const ua = (typeof navigator !== 'undefined' && navigator?.userAgent) ? navigator.userAgent : '';
   if (/iPhone/i.test(ua)) return 'iPhone';
   if (/iPad/i.test(ua)) return 'iPad';
   if (/Android/i.test(ua)) {
